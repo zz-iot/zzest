@@ -1,0 +1,12 @@
+.{
+    .name = .zzest_idl,
+    .version = "0.1.0",
+    .fingerprint = 0x7783e614b815bf3c,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig.zon",
+        "zzest_probe.idl",
+        "zzest_ipc.idl",
+    },
+}

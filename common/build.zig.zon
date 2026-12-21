@@ -1,0 +1,12 @@
+.{
+    .name = .zzest_common,
+    .version = "0.1.0",
+    .fingerprint = 0xfe6c426f7128ddc5,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

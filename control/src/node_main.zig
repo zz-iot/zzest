@@ -1,0 +1,88 @@
+//! `zzest-node` binary (build root #1, pinned to stable zzdds v0.4.1-zig.0.17.1).
+//!
+//! In M0, exposes node identity/version and local M0 execution; M2 adds the
+//! stable DDS management transport (`zzest.control.v1` topics).
+
+const std = @import("std");
+const zzdds = @import("zzdds");
+const control_options = @import("control_options");
+const common = @import("zzest_common");
+const node_runner = @import("node_runner.zig");
+const report = @import("report.zig");
+const codec = @import("ipc_codec.zig");
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.arena.allocator());
+    defer args.deinit();
+    _ = args.skip();
+
+    // Link-anchor stable zzdds across all optimization modes so A01 verifies
+    // full stable-control-plane binary identity.
+    const default_dw_qos = zzdds.qos_profiles.defaultDataWriterQos();
+    std.mem.doNotOptimizeAway(&default_dw_qos);
+
+    const subcmd = args.next() orelse "--version";
+    if (std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "info")) {
+        const line = try std.fmt.allocPrint(alloc, "zzest-node 0.1.0-m0 (stable zzdds={s}, ipc=v{d}.{d})\n", .{
+            control_options.control_zzdds_pin,
+            common.frame.PROTOCOL_MAJOR,
+            common.frame.PROTOCOL_MINOR,
+        });
+        defer alloc.free(line);
+        try writeStdout(io, line);
+        return 0;
+    }
+
+    if (std.mem.eql(u8, subcmd, "m0-run")) {
+        var worker_bin: ?[]const u8 = null;
+        var domain_id: u32 = common.fixture.DEFAULT_DOMAIN_ID;
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--worker")) {
+                worker_bin = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.eql(u8, arg, "--domain")) {
+                const v = args.next() orelse return error.MissingArgument;
+                domain_id = try std.fmt.parseInt(u32, v, 10);
+            } else {
+                std.debug.print("zzest-node: unknown flag: {s}\n", .{arg});
+                return 2;
+            }
+        }
+        const bin = worker_bin orelse {
+            std.debug.print("usage: zzest-node m0-run --worker <path> [--domain <id>]\n", .{});
+            return 2;
+        };
+
+        var outcome = try node_runner.executeM0(io, alloc, .{
+            .worker_bin = bin,
+            .domain_id = domain_id,
+        });
+        defer outcome.deinit(alloc);
+        var audit = try report.auditM0(alloc, outcome.writer_report, outcome.reader_report);
+        defer audit.deinit(alloc);
+        const text = try report.formatTextReport(alloc, .{
+            .run_id = outcome.run_id,
+            .plan_hash = outcome.plan_hash,
+            .domain_id = outcome.domain_id,
+            .control_zzdds_pin = control_options.control_zzdds_pin,
+            .writer_candidate_version = codec.boundedStrSlice(&outcome.writer_report.candidate_version),
+            .reader_candidate_version = codec.boundedStrSlice(&outcome.reader_report.candidate_version),
+            .writer_clock_source = codec.boundedStrSlice(&outcome.writer_report.clock_source),
+            .reader_clock_source = codec.boundedStrSlice(&outcome.reader_report.clock_source),
+        }, &audit);
+        defer alloc.free(text);
+        try writeStdout(io, text);
+        return if (audit.overallPass()) 0 else 1;
+    }
+
+    std.debug.print("zzest-node: unknown command '{s}' (try --version or m0-run)\n", .{subcmd});
+    return 2;
+}
+
+fn writeStdout(io: std.Io, bytes: []const u8) !void {
+    try std.Io.File.stdout().writeStreamingAll(io, bytes);
+}

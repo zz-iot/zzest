@@ -1,0 +1,7 @@
+# Zig build outputs and caches (across all build roots)
+.zig-cache/
+zig-out/
+zig-pkg/
+
+# Temporary local socket files
+*.sock

@@ -1,0 +1,115 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols from control binaries");
+
+    // Control plane builds strictly against the pinned stable zzdds release
+    // declared in control/build.zig.zon (spec §3, A01).
+    const zzdds_dep = b.dependency("zzdds", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zzdds_mod = zzdds_dep.module("zzdds");
+    const zzdds_gen = zzdds_dep.module("zzdds_generated");
+    const zzdds_ext_gen = zzdds_dep.module("zzdds_ext_generated");
+    const zidl_cdr_mod = zzdds_dep.module("zidl_cdr");
+    const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
+    const zidl_exe = zzdds_dep.artifact("zidl");
+
+    const common_dep = b.dependency("zzest_common", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const common_mod = common_dep.module("zzest_common");
+
+    const platform_dep = b.dependency("zzest_platform", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const platform_mod = platform_dep.module("zzest_platform");
+
+    const idl_dep = b.dependency("zzest_idl", .{});
+
+    // Generate local IPC wire types from idl/zzest_ipc.idl using the stable
+    // control plane's own zidl generator (no DDS topic wrappers needed for IPC).
+    const gen_ipc = b.addRunArtifact(zidl_exe);
+    gen_ipc.addArgs(&.{ "-b", "zig", "--single-file", "--no-typeobject-support", "-o" });
+    const ipc_gen_dir = gen_ipc.addOutputDirectoryArg("zzest-ipc-generated");
+    gen_ipc.addFileArg(idl_dep.path("zzest_ipc.idl"));
+
+    const ipc_gen_mod = b.createModule(.{
+        .root_source_file = ipc_gen_dir.path(b, "zzest_ipc.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
+            .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
+        },
+    });
+
+    const build_opts = b.addOptions();
+    build_opts.addOption([]const u8, "control_zzdds_pin", "v0.4.1-zig.0.17.1");
+    const build_opts_mod = build_opts.createModule();
+
+    const shared_imports = &[_]std.Build.Module.Import{
+        .{ .name = "zzdds", .module = zzdds_mod },
+        .{ .name = "zzdds_generated", .module = zzdds_gen },
+        .{ .name = "zzdds_ext_generated", .module = zzdds_ext_gen },
+        .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
+        .{ .name = "zzest_common", .module = common_mod },
+        .{ .name = "zzest_platform", .module = platform_mod },
+        .{ .name = "zzest_ipc_gen", .module = ipc_gen_mod },
+        .{ .name = "control_options", .module = build_opts_mod },
+    };
+
+    const node_exe = b.addExecutable(.{
+        .name = "zzest-node",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/node_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = true,
+            .imports = shared_imports,
+        }),
+    });
+    b.installArtifact(node_exe);
+
+    const controller_exe = b.addExecutable(.{
+        .name = "zzest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/controller_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = true,
+            .imports = shared_imports,
+        }),
+    });
+    b.installArtifact(controller_exe);
+
+    const control_lib_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = shared_imports,
+    });
+
+    const m0_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m0_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
+    const test_step = b.step("test", "Run zzest control plane unit and golden wire tests");
+    test_step.dependOn(&b.addRunArtifact(m0_tests).step);
+}
