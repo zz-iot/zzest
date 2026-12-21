@@ -161,4 +161,40 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run zzest control plane unit, golden wire, and M1 config tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
+
+    const m0_tests_llvm = b.addTest(.{
+        .name = "zzest-control-m0-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m0_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
+    const m1_tests_llvm = b.addTest(.{
+        .name = "zzest-control-m1-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m1_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzdds", .module = zzdds_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
+    const emit_llvm_step = b.step("emit-tests-llvm", "Install LLVM-compiled test binaries for coverage");
+    emit_llvm_step.dependOn(&b.addInstallArtifact(m0_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+    emit_llvm_step.dependOn(&b.addInstallArtifact(m1_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
 }
