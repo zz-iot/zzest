@@ -113,4 +113,20 @@ pub fn build(b: *std.Build) void {
     });
     const test_step = b.step("test", "Run zzest-worker unit and golden wire tests");
     test_step.dependOn(&b.addRunArtifact(worker_tests).step);
+
+    const worker_tests_llvm = b.addTest(.{
+        .name = "zzest-worker-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = worker_imports,
+        }),
+    });
+    const emit_llvm_step = b.step("emit-tests-llvm", "Install LLVM-compiled test binaries for coverage");
+    emit_llvm_step.dependOn(&b.addInstallArtifact(worker_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
 }

@@ -1,0 +1,198 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── Linux x86_64: format, unit tests, A01 isolation, A02 live discovery, M1 CLI ──
+  linux-x86_64:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: zz-iot/setup-zig@v1
+        with:
+          version: "0.17.1"
+
+      - name: Run full verification (fmt, unit/M1 tests, A01, A02, cross-build wire)
+        run: ./scripts/verify_m0.sh
+
+      - name: M1 CLI validate & plan smoke checks
+        run: |
+          ./control/zig-out/bin/zzest validate scenarios/discovery-join.toml
+          ./control/zig-out/bin/zzest plan scenarios/discovery-join.toml --set role.writers.count=32
+
+      - name: ReleaseSafe build check (control and worker)
+        run: |
+          (cd control && zig build -Doptimize=ReleaseSafe)
+          (cd worker && zig build -Doptimize=ReleaseSafe)
+
+  # ── Multi-platform build, IPC/unit tests, M1 CLI, and A03 live smoke test ──
+  platform-matrix:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+          - name: macOS ARM64
+            os: macos-latest
+          - name: Windows x86_64
+            os: windows-latest
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: zz-iot/setup-zig@v1
+        with:
+          version: "0.17.1"
+
+      - name: Test common
+        shell: bash
+        run: (cd common && zig build test)
+
+      - name: Test platform
+        shell: bash
+        run: (cd platform && zig build test)
+
+      - name: Test control (M0 + M1)
+        shell: bash
+        run: (cd control && zig build test)
+
+      - name: Test worker
+        shell: bash
+        run: (cd worker && zig build test)
+
+      - name: Build control and worker binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd control && zig build)
+          (cd worker && zig build)
+
+      - name: M1 CLI validate & plan smoke checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          ./control/zig-out/bin/zzest${EXT} validate scenarios/discovery-join.toml
+          ./control/zig-out/bin/zzest${EXT} plan scenarios/discovery-join.toml --set role.writers.count=32
+
+      - name: A03 live two-worker discovery smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          ./control/zig-out/bin/zzest${EXT} m0-run \
+            --worker "./worker/zig-out/bin/zzest-worker${EXT}" \
+            --domain 79
+
+  # ── Coverage (Linux x86_64 + kcov + Codecov) ──
+  coverage:
+    name: Coverage (kcov)
+    needs: [linux-x86_64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: zz-iot/setup-zig@v1
+        with:
+          version: "0.17.1"
+
+      - name: Cache kcov
+        id: cache-kcov
+        uses: actions/cache@v6
+        with:
+          path: |
+            /tmp/kcov-src
+            /tmp/kcov-build
+          key: kcov-v42-stock-libdw-ubuntu24-${{ runner.arch }}
+
+      - name: Install coverage runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libdw1t64 libcurl4t64
+
+      - name: Build kcov against stock elfutils
+        if: steps.cache-kcov.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            binutils-dev libdw-dev libcurl4-openssl-dev \
+            zlib1g-dev libiberty-dev cmake
+          git clone --depth=1 --branch v42 https://github.com/SimonKagstrom/kcov.git /tmp/kcov-src
+          cmake -S /tmp/kcov-src -B /tmp/kcov-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build /tmp/kcov-build --parallel
+
+      - name: Install kcov
+        run: sudo install -m755 /tmp/kcov-build/src/kcov /usr/local/bin/kcov
+
+      - name: Build LLVM test binaries
+        run: |
+          set -euo pipefail
+          (cd common && zig build emit-tests-llvm -Doptimize=Debug)
+          (cd platform && zig build emit-tests-llvm -Doptimize=Debug)
+          (cd control && zig build emit-tests-llvm -Doptimize=Debug)
+          (cd worker && zig build emit-tests-llvm -Doptimize=Debug)
+
+      - name: Run tests under kcov
+        run: |
+          set -euo pipefail
+          ROOT="$(pwd)"
+          INCLUDE_PATHS="${ROOT}/common/src,${ROOT}/platform/src,${ROOT}/control/src,${ROOT}/worker/src"
+          count=0
+          for pkg in common platform control worker; do
+            mkdir -p "${ROOT}/${pkg}/.zig-cache/tmp"
+            for bin in "${ROOT}/${pkg}/zig-out/tests-llvm/"*; do
+              test -x "$bin"
+              (cd "${ROOT}/${pkg}" && kcov --include-path="${INCLUDE_PATHS}" --strip-path="${ROOT}" \
+                --exclude-line=unreachable,@panic "${ROOT}/coverage/" "$bin")
+              count=$((count + 1))
+            done
+          done
+          test "$count" -gt 0
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          report = ET.parse("coverage/kcov-merged/cobertura.xml").getroot()
+          valid = int(report.attrib["lines-valid"])
+          covered = int(report.attrib["lines-covered"])
+          pct = (100.0 * covered / valid) if valid else 0.0
+          print(f"kcov merged coverage: {covered}/{valid} lines ({pct:.2f}%)")
+          assert valid > 0, "kcov recorded no executable lines"
+          assert covered > 0, "kcov recorded no executed lines"
+          PY
+
+      - name: Upload to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/kcov-merged/cobertura.xml
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload coverage report artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kcov-report
+          path: coverage/kcov-merged
+          retention-days: 7
