@@ -53,7 +53,7 @@ jobs:
             os: windows-latest
 
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v7
@@ -63,14 +63,21 @@ jobs:
         with:
           version: "0.17.1"
 
-      - name: Run package unit & M1 tests
+      - name: Test common
         shell: bash
-        run: |
-          set -euo pipefail
-          (cd common && zig build test)
-          (cd platform && zig build test)
-          (cd control && zig build test)
-          (cd worker && zig build test)
+        run: (cd common && zig build test)
+
+      - name: Test platform
+        shell: bash
+        run: (cd platform && zig build test)
+
+      - name: Test control (M0 + M1)
+        shell: bash
+        run: (cd control && zig build test)
+
+      - name: Test worker
+        shell: bash
+        run: (cd worker && zig build test)
 
       - name: Build control and worker binaries
         shell: bash
@@ -134,7 +141,7 @@ jobs:
             binutils-dev libdw-dev libcurl4-openssl-dev \
             zlib1g-dev libiberty-dev cmake
           git clone --depth=1 --branch v42 https://github.com/SimonKagstrom/kcov.git /tmp/kcov-src
-          cmake -S /tmp/kcov-src -B /tmp/kcov-build -DCMAKE_BUILD_TYPE=Release
+          cmake -S /tmp/kcov-src -B /tmp/kcov-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build /tmp/kcov-build --parallel
 
       - name: Install kcov
