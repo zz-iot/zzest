@@ -1,0 +1,142 @@
+// zzest v1 authored DDS resource catalog schema (spec §4.1–§4.3).
+// Decoded from TOML via `zidl --zig-generate-authoring` with `.named_field = "name"`.
+// Separate from application sample IDL (zzest_probe.idl) and IPC wire IDL (zzest_ipc.idl).
+
+enum ReliabilityKind {
+    BEST_EFFORT_RELIABILITY_QOS,
+    RELIABLE_RELIABILITY_QOS
+};
+
+enum DurabilityKind {
+    VOLATILE_DURABILITY_QOS,
+    TRANSIENT_LOCAL_DURABILITY_QOS
+};
+
+enum HistoryKind {
+    KEEP_LAST_HISTORY_QOS,
+    KEEP_ALL_HISTORY_QOS
+};
+
+enum DataRepresentationKind {
+    XCDR1,
+    XCDR2,
+    XCDR_DATA_REPRESENTATION,
+    XCDR2_DATA_REPRESENTATION
+};
+
+struct ReliabilityQos {
+    @optional ReliabilityKind kind;
+};
+
+struct DurabilityQos {
+    @optional DurabilityKind kind;
+};
+
+struct HistoryQos {
+    @optional HistoryKind kind;
+    @optional long depth;
+};
+
+struct ResourceLimitsQos {
+    @optional long max_samples;
+    @optional long max_instances;
+    @optional long max_samples_per_instance;
+};
+
+struct DataRepresentationQos {
+    @optional sequence<DataRepresentationKind> value;
+};
+
+// Presence-aware endpoint QoS configuration used in both QoS profiles and
+// per-endpoint overrides. `base_name` is a single qualified `Library::Profile`
+// reference (spec §4.3); omitted fields inherit from base/defaults.
+struct EndpointQosConfig {
+    @optional string base_name;
+    ReliabilityQos reliability;
+    DurabilityQos durability;
+    HistoryQos history;
+    ResourceLimitsQos resource_limits;
+    DataRepresentationQos representation;
+};
+
+struct QosProfile {
+    string name;
+    @optional string base_name;
+    EndpointQosConfig datawriter_qos;
+    EndpointQosConfig datareader_qos;
+};
+
+struct QosLibrary {
+    string name;
+    sequence<QosProfile> qos_profile;
+};
+
+struct RegisterTypeDef {
+    string name;
+    string type_ref;
+};
+
+struct TopicDef {
+    string name;
+    string register_type_ref;
+    @optional string topic_name;
+};
+
+struct DomainDef {
+    string name;
+    @optional unsigned long domain_id;
+    sequence<RegisterTypeDef> register_type;
+    sequence<TopicDef> topic;
+};
+
+struct DomainLibrary {
+    string name;
+    sequence<DomainDef> domain;
+};
+
+struct DataWriterDef {
+    string name;
+    string topic_ref;
+    EndpointQosConfig datawriter_qos;
+};
+
+struct DataReaderDef {
+    string name;
+    string topic_ref;
+    EndpointQosConfig datareader_qos;
+};
+
+struct PublisherDef {
+    string name;
+    sequence<DataWriterDef> data_writer;
+};
+
+struct SubscriberDef {
+    string name;
+    sequence<DataReaderDef> data_reader;
+};
+
+struct DomainParticipantDef {
+    string name;
+    string domain_ref;
+    sequence<PublisherDef> publisher;
+    sequence<SubscriberDef> subscriber;
+};
+
+struct ApplicationDef {
+    string name;
+    sequence<DomainParticipantDef> domain_participant;
+};
+
+struct ApplicationLibrary {
+    string name;
+    sequence<ApplicationDef> application;
+};
+
+struct ResourceCatalogDocument {
+    unsigned long schema_version;
+    @optional unsigned long schema_minor;
+    sequence<QosLibrary> qos_library;
+    sequence<DomainLibrary> domain_library;
+    sequence<ApplicationLibrary> application_library;
+};

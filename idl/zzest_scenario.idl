@@ -1,0 +1,106 @@
+// zzest v1 authored experiment scenario schema (spec §4.2, §4.4).
+// Decoded from TOML via `zidl --zig-generate-authoring` with `.named_field = "name"`.
+
+enum DomainAllocationMode {
+    reserved_per_run,
+    explicit
+};
+
+enum ProcessModel {
+    one_per_instance
+};
+
+enum InitialEntities {
+    absent
+};
+
+enum ClockMode {
+    local_monotonic
+};
+
+enum DistributionKind {
+    entity_create_enable,
+    match_observation,
+    all_expected_matches,
+    reliable_ready,
+    unmatch_observation
+};
+
+enum EntryOperationKind {
+    create_and_enable,
+    delete_application_entities
+};
+
+enum CompletionKind {
+    duration,
+    expected_graph_ready,
+    expected_graph_remaining
+};
+
+struct RunPolicy {
+    string timeout;
+    unsigned long repetitions;
+    unsigned long long seed;
+};
+
+struct DomainBinding {
+    string name;
+    @optional DomainAllocationMode allocation;
+    @optional unsigned long domain_id;
+};
+
+struct RoleDef {
+    string name;
+    string application_ref;
+    unsigned long count;
+    string node;
+    ProcessModel processes;
+    InitialEntities initial_entities;
+};
+
+struct MeasurementPolicy {
+    ClockMode clock;
+    sequence<DistributionKind> distributions;
+    boolean retain_event_timestamps;
+    unsigned long long event_buffer_bytes_per_worker;
+    @optional string resource_sample_period;
+};
+
+struct BudgetLimits {
+    @optional unsigned long long max_plan_bytes_per_node;
+    @optional unsigned long long max_event_buffer_bytes_per_worker;
+    @optional unsigned long long max_artifact_bytes_per_worker;
+    @optional unsigned long long max_bundle_bytes;
+    @optional unsigned long max_processes;
+    @optional unsigned long max_entities;
+    @optional unsigned long long max_expected_pairs;
+};
+
+struct EntryOperation {
+    EntryOperationKind operation;
+    sequence<string> roles;
+};
+
+struct StateDef {
+    string name;
+    sequence<string> members;
+    sequence<EntryOperation> entry;
+    CompletionKind completion;
+    string timeout;
+    @optional string duration;
+    @optional boolean measure_entry;
+};
+
+struct ScenarioDocument {
+    unsigned long schema_version;
+    @optional unsigned long schema_minor;
+    string name;
+    sequence<string> resource_files;
+    sequence<string> state_order;
+    RunPolicy run;
+    sequence<DomainBinding> domain_bindings;
+    sequence<RoleDef> roles;
+    MeasurementPolicy measurement;
+    BudgetLimits limits;
+    sequence<StateDef> states;
+};
