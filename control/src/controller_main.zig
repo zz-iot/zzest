@@ -7,6 +7,7 @@ const common = @import("zzest_common");
 const node_runner = @import("node_runner.zig");
 const report = @import("report.zig");
 const codec = @import("ipc_codec.zig");
+const planner = @import("planner.zig");
 const ipc = codec.types;
 
 pub fn main(init: std.process.Init) !u8 {
@@ -26,13 +27,109 @@ pub fn main(init: std.process.Init) !u8 {
 
     const subcmd = args.next() orelse "--version";
     if (std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "version")) {
-        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m0 (stable zzdds={s}, ipc=v{d}.{d})\n", .{
+        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m1 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
             control_options.control_zzdds_pin,
+            control_options.control_zidl_pin,
             common.frame.PROTOCOL_MAJOR,
             common.frame.PROTOCOL_MINOR,
         });
         defer alloc.free(line);
         try writeStdout(io, line);
+        return 0;
+    }
+
+    if (std.mem.eql(u8, subcmd, "validate") or std.mem.eql(u8, subcmd, "plan")) {
+        const is_plan = std.mem.eql(u8, subcmd, "plan");
+        var scenario_path: ?[]const u8 = null;
+        var role_overrides: std.ArrayList(planner.RoleCountOverride) = .empty;
+        defer role_overrides.deinit(alloc);
+        var rep_override: ?u32 = null;
+        var seed_override: ?u64 = null;
+
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--set")) {
+                const kv = args.next() orelse {
+                    std.debug.print("zzest {s}: --set requires key=value\n", .{subcmd});
+                    return 2;
+                };
+                const eq = std.mem.indexOfScalar(u8, kv, '=') orelse {
+                    std.debug.print("zzest {s}: invalid --set '{s}' (expected key=value)\n", .{ subcmd, kv });
+                    return 2;
+                };
+                const key = kv[0..eq];
+                const val = kv[eq + 1 ..];
+                if (std.mem.eql(u8, key, "run.repetitions")) {
+                    rep_override = std.fmt.parseInt(u32, val, 10) catch {
+                        std.debug.print("zzest {s}: invalid integer for '{s}'\n", .{ subcmd, key });
+                        return 2;
+                    };
+                } else if (std.mem.eql(u8, key, "run.seed")) {
+                    seed_override = std.fmt.parseInt(u64, val, 10) catch {
+                        std.debug.print("zzest {s}: invalid integer for '{s}'\n", .{ subcmd, key });
+                        return 2;
+                    };
+                } else if (std.mem.startsWith(u8, key, "role.") and std.mem.endsWith(u8, key, ".count") and key.len > "role.".len + ".count".len) {
+                    const role_name = key["role.".len .. key.len - ".count".len];
+                    const cnt = std.fmt.parseInt(u32, val, 10) catch {
+                        std.debug.print("zzest {s}: invalid integer for '{s}'\n", .{ subcmd, key });
+                        return 2;
+                    };
+                    try role_overrides.append(alloc, .{ .role_name = role_name, .count = cnt });
+                } else {
+                    std.debug.print("zzest {s}: unsupported override key '{s}'\n", .{ subcmd, key });
+                    return 2;
+                }
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                std.debug.print("zzest {s}: unknown flag '{s}'\n", .{ subcmd, arg });
+                return 2;
+            } else if (scenario_path == null) {
+                scenario_path = arg;
+            } else {
+                std.debug.print("zzest {s}: unexpected positional argument '{s}'\n", .{ subcmd, arg });
+                return 2;
+            }
+        }
+
+        const path = scenario_path orelse {
+            std.debug.print("usage: zzest {s} <scenario.toml> [--set role.<name>.count=<N>] [--set run.repetitions=<R>] [--set run.seed=<S>]\n", .{subcmd});
+            return 2;
+        };
+
+        var diag: planner.Diagnostic = .{};
+        var plan = planner.planFromFile(io, alloc, path, .{
+            .role_counts = role_overrides.items,
+            .repetitions = rep_override,
+            .seed = seed_override,
+        }, &diag) catch |err| {
+            const loc = diag.detail.location;
+            std.debug.print("zzest {s}: {s} at {s}:{d}:{d} ({s}): {s}\n", .{
+                subcmd,
+                @tagName(diag.phase),
+                diag.sourceFile(),
+                loc.line,
+                loc.column,
+                diag.detail.fieldPath(),
+                @errorName(err),
+            });
+            return 1;
+        };
+        defer plan.deinit();
+
+        if (is_plan) {
+            const summary = try plan.formatSummary(alloc);
+            defer alloc.free(summary);
+            try writeStdout(io, summary);
+        } else {
+            const ok = try std.fmt.allocPrint(alloc, "OK: {s} ({d} roles, {d} processes, {d} states, peak_pairs={d})\n", .{
+                plan.name,
+                plan.roles.len,
+                plan.budgets.total_processes,
+                plan.states.len,
+                plan.budgets.peak_expected_pairs,
+            });
+            defer alloc.free(ok);
+            try writeStdout(io, ok);
+        }
         return 0;
     }
 
@@ -124,7 +221,7 @@ pub fn main(init: std.process.Init) !u8 {
         return if (audit.overallPass()) 0 else 1;
     }
 
-    std.debug.print("zzest: unknown command '{s}' (try --version or m0-run)\n", .{subcmd});
+    std.debug.print("zzest: unknown command '{s}' (try --version, validate, plan, or m0-run)\n", .{subcmd});
     return 2;
 }
 
