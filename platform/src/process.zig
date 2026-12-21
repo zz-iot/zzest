@@ -8,12 +8,24 @@ pub const ManagedChild = struct {
     reaped: bool = false,
     last_term: ?std.process.Child.Term = null,
 
+    pub const StdIo = std.process.SpawnOptions.StdIo;
+
+    pub const Options = struct {
+        stdin: StdIo = .ignore,
+        stdout: StdIo = .inherit,
+        stderr: StdIo = .inherit,
+    };
+
     pub fn spawn(io: std.Io, argv: []const []const u8) !ManagedChild {
+        return spawnWithOptions(io, argv, .{});
+    }
+
+    pub fn spawnWithOptions(io: std.Io, argv: []const []const u8, opts: Options) !ManagedChild {
         const child = try std.process.spawn(io, .{
             .argv = argv,
-            .stdin = .ignore,
-            .stdout = .inherit,
-            .stderr = .inherit,
+            .stdin = opts.stdin,
+            .stdout = opts.stdout,
+            .stderr = opts.stderr,
         });
         return .{ .child = child };
     }
@@ -119,12 +131,12 @@ test "ManagedChild waitBounded handles clean exit and forced kill on timeout" {
     else
         &.{ "/bin/sh", "-c", "exec sleep 30" };
 
-    var quick = try ManagedChild.spawn(io, quick_argv);
+    var quick = try ManagedChild.spawnWithOptions(io, quick_argv, .{ .stdout = .ignore, .stderr = .ignore });
     defer quick.kill(io);
     const term = try quick.waitBounded(io, 2_000);
     try std.testing.expect(term.success());
 
-    var stuck = try ManagedChild.spawn(io, stuck_argv);
+    var stuck = try ManagedChild.spawnWithOptions(io, stuck_argv, .{ .stdout = .ignore, .stderr = .ignore });
     defer stuck.kill(io);
     try std.testing.expectError(error.ExitTimeout, stuck.waitBounded(io, 50));
 }
