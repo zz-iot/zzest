@@ -1,0 +1,79 @@
+schema_version = 1
+name = "discovery-join"
+resource_files = ["discovery-resources.toml"]
+state_order = ["establish", "baseline", "join", "expanded", "leave", "recovery"]
+
+[run]
+timeout = "120s"
+repetitions = 5
+seed = 42
+
+[domain_bindings."Discovery::Test"]
+allocation = "reserved_per_run"
+
+[roles.writers]
+application_ref = "Discovery::Writer"
+count = 16
+node = "population"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.observer]
+application_ref = "Discovery::Reader"
+count = 1
+node = "arrival"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.joiners]
+application_ref = "Discovery::Reader"
+count = 1
+node = "arrival"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "all_expected_matches", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 1048576
+resource_sample_period = "1s"
+
+[states.establish]
+members = ["writers", "observer"]
+entry = [{ operation = "create_and_enable", roles = ["writers", "observer"] }]
+completion = "expected_graph_ready"
+timeout = "30s"
+measure_entry = true
+
+[states.baseline]
+members = ["writers", "observer"]
+completion = "duration"
+duration = "2s"
+timeout = "5s"
+
+[states.join]
+members = ["writers", "observer", "joiners"]
+entry = [{ operation = "create_and_enable", roles = ["joiners"] }]
+completion = "expected_graph_ready"
+timeout = "30s"
+measure_entry = true
+
+[states.expanded]
+members = ["writers", "observer", "joiners"]
+completion = "duration"
+duration = "2s"
+timeout = "5s"
+
+[states.leave]
+members = ["writers", "observer", "joiners"]
+entry = [{ operation = "delete_application_entities", roles = ["joiners"] }]
+completion = "expected_graph_remaining"
+timeout = "30s"
+measure_entry = true
+
+[states.recovery]
+members = ["writers", "observer"]
+completion = "duration"
+duration = "2s"
+timeout = "5s"

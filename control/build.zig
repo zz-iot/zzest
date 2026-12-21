@@ -49,8 +49,41 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // Generate typed TOML authoring decoders from idl/zzest_resources.idl and
+    // idl/zzest_scenario.idl using zidl --zig-generate-authoring (spec §4.1).
+    const gen_resources = b.addRunArtifact(zidl_exe);
+    gen_resources.addArgs(&.{ "-b", "zig", "--single-file", "--zig-generate-authoring", "--no-typesupport", "--no-typeobject-support", "-o" });
+    const resources_gen_dir = gen_resources.addOutputDirectoryArg("zzest-resources-generated");
+    gen_resources.addFileArg(idl_dep.path("zzest_resources.idl"));
+
+    const resources_gen_mod = b.createModule(.{
+        .root_source_file = resources_gen_dir.path(b, "zzest_resources.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
+            .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
+        },
+    });
+
+    const gen_scenario = b.addRunArtifact(zidl_exe);
+    gen_scenario.addArgs(&.{ "-b", "zig", "--single-file", "--zig-generate-authoring", "--no-typesupport", "--no-typeobject-support", "-o" });
+    const scenario_gen_dir = gen_scenario.addOutputDirectoryArg("zzest-scenario-generated");
+    gen_scenario.addFileArg(idl_dep.path("zzest_scenario.idl"));
+
+    const scenario_gen_mod = b.createModule(.{
+        .root_source_file = scenario_gen_dir.path(b, "zzest_scenario.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
+            .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
+        },
+    });
+
     const build_opts = b.addOptions();
     build_opts.addOption([]const u8, "control_zzdds_pin", "v0.4.1-zig.0.17.1");
+    build_opts.addOption([]const u8, "control_zidl_pin", "v0.6.0-zig.0.17.1");
     const build_opts_mod = build_opts.createModule();
 
     const shared_imports = &[_]std.Build.Module.Import{
@@ -58,9 +91,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "zzdds_generated", .module = zzdds_gen },
         .{ .name = "zzdds_ext_generated", .module = zzdds_ext_gen },
         .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
+        .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
         .{ .name = "zzest_common", .module = common_mod },
         .{ .name = "zzest_platform", .module = platform_mod },
         .{ .name = "zzest_ipc_gen", .module = ipc_gen_mod },
+        .{ .name = "zzest_resources_gen", .module = resources_gen_mod },
+        .{ .name = "zzest_scenario_gen", .module = scenario_gen_mod },
         .{ .name = "control_options", .module = build_opts_mod },
     };
 
@@ -110,6 +146,19 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const test_step = b.step("test", "Run zzest control plane unit and golden wire tests");
+    const m1_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m1_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzdds", .module = zzdds_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
+    const test_step = b.step("test", "Run zzest control plane unit, golden wire, and M1 config tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
+    test_step.dependOn(&b.addRunArtifact(m1_tests).step);
 }
