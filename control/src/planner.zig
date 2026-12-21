@@ -19,6 +19,7 @@ pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_PROCESSES: u32 = 4096;
 pub const DEFAULT_MAX_ENTITIES: u32 = 65536;
 pub const DEFAULT_MAX_EXPECTED_PAIRS: u64 = 1_000_000;
+const EDGE_ESTIMATE_BYTES: u64 = @max(@sizeOf(RolePairEdge), 128);
 
 pub const EffectiveLimits = struct {
     max_plan_bytes_per_node: u64 = DEFAULT_MAX_PLAN_BYTES_PER_NODE,
@@ -776,6 +777,8 @@ fn planDecoded(
 
     const states = try a.alloc(StatePlan, raw_order.len);
     var peak_expected_pairs: u64 = 0;
+    var total_graph_edges: u64 = 0;
+    const base_state_overhead: u64 = 4096 + @as(u64, raw_order.len) * 256;
 
     for (raw_order, states, 0..) |st_raw, *out_state, si| {
         diag.phase = .validate;
@@ -967,6 +970,9 @@ fn planDecoded(
                         };
                     }
                     // Aggregate compact edges per (writer_role, reader_role, domain_ref, topic_name, reliable).
+                    // Only scan edges emitted for the current (wi, ri) pair so complexity stays
+                    // O(topics_per_app) per role pair rather than scanning all prior role pairs.
+                    const role_pair_edge_start = edges.items.len;
                     for (w_app.participants) |wdp| {
                         for (wdp.publishers) |wpub| {
                             for (wpub.writers) |dw| {
@@ -977,10 +983,8 @@ fn planDecoded(
                                             if (endpointsMatch(dw, dr)) {
                                                 const rel = isReliablePair(dw.qos, dr.qos);
                                                 var merged = false;
-                                                for (edges.items) |*edge| {
-                                                    if (edge.writer_role_index == @as(u32, @intCast(wi)) and
-                                                        edge.reader_role_index == @as(u32, @intCast(ri)) and
-                                                        edge.reliable == rel and
+                                                for (edges.items[role_pair_edge_start..]) |*edge| {
+                                                    if (edge.reliable == rel and
                                                         std.mem.eql(u8, edge.domain_ref, wdp.domain_ref) and
                                                         std.mem.eql(u8, edge.topic_name, dw.topic_name))
                                                     {
@@ -995,6 +999,19 @@ fn planDecoded(
                                                     }
                                                 }
                                                 if (!merged) {
+                                                    const next_edges = std.math.add(u64, total_graph_edges, 1) catch {
+                                                        return failScenario(diag, scenario_input.source_name, decoded, error.BudgetExceeded, &.{"limits"});
+                                                    };
+                                                    const edge_bytes = std.math.mul(u64, next_edges, EDGE_ESTIMATE_BYTES) catch {
+                                                        return failScenario(diag, scenario_input.source_name, decoded, error.BudgetExceeded, &.{"limits"});
+                                                    };
+                                                    const est_graph_plan = std.math.add(u64, base_state_overhead, edge_bytes) catch {
+                                                        return failScenario(diag, scenario_input.source_name, decoded, error.BudgetExceeded, &.{"limits"});
+                                                    };
+                                                    if (est_graph_plan > limits.max_plan_bytes_per_node) {
+                                                        return failScenario(diag, scenario_input.source_name, decoded, error.BudgetExceeded, &.{"limits"});
+                                                    }
+                                                    total_graph_edges = next_edges;
                                                     try edges.append(alloc, .{
                                                         .writer_role_index = @intCast(wi),
                                                         .reader_role_index = @intCast(ri),
@@ -1157,7 +1174,16 @@ fn computeAndCheckBudgets(
 
     const nodes = try a.alloc(NodeBudget, node_names.items.len);
     var max_node_plan_bytes: u64 = 0;
-    const base_state_plan_bytes: u64 = 4096 + @as(u64, states.len) * 256;
+    var total_edge_bytes: u64 = 0;
+    for (states) |st| {
+        const st_edge_bytes = std.math.mul(u64, st.edges.len, EDGE_ESTIMATE_BYTES) catch return error.BudgetExceeded;
+        total_edge_bytes = std.math.add(u64, total_edge_bytes, st_edge_bytes) catch return error.BudgetExceeded;
+    }
+    const base_state_plan_bytes = std.math.add(
+        u64,
+        4096 + @as(u64, states.len) * 256,
+        total_edge_bytes,
+    ) catch return error.BudgetExceeded;
 
     for (node_names.items, nodes) |n_name, *out_nb| {
         var n_procs: u32 = 0;

@@ -560,6 +560,19 @@ test "A07: unknown keys, duplicates across files, cycles, absent states, lifecyc
         &rdiag,
     ));
 
+    // 5b. Simple names with spaces/commas/semicolons rejected at definition time (consistent with qualified refs)
+    const space_domain =
+        \\schema_version = 1
+        \\[domain_library.D.domain."Test Domain".register_type.P]
+        \\type_ref = "zzest_types::Probe"
+    ;
+    try std.testing.expectError(error.InvalidName, resources.resolveInputs(
+        alloc,
+        &.{.{ .source_name = "spaced.toml", .bytes = space_domain }},
+        .{},
+        &rdiag,
+    ));
+
     // 6. Absent state definition in state_order
     const absent_state =
         \\schema_version = 1
@@ -720,6 +733,52 @@ test "A07: unknown keys, duplicates across files, cycles, absent states, lifecyc
         .{},
         &pdiag,
     ));
+
+    // 10. Graph edge storage counts toward max_plan_bytes_per_node before full allocation
+    const tight_plan_budget =
+        \\schema_version = 1
+        \\name = "tight-plan-budget"
+        \\resource_files = ["discovery-resources.toml"]
+        \\state_order = ["s1"]
+        \\[run]
+        \\timeout = "60s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."Discovery::Test"]
+        \\allocation = "reserved_per_run"
+        \\[roles.writers]
+        \\application_ref = "Discovery::Writer"
+        \\count = 1
+        \\node = "n1"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[roles.observer]
+        \\application_ref = "Discovery::Reader"
+        \\count = 1
+        \\node = "n1"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[limits]
+        \\max_plan_bytes_per_node = 4400
+        \\[states.s1]
+        \\members = ["writers", "observer"]
+        \\entry = [{ operation = "create_and_enable", roles = ["writers", "observer"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "10s"
+    ;
+    try std.testing.expectError(error.BudgetExceeded, planner.planFromMemory(
+        alloc,
+        .{ .source_name = "tight.toml", .bytes = tight_plan_budget },
+        &.{.{ .source_name = "discovery-resources.toml", .bytes = DISCOVERY_RESOURCES }},
+        .{},
+        &pdiag,
+    ));
+    try std.testing.expectEqual(@TypeOf(pdiag.phase).plan, pdiag.phase);
 }
 
 test "RxO matching: BEST_EFFORT writer does not match RELIABLE reader" {
