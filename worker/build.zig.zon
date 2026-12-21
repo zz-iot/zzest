@@ -1,0 +1,23 @@
+.{
+    .name = .zzest_worker,
+    .version = "0.1.0",
+    .fingerprint = 0x84328d5c09311f5f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Independent candidate zzdds build root (spec §3, A01).
+        // May be overridden via `zig fetch --save=zzdds <path-or-tarball>`
+        // without touching control/build.zig.zon or control binaries.
+        .zzdds = .{
+            .url = "https://github.com/zz-iot/zzdds/archive/refs/tags/v0.4.1-zig.0.17.1.tar.gz",
+            .hash = "zzdds-0.4.1-zig.0.17.1-sc7dmtKYhgDt0MSWrY9Z456Vf-iPpeUVZx8wLYPhakLS",
+        },
+        .zzest_common = .{ .path = "../common" },
+        .zzest_platform = .{ .path = "../platform" },
+        .zzest_idl = .{ .path = "../idl" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

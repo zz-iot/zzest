@@ -1,0 +1,143 @@
+// Versioned local IPC protocol messages for zzest node <-> worker coordination
+// (spec §7.1, §7.3, §8, §9).
+//
+// All structs are @final with explicit collection/string bounds and are
+// serialized on the wire as CDR1 little-endian inside ZZST frames.
+module zzest_ipc {
+
+    @final
+    struct Id16 {
+        octet value[16];
+    };
+
+    @final
+    struct Hash32 {
+        octet value[32];
+    };
+
+    enum RoleKind {
+        ROLE_NONE,
+        ROLE_WRITER,
+        ROLE_READER
+    };
+
+    enum CommandKind {
+        CMD_PREPARE,
+        CMD_ARM,
+        CMD_APPLY,
+        CMD_END_STATE,
+        CMD_FINALIZE,
+        CMD_CANCEL,
+        CMD_QUERY_STATUS
+    };
+
+    enum AckStatus {
+        ACK_RECEIVED,
+        ACK_APPLIED,
+        ACK_REJECTED,
+        ACK_FAILED
+    };
+
+    enum EventKind {
+        EVT_ENTITY_CREATED,
+        EVT_MATCHED,
+        EVT_RELIABLE_READY,
+        EVT_RELIABLE_NOT_READY,
+        EVT_UNMATCHED,
+        EVT_ENTITY_DELETED
+    };
+
+    @final
+    struct MessageHeader {
+        unsigned short     protocol_major;
+        unsigned short     protocol_minor;
+        Id16               controller_incarnation;
+        Id16               run_id;
+        Id16               node_incarnation;
+        unsigned long      process_id;
+        unsigned long      state_id;
+        unsigned long long occurrence_epoch;
+        unsigned long long command_id;
+    };
+
+    @final
+    struct Hello {
+        MessageHeader      header;
+        Id16               run_token;
+        Hash32             plan_hash;
+        string<128>        candidate_version;
+        string<64>         clock_source;
+        unsigned long long clock_resolution_ns;
+        unsigned long long capabilities_mask;
+    };
+
+    @final
+    struct Command {
+        MessageHeader      header;
+        CommandKind        kind;
+        string<128>        state_name;
+        unsigned long      domain_id;
+        RoleKind           role;
+        unsigned long      timeout_ms;
+        unsigned long      expected_peers;
+        boolean            mutate;
+        boolean            delete_entities;
+    };
+
+    @final
+    struct CommandAck {
+        MessageHeader      header;
+        AckStatus          status;
+        unsigned long long local_monotonic_ns;
+        string<128>        detail;
+    };
+
+    @final
+    struct StateComplete {
+        MessageHeader      header;
+        boolean            ok;
+        unsigned long      matched_count;
+        unsigned long      ready_count;
+        unsigned long long dropped_events;
+        unsigned long long local_monotonic_ns;
+        string<128>        detail;
+    };
+
+    @final
+    struct EntityIdentity {
+        unsigned long      entity_id;
+        unsigned long      generation;
+        RoleKind           role;
+        Id16               participant_guid;
+        Id16               endpoint_guid;
+        string<128>        topic_name;
+    };
+
+    @final
+    struct EventRecord {
+        unsigned long long event_id;
+        unsigned long      state_id;
+        unsigned long long occurrence_epoch;
+        unsigned long      entity_id;
+        unsigned long      generation;
+        EventKind          kind;
+        unsigned long long local_monotonic_ns;
+        Id16               peer_guid;
+        boolean            peer_guid_known;
+    };
+
+    typedef sequence<EntityIdentity, 64> EntityIdentitySeq;
+    typedef sequence<EventRecord, 256>   EventRecordSeq;
+
+    @final
+    struct WorkerReport {
+        MessageHeader      header;
+        string<128>        candidate_version;
+        string<64>         clock_source;
+        unsigned long long clock_resolution_ns;
+        long long          wall_start_unix_ns;
+        unsigned long long dropped_events;
+        EntityIdentitySeq  entities;
+        EventRecordSeq     events;
+    };
+};

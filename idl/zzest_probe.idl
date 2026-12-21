@@ -1,0 +1,7 @@
+// Built-in keyless probe topic type for zzest discovery experiments (spec §8).
+module zzest {
+    @final
+    struct Probe {
+        unsigned long seq;
+    };
+};
