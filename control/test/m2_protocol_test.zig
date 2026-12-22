@@ -289,7 +289,22 @@ test "A08: stale incarnations, out-of-order frames, preemptive CANCEL, deadline 
     try std.testing.expectEqual(proto.RejectReason.already_cancelled, d_c2.reason);
     try std.testing.expect(!d_c2.should_execute);
 
-    // Late finishCommand racing state deadline fails with deadline_expired
+    // Late finishCommand racing state deadline fails with deadline_expired (both during PREPARE and APPLY)
+    var t_prep = proto.TargetProtocol.init(.{
+        .controller_incarnation = CTRL_ID,
+        .run_id = RUN_ID,
+        .node_incarnation = NODE_ID,
+        .process_id = 1,
+        .plan_hash = PLAN_HASH,
+        .run_deadline_ns = 100 * std.time.ns_per_s,
+    });
+    const p_slow = makeCmd(.CMD_PREPARE, 1, 1, 1); // deadline_ms = 5_000 -> state_deadline = 5_000_000_100
+    _ = t_prep.handleCommand(&p_slow, 100);
+    const prep_expired = try t_prep.finishCommand(true, false, 5_000_000_100);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_FAILED, prep_expired.event_kind);
+    try std.testing.expectEqual(proto.RejectReason.deadline_expired, prep_expired.reason);
+    try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_FAILED, t_prep.lifecycle);
+
     var t2 = proto.TargetProtocol.init(.{
         .controller_incarnation = CTRL_ID,
         .run_id = RUN_ID,

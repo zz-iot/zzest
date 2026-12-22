@@ -190,7 +190,7 @@ pub const ManagedChild = struct {
             self.kill(io);
             return false;
         } else {
-            if (self.reaped and !self.posixGroupAlive()) return true;
+            if (self.reaped) return true;
 
             if (self.pgid > 0) {
                 _ = std.c.kill(-self.pgid, std.posix.SIG.TERM);
@@ -207,13 +207,16 @@ pub const ManagedChild = struct {
             } else {
                 self.pgid = 0;
             }
+            // Always retire pgid once cleanup finishes so a later deferred kill
+            // can never signal an unrelated process group if the OS recycles the ID.
+            self.pgid = 0;
             return false;
         }
     }
 
     pub fn kill(self: *ManagedChild, io: std.Io) void {
+        if (self.reaped) return;
         if (comptime is_windows) {
-            if (self.reaped) return;
             if (self.job_handle) |h_job| {
                 _ = win.TerminateJobObject(h_job, 1);
             }
@@ -222,12 +225,10 @@ pub const ManagedChild = struct {
         } else {
             if (self.pgid > 0) {
                 _ = std.c.kill(-self.pgid, std.posix.SIG.KILL);
-                if (!self.posixGroupAlive()) self.pgid = 0;
+                self.pgid = 0;
             }
-            if (!self.reaped) {
-                self.child.kill(io);
-                self.reaped = true;
-            }
+            self.child.kill(io);
+            self.reaped = true;
         }
         self.last_term = .{ .unknown = 1 };
     }
@@ -303,6 +304,7 @@ pub const ManagedChild = struct {
             const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
             if (rc == pid) {
                 self.child.id = null;
+                self.pgid = 0;
                 self.reaped = true;
                 const term = decodePosixStatus(status);
                 self.last_term = term;
@@ -310,6 +312,7 @@ pub const ManagedChild = struct {
             }
             if (rc < 0 and std.posix.errno(rc) != .INTR) {
                 self.child.id = null;
+                self.pgid = 0;
                 self.reaped = true;
                 return error.WaitFailed;
             }
