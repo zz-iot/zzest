@@ -5,6 +5,8 @@ const zzdds = @import("zzdds");
 const control_options = @import("control_options");
 const common = @import("zzest_common");
 const node_runner = @import("node_runner.zig");
+const controller_run = @import("controller_run.zig");
+const mgmt_dds = @import("mgmt_dds.zig");
 const report = @import("report.zig");
 const codec = @import("ipc_codec.zig");
 const planner = @import("planner.zig");
@@ -27,7 +29,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const subcmd = args.next() orelse "--version";
     if (std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "version")) {
-        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m1 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
+        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m2 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
             control_options.control_zzdds_pin,
             control_options.control_zidl_pin,
             common.frame.PROTOCOL_MAJOR,
@@ -36,6 +38,96 @@ pub fn main(init: std.process.Init) !u8 {
         defer alloc.free(line);
         try writeStdout(io, line);
         return 0;
+    }
+
+    if (std.mem.eql(u8, subcmd, "run")) {
+        var scenario_path: ?[]const u8 = null;
+        var mgmt_domain: u32 = mgmt_dds.DEFAULT_MGMT_DOMAIN_ID;
+        var candidate_domain: u32 = common.fixture.DEFAULT_DOMAIN_ID;
+        var artifact_dir: ?[]const u8 = null;
+        var node_bindings: std.ArrayList(controller_run.NodeBinding) = .empty;
+        defer node_bindings.deinit(alloc);
+        var role_overrides: std.ArrayList(planner.RoleCountOverride) = .empty;
+        defer role_overrides.deinit(alloc);
+
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--mgmt-domain")) {
+                const v = args.next() orelse return error.MissingArgument;
+                mgmt_domain = try std.fmt.parseInt(u32, v, 10);
+            } else if (std.mem.eql(u8, arg, "--domain")) {
+                const v = args.next() orelse return error.MissingArgument;
+                candidate_domain = try std.fmt.parseInt(u32, v, 10);
+            } else if (std.mem.eql(u8, arg, "--artifact-dir")) {
+                artifact_dir = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.eql(u8, arg, "--node")) {
+                const kv = args.next() orelse return error.MissingArgument;
+                const eq = std.mem.indexOfScalar(u8, kv, '=') orelse {
+                    std.debug.print("zzest run: invalid --node '{s}' (expected plan_label=node_label)\n", .{kv});
+                    return 2;
+                };
+                try node_bindings.append(alloc, .{ .plan_label = kv[0..eq], .target_label = kv[eq + 1 ..] });
+            } else if (std.mem.eql(u8, arg, "--set")) {
+                const kv = args.next() orelse return error.MissingArgument;
+                const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.InvalidArgument;
+                const key = kv[0..eq];
+                const val = kv[eq + 1 ..];
+                if (std.mem.startsWith(u8, key, "role.") and std.mem.endsWith(u8, key, ".count") and key.len > "role.".len + ".count".len) {
+                    const rn = key["role.".len .. key.len - ".count".len];
+                    const cnt = try std.fmt.parseInt(u32, val, 10);
+                    try role_overrides.append(alloc, .{ .role_name = rn, .count = cnt });
+                } else {
+                    std.debug.print("zzest run: unsupported --set '{s}'\n", .{key});
+                    return 2;
+                }
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                std.debug.print("zzest run: unknown flag '{s}'\n", .{arg});
+                return 2;
+            } else if (scenario_path == null) {
+                scenario_path = arg;
+            } else {
+                std.debug.print("zzest run: unexpected argument '{s}'\n", .{arg});
+                return 2;
+            }
+        }
+
+        const path = scenario_path orelse {
+            std.debug.print("usage: zzest run <scenario.toml> [--mgmt-domain <id>] [--domain <id>] [--node <plan>=<target>] [--artifact-dir <dir>]\n", .{});
+            return 2;
+        };
+
+        var diag: planner.Diagnostic = .{};
+        var plan = planner.planFromFile(io, alloc, path, .{ .role_counts = role_overrides.items }, &diag) catch |err| {
+            std.debug.print("zzest run: {s} at {s}:{d}:{d} ({s}): {s}\n", .{
+                @tagName(diag.phase),
+                diag.sourceFile(),
+                diag.detail.location.line,
+                diag.detail.location.column,
+                diag.detail.fieldPath(),
+                @errorName(err),
+            });
+            return 1;
+        };
+        defer plan.deinit();
+
+        const res = try controller_run.executeOverDds(io, alloc, &plan, .{
+            .mgmt_domain_id = mgmt_domain,
+            .candidate_domain_id = candidate_domain,
+            .node_bindings = node_bindings.items,
+            .artifact_dir = artifact_dir,
+        });
+        const run_hex = common.guid.formatHex(res.run_id);
+        const line = try std.fmt.allocPrint(alloc, "RUN OK: {s} run_id={s} states={d} artifacts={d} cmds={d} events={d} chunks={d}\n", .{
+            plan.name,
+            run_hex,
+            res.states_completed,
+            res.artifacts_collected,
+            res.stats.commands_sent,
+            res.stats.events_received,
+            res.stats.chunks_received,
+        });
+        defer alloc.free(line);
+        try writeStdout(io, line);
+        return if (res.ok) 0 else 1;
     }
 
     if (std.mem.eql(u8, subcmd, "validate") or std.mem.eql(u8, subcmd, "plan")) {
@@ -221,7 +313,7 @@ pub fn main(init: std.process.Init) !u8 {
         return if (audit.overallPass()) 0 else 1;
     }
 
-    std.debug.print("zzest: unknown command '{s}' (try --version, validate, plan, or m0-run)\n", .{subcmd});
+    std.debug.print("zzest: unknown command '{s}' (try --version, validate, plan, run, or m0-run)\n", .{subcmd});
     return 2;
 }
 
