@@ -8,6 +8,7 @@
         "build.zig.zon",
         "zzest_probe.idl",
         "zzest_ipc.idl",
+        "zzest_control.idl",
         "zzest_resources.idl",
         "zzest_scenario.idl",
     },
