@@ -101,26 +101,26 @@ pub const ManagedChild = struct {
         errdefer child.kill(io);
 
         if (comptime is_windows) {
-            var job: ?win.HANDLE = null;
-            if (child.id) |proc_handle| {
-                if (win.CreateJobObjectW(null, null)) |h_job| {
-                    var info = win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{};
-                    info.BasicLimitInformation.LimitFlags = win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                    if (win.SetInformationJobObject(
-                        h_job,
-                        win.JobObjectExtendedLimitInformation,
-                        &info,
-                        @sizeOf(win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
-                    ) != .FALSE and win.AssignProcessToJobObject(h_job, proc_handle) != .FALSE) {
-                        job = h_job;
-                    } else {
-                        _ = win.CloseHandle(h_job);
-                    }
-                }
+            const proc_handle = child.id orelse return error.JobObjectSetupFailed;
+            const h_job = win.CreateJobObjectW(null, null) orelse return error.JobObjectSetupFailed;
+            errdefer _ = win.CloseHandle(h_job);
+
+            var info = win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{};
+            info.BasicLimitInformation.LimitFlags = win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (win.SetInformationJobObject(
+                h_job,
+                win.JobObjectExtendedLimitInformation,
+                &info,
+                @sizeOf(win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+            ) == .FALSE) {
+                return error.JobObjectSetupFailed;
+            }
+            if (win.AssignProcessToJobObject(h_job, proc_handle) == .FALSE) {
+                return error.JobObjectSetupFailed;
             }
             return .{
                 .child = child,
-                .job_handle = job,
+                .job_handle = h_job,
             };
         } else {
             return .{
@@ -161,19 +161,21 @@ pub const ManagedChild = struct {
     }
 
     /// Bounded two-stage process-tree termination (spec §10, A09):
-    ///   1. POSIX: sends SIGTERM to `-pgid` and waits up to `grace_ms`.
+    ///   1. POSIX: sends SIGTERM to `-pgid` and waits up to `grace_ms` for both
+    ///      the direct child AND all process-group descendants to exit.
     ///      Windows: waits up to `grace_ms` for cooperative exit.
-    ///   2. If still alive, sends SIGKILL to `-pgid` (POSIX) or calls
-    ///      `TerminateJobObject` (Windows) and reaps within `force_ms`.
-    /// Returns true if the process exited cleanly during grace, false if forced.
+    ///   2. If still alive (or descendants remain in `-pgid`), sends SIGKILL to
+    ///      `-pgid` (POSIX) or calls `TerminateJobObject` (Windows) and reaps
+    ///      within `force_ms`.
+    /// Returns true if the entire tree exited cleanly during grace, false if forced.
     pub fn terminateBounded(self: *ManagedChild, io: std.Io, grace_ms: u32, force_ms: u32) bool {
-        if (self.reaped) return true;
-
         if (comptime is_windows) {
+            if (self.reaped) return true;
             if (self.child.id) |h| {
                 const rc = win.WaitForSingleObject(h, @min(grace_ms, 0xFFFF_FFFE));
                 if (rc == win.WAIT_OBJECT_0) {
-                    const term = self.child.wait(io) catch .{ .unknown = 1 };
+                    const term: std.process.Child.Term = self.child.wait(io) catch .{ .unknown = 1 };
+                    // Closing the KILL_ON_JOB_CLOSE job handle cleans up any surviving descendants.
                     self.finishCleanup();
                     self.last_term = term;
                     return true;
@@ -188,25 +190,30 @@ pub const ManagedChild = struct {
             self.kill(io);
             return false;
         } else {
+            if (self.reaped and !self.posixGroupAlive()) return true;
+
             if (self.pgid > 0) {
                 _ = std.c.kill(-self.pgid, std.posix.SIG.TERM);
             }
-            if ((self.pollPosixExit(io, grace_ms) catch null) != null) {
+            if (self.waitPosixGroupGone(io, grace_ms)) {
+                self.pgid = 0;
                 return true;
             }
             if (self.pgid > 0) {
                 _ = std.c.kill(-self.pgid, std.posix.SIG.KILL);
             }
-            if ((self.pollPosixExit(io, force_ms) catch null) == null) {
+            if (!self.waitPosixGroupGone(io, force_ms)) {
                 self.kill(io);
+            } else {
+                self.pgid = 0;
             }
             return false;
         }
     }
 
     pub fn kill(self: *ManagedChild, io: std.Io) void {
-        if (self.reaped) return;
         if (comptime is_windows) {
+            if (self.reaped) return;
             if (self.job_handle) |h_job| {
                 _ = win.TerminateJobObject(h_job, 1);
             }
@@ -215,11 +222,59 @@ pub const ManagedChild = struct {
         } else {
             if (self.pgid > 0) {
                 _ = std.c.kill(-self.pgid, std.posix.SIG.KILL);
+                if (!self.posixGroupAlive()) self.pgid = 0;
             }
-            self.child.kill(io);
-            self.reaped = true;
+            if (!self.reaped) {
+                self.child.kill(io);
+                self.reaped = true;
+            }
         }
         self.last_term = .{ .unknown = 1 };
+    }
+
+    fn posixGroupAlive(self: *const ManagedChild) bool {
+        if (comptime is_windows) return false;
+        if (self.pgid <= 0) return false;
+        const rc = std.c.kill(-self.pgid, @fromBackingInt(0));
+        if (rc == 0) return true;
+        return std.posix.errno(rc) != .SRCH;
+    }
+
+    fn waitPosixGroupGone(self: *ManagedChild, io: std.Io, timeout_ms: u32) bool {
+        if (comptime is_windows) unreachable;
+        const now_raw = std.Io.Clock.awake.now(io).nanoseconds;
+        const start_ns: u64 = if (now_raw > 0) @intCast(now_raw) else 0;
+        const deadline_ns = std.math.add(u64, start_ns, @as(u64, timeout_ms) * std.time.ns_per_ms) catch std.math.maxInt(u64);
+
+        while (true) {
+            if (!self.reaped) {
+                if (self.child.id) |pid| {
+                    var status: c_int = 0;
+                    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+                    if (rc == pid) {
+                        self.child.id = null;
+                        self.reaped = true;
+                        self.last_term = decodePosixStatus(status);
+                    } else if (rc < 0 and std.posix.errno(rc) != .INTR) {
+                        self.child.id = null;
+                        self.reaped = true;
+                    }
+                } else {
+                    self.reaped = true;
+                }
+            }
+            if (self.reaped and !self.posixGroupAlive()) return true;
+
+            const cur_raw = std.Io.Clock.awake.now(io).nanoseconds;
+            const cur_ns: u64 = if (cur_raw > 0) @intCast(cur_raw) else 0;
+            if (cur_ns >= deadline_ns) return false;
+
+            const sleep_dur = std.Io.Clock.Duration{
+                .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms },
+                .clock = .awake,
+            };
+            sleep_dur.sleep(io) catch {};
+        }
     }
 
     fn finishCleanup(self: *ManagedChild) void {
@@ -326,4 +381,22 @@ test "A09: ManagedChild terminateBounded cleans up descendant process tree" {
     const graceful = tree.terminateBounded(io, 100, 1_000);
     try std.testing.expect(!graceful);
     try std.testing.expect(tree.reaped);
+
+    // POSIX: direct child exits on SIGTERM while a grandchild traps SIGTERM;
+    // terminateBounded must continue cleaning the process group until grandchild dies.
+    if (comptime !is_windows) {
+        var orphan_tree = try ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "(trap '' TERM; exec sleep 30) & wait" },
+            .{ .stdout = .ignore, .stderr = .ignore },
+        );
+        defer orphan_tree.kill(io);
+        brief.sleep(io) catch {};
+        const pgid = orphan_tree.pgid;
+        const orphan_graceful = orphan_tree.terminateBounded(io, 100, 1_000);
+        try std.testing.expect(!orphan_graceful);
+        try std.testing.expect(orphan_tree.reaped);
+        const probe = std.c.kill(-pgid, @fromBackingInt(0));
+        try std.testing.expect(probe != 0 and std.posix.errno(probe) == .SRCH);
+    }
 }

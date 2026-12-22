@@ -43,20 +43,30 @@ pub const BundleWriter = struct {
     }
 
     /// Validates that `name` is a flat, opaque artifact filename (spec §7.4:
-    /// never allow sender-supplied arbitrary destination paths or traversals).
+    /// never allow sender-supplied arbitrary destination paths, traversals,
+    /// hidden/temp names, or reserved bundle metadata names).
     pub fn isValidArtifactName(name: []const u8) bool {
         if (name.len == 0 or name.len > 128) return false;
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+        if (name[0] == '.') return false;
+        if (std.ascii.eqlIgnoreCase(name, "COMPLETE") or
+            std.ascii.eqlIgnoreCase(name, "PARTIAL") or
+            std.ascii.eqlIgnoreCase(name, "manifest.txt"))
+        {
+            return false;
+        }
         for (name) |c| {
             if (c == '/' or c == '\\' or c == ':' or c == 0) return false;
         }
         return true;
     }
 
-    /// Atomically writes one artifact (temp file + rename), enforcing `max_bundle_bytes`,
-    /// and records its SHA-256 digest in the bundle manifest.
+    /// Atomically writes one artifact (temp file + rename), enforcing unique
+    /// artifact names and `max_bundle_bytes`, and records its SHA-256 digest.
     pub fn writeArtifact(self: *BundleWriter, io: std.Io, name: []const u8, data: []const u8) !ArtifactEntry {
         if (!isValidArtifactName(name)) return error.InvalidArtifactName;
+        for (self.entries.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing.name, name)) return error.DuplicateArtifact;
+        }
         const next_total = std.math.add(u64, self.total_bytes, data.len) catch return error.BudgetExceeded;
         if (next_total > self.max_bundle_bytes) return error.BudgetExceeded;
 
