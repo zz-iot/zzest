@@ -8,6 +8,8 @@ const zzdds = @import("zzdds");
 const control_options = @import("control_options");
 const common = @import("zzest_common");
 const node_runner = @import("node_runner.zig");
+const node_daemon = @import("node_daemon.zig");
+const mgmt_dds = @import("mgmt_dds.zig");
 const report = @import("report.zig");
 const codec = @import("ipc_codec.zig");
 
@@ -28,13 +30,67 @@ pub fn main(init: std.process.Init) !u8 {
 
     const subcmd = args.next() orelse "--version";
     if (std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "info")) {
-        const line = try std.fmt.allocPrint(alloc, "zzest-node 0.1.0-m0 (stable zzdds={s}, ipc=v{d}.{d})\n", .{
+        const line = try std.fmt.allocPrint(alloc, "zzest-node 0.1.0-m2 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
             control_options.control_zzdds_pin,
+            control_options.control_zidl_pin,
             common.frame.PROTOCOL_MAJOR,
             common.frame.PROTOCOL_MINOR,
         });
         defer alloc.free(line);
         try writeStdout(io, line);
+        return 0;
+    }
+
+    if (std.mem.eql(u8, subcmd, "serve")) {
+        var label: ?[]const u8 = null;
+        var worker_bin: ?[]const u8 = null;
+        var worker_version: []const u8 = "zzdds-candidate";
+        var mgmt_domain: u32 = mgmt_dds.DEFAULT_MGMT_DOMAIN_ID;
+        var dry_run = false;
+        var once = false;
+        var max_lifetime_ms: u64 = 0;
+
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--label")) {
+                label = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.eql(u8, arg, "--worker")) {
+                worker_bin = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.eql(u8, arg, "--worker-version")) {
+                worker_version = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.eql(u8, arg, "--mgmt-domain")) {
+                const v = args.next() orelse return error.MissingArgument;
+                mgmt_domain = try std.fmt.parseInt(u32, v, 10);
+            } else if (std.mem.eql(u8, arg, "--dry-run")) {
+                dry_run = true;
+            } else if (std.mem.eql(u8, arg, "--once")) {
+                once = true;
+            } else if (std.mem.eql(u8, arg, "--max-lifetime-ms")) {
+                const v = args.next() orelse return error.MissingArgument;
+                max_lifetime_ms = try std.fmt.parseInt(u64, v, 10);
+            } else {
+                std.debug.print("zzest-node serve: unknown flag '{s}'\n", .{arg});
+                return 2;
+            }
+        }
+
+        const lbl = label orelse {
+            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--mgmt-domain <id>] [--once]\n", .{});
+            return 2;
+        };
+        const bin = worker_bin orelse {
+            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--mgmt-domain <id>] [--once]\n", .{});
+            return 2;
+        };
+
+        try node_daemon.serve(io, alloc, .{
+            .node_label = lbl,
+            .worker_bin = bin,
+            .worker_version = worker_version,
+            .mgmt_domain_id = mgmt_domain,
+            .dry_run = dry_run,
+            .once = once,
+            .max_lifetime_ms = max_lifetime_ms,
+        });
         return 0;
     }
 
@@ -79,7 +135,7 @@ pub fn main(init: std.process.Init) !u8 {
         return if (audit.overallPass()) 0 else 1;
     }
 
-    std.debug.print("zzest-node: unknown command '{s}' (try --version or m0-run)\n", .{subcmd});
+    std.debug.print("zzest-node: unknown command '{s}' (try --version, serve, or m0-run)\n", .{subcmd});
     return 2;
 }
 
