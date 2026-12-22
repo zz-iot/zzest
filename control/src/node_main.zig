@@ -46,6 +46,7 @@ pub fn main(init: std.process.Init) !u8 {
         var worker_bin: ?[]const u8 = null;
         var worker_version: []const u8 = "zzdds-candidate";
         var mgmt_domain: u32 = mgmt_dds.DEFAULT_MGMT_DOMAIN_ID;
+        var dry_run = false;
         var once = false;
         var max_lifetime_ms: u64 = 0;
 
@@ -59,6 +60,8 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, arg, "--mgmt-domain")) {
                 const v = args.next() orelse return error.MissingArgument;
                 mgmt_domain = try std.fmt.parseInt(u32, v, 10);
+            } else if (std.mem.eql(u8, arg, "--dry-run")) {
+                dry_run = true;
             } else if (std.mem.eql(u8, arg, "--once")) {
                 once = true;
             } else if (std.mem.eql(u8, arg, "--max-lifetime-ms")) {
@@ -84,6 +87,7 @@ pub fn main(init: std.process.Init) !u8 {
             .worker_bin = bin,
             .worker_version = worker_version,
             .mgmt_domain_id = mgmt_domain,
+            .dry_run = dry_run,
             .once = once,
             .max_lifetime_ms = max_lifetime_ms,
         });

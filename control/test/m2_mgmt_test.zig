@@ -195,9 +195,16 @@ test "Live zzest.control.v1 DDS management plane: 2 nodes, full state lifecycle,
     try std.testing.expectError(error.ManagementCandidateDomainCollision, controller_run.executeOverDds(io, alloc, &plan, .{
         .mgmt_domain_id = 180,
         .candidate_domain_id = 180,
+        .dry_run = true,
+    }));
+    // Non-dry-run explicitly rejected until M3 candidate worker orchestration lands.
+    try std.testing.expectError(error.WorkerExecutionNotSupported, controller_run.executeOverDds(io, alloc, &plan, .{
+        .mgmt_domain_id = 180,
+        .candidate_domain_id = 181,
+        .dry_run = false,
     }));
 
-    // Launch two live zzest-node serve threads on management domain 180.
+    // Launch two live zzest-node serve threads on management domain 180 (in dry-run mode).
     const NodeThreadArgs = struct {
         io: std.Io,
         alloc: std.mem.Allocator,
@@ -212,6 +219,7 @@ test "Live zzest.control.v1 DDS management plane: 2 nodes, full state lifecycle,
                 .node_label = a.label,
                 .worker_bin = a.worker_path,
                 .mgmt_domain_id = a.mgmt_domain,
+                .dry_run = true,
                 .once = true,
                 .max_lifetime_ms = 15_000,
             }) catch |e| {
@@ -222,18 +230,22 @@ test "Live zzest.control.v1 DDS management plane: 2 nodes, full state lifecycle,
 
     var n1 = NodeThreadArgs{ .io = io, .alloc = alloc, .label = "population", .worker_path = worker_path, .mgmt_domain = 180 };
     var n2 = NodeThreadArgs{ .io = io, .alloc = alloc, .label = "arrival", .worker_path = worker_path, .mgmt_domain = 180 };
-    const th1 = try std.Thread.spawn(.{}, Runner.run, .{&n1});
-    const th2 = try std.Thread.spawn(.{}, Runner.run, .{&n2});
+    var res: controller_run.RunResult = undefined;
+    {
+        const th1 = try std.Thread.spawn(.{}, Runner.run, .{&n1});
+        defer th1.join();
+        const th2 = try std.Thread.spawn(.{}, Runner.run, .{&n2});
+        defer th2.join();
 
-    const res = try controller_run.executeOverDds(io, alloc, &plan, .{
-        .mgmt_domain_id = 180,
-        .candidate_domain_id = 181,
-        .discovery_timeout_ms = 10_000,
-        .command_timeout_ms = 5_000,
-        .artifact_dir = bundle_dir,
-    });
-    th1.join();
-    th2.join();
+        res = try controller_run.executeOverDds(io, alloc, &plan, .{
+            .mgmt_domain_id = 180,
+            .candidate_domain_id = 181,
+            .discovery_timeout_ms = 10_000,
+            .command_timeout_ms = 5_000,
+            .artifact_dir = bundle_dir,
+            .dry_run = true,
+        });
+    }
     try std.testing.expectEqual(@as(?anyerror, null), n1.err);
     try std.testing.expectEqual(@as(?anyerror, null), n2.err);
     try std.testing.expect(res.ok);

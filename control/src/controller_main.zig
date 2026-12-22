@@ -45,6 +45,8 @@ pub fn main(init: std.process.Init) !u8 {
         var mgmt_domain: u32 = mgmt_dds.DEFAULT_MGMT_DOMAIN_ID;
         var candidate_domain: u32 = common.fixture.DEFAULT_DOMAIN_ID;
         var artifact_dir: ?[]const u8 = null;
+        var dry_run = false;
+        var rep_override: ?u32 = null;
         var node_bindings: std.ArrayList(controller_run.NodeBinding) = .empty;
         defer node_bindings.deinit(alloc);
         var role_overrides: std.ArrayList(planner.RoleCountOverride) = .empty;
@@ -59,6 +61,8 @@ pub fn main(init: std.process.Init) !u8 {
                 candidate_domain = try std.fmt.parseInt(u32, v, 10);
             } else if (std.mem.eql(u8, arg, "--artifact-dir")) {
                 artifact_dir = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.eql(u8, arg, "--dry-run")) {
+                dry_run = true;
             } else if (std.mem.eql(u8, arg, "--node")) {
                 const kv = args.next() orelse return error.MissingArgument;
                 const eq = std.mem.indexOfScalar(u8, kv, '=') orelse {
@@ -71,7 +75,9 @@ pub fn main(init: std.process.Init) !u8 {
                 const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.InvalidArgument;
                 const key = kv[0..eq];
                 const val = kv[eq + 1 ..];
-                if (std.mem.startsWith(u8, key, "role.") and std.mem.endsWith(u8, key, ".count") and key.len > "role.".len + ".count".len) {
+                if (std.mem.eql(u8, key, "run.repetitions")) {
+                    rep_override = try std.fmt.parseInt(u32, val, 10);
+                } else if (std.mem.startsWith(u8, key, "role.") and std.mem.endsWith(u8, key, ".count") and key.len > "role.".len + ".count".len) {
                     const rn = key["role.".len .. key.len - ".count".len];
                     const cnt = try std.fmt.parseInt(u32, val, 10);
                     try role_overrides.append(alloc, .{ .role_name = rn, .count = cnt });
@@ -96,7 +102,10 @@ pub fn main(init: std.process.Init) !u8 {
         };
 
         var diag: planner.Diagnostic = .{};
-        var plan = planner.planFromFile(io, alloc, path, .{ .role_counts = role_overrides.items }, &diag) catch |err| {
+        var plan = planner.planFromFile(io, alloc, path, .{
+            .role_counts = role_overrides.items,
+            .repetitions = rep_override,
+        }, &diag) catch |err| {
             std.debug.print("zzest run: {s} at {s}:{d}:{d} ({s}): {s}\n", .{
                 @tagName(diag.phase),
                 diag.sourceFile(),
@@ -114,9 +123,10 @@ pub fn main(init: std.process.Init) !u8 {
             .candidate_domain_id = candidate_domain,
             .node_bindings = node_bindings.items,
             .artifact_dir = artifact_dir,
+            .dry_run = dry_run,
         });
         const run_hex = common.guid.formatHex(res.run_id);
-        const line = try std.fmt.allocPrint(alloc, "RUN OK: {s} run_id={s} states={d} artifacts={d} cmds={d} events={d} chunks={d}\n", .{
+        const line = try std.fmt.allocPrint(alloc, "DRY-RUN OK (management plane only): {s} run_id={s} states={d} artifacts={d} cmds={d} events={d} chunks={d}\n", .{
             plan.name,
             run_hex,
             res.states_completed,

@@ -18,6 +18,7 @@ const codec = @import("control_codec.zig");
 const proto = @import("protocol.zig");
 const xfer = @import("artifact_transfer.zig");
 const mgmt = @import("mgmt_dds.zig");
+const node_daemon = @import("node_daemon.zig");
 const planner = @import("planner.zig");
 const bundle = @import("bundle.zig");
 const ctrl = codec.types;
@@ -36,6 +37,8 @@ pub const RunOptions = struct {
     discovery_timeout_ms: u64 = 10_000,
     command_timeout_ms: u64 = 5_000,
     artifact_dir: ?[]const u8 = null,
+    /// Must be true in M2b (management-plane orchestration dry-run without candidate workers).
+    dry_run: bool = false,
 };
 
 pub const AdmittedNode = struct {
@@ -68,6 +71,14 @@ pub fn executeOverDds(
     // Spec §5: management and candidate domains must be distinct.
     if (opts.mgmt_domain_id == opts.candidate_domain_id) {
         return error.ManagementCandidateDomainCollision;
+    }
+    // Never claim a candidate run passed without launching workers (spec §10).
+    if (!opts.dry_run) {
+        return error.WorkerExecutionNotSupported;
+    }
+    // Reject repetitions > 1 explicitly rather than silently running only once.
+    if (plan.repetitions != 1) {
+        return error.MultipleRepetitionsNotSupported;
     }
 
     var controller_inc: [16]u8 = undefined;
@@ -121,6 +132,7 @@ pub fn executeOverDds(
         while (try ep.takeNodeStatus(&status_sample)) {
             if (status_sample.protocol_major != common.frame.PROTOCOL_MAJOR) continue;
             if (status_sample.availability != .NODE_AVAILABLE) continue;
+            if (opts.dry_run and (status_sample.capabilities_mask & node_daemon.CAP_MGMT_DRY_RUN) == 0) continue;
             const adv_label = status_sample.node_label.slice();
 
             // Match against any unfulfilled required plan node label.
@@ -152,11 +164,14 @@ pub fn executeOverDds(
     }
 
     var next_cmd_id: u64 = 1;
-    var reserved = false;
-    defer if (reserved) {
+    // Enable release cleanup BEFORE sending CMD_RESERVE so partial admission
+    // failures always release any node that accepted reservation (CMD_RELEASE is idempotent).
+    var release_needed = true;
+    defer if (release_needed) {
         releaseAllNodes(io, alloc, &ep, controller_inc, run_id, admitted[0..admitted_count], &next_cmd_id);
     };
 
+    const run_deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), plan.run_timeout_ns) catch std.math.maxInt(u64);
     const cmd_timeout_ns = opts.command_timeout_ms * std.time.ns_per_ms;
 
     // 2. RESERVE -> INSTALL_PLAN -> LAUNCH
@@ -168,7 +183,6 @@ pub fn executeOverDds(
         .domain_id = opts.candidate_domain_id,
         .timeout_ns = cmd_timeout_ns,
     }, &next_cmd_id);
-    reserved = true;
 
     try runBarrierPhase(io, alloc, &ep, controller_inc, run_id, plan.plan_hash, admitted[0..admitted_count], .{
         .kind = .CMD_INSTALL_PLAN,
@@ -226,10 +240,17 @@ pub fn executeOverDds(
         }, &next_cmd_id);
 
         if (st.duration_ns) |dur_ns| {
-            // Bounded local observation window for duration states.
-            const sleep_ns: i96 = @intCast(@min(dur_ns, 5 * std.time.ns_per_s));
-            const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = sleep_ns }, .clock = .awake };
-            d.sleep(io) catch {};
+            // Honor the full declared state duration while still enforcing run_deadline_ns.
+            const target_ns = std.math.add(u64, common.clock.monotonicNs(io), dur_ns) catch std.math.maxInt(u64);
+            while (true) {
+                const cur_ns = common.clock.monotonicNs(io);
+                if (cur_ns >= run_deadline_ns) return error.RunTimeout;
+                if (cur_ns >= target_ns) break;
+                const rem = @min(target_ns - cur_ns, run_deadline_ns - cur_ns);
+                const step = @min(rem, 50 * std.time.ns_per_ms);
+                const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = @intCast(step) }, .clock = .awake };
+                d.sleep(io) catch {};
+            }
         }
 
         try runBarrierPhase(io, alloc, &ep, controller_inc, run_id, plan.plan_hash, admitted[0..admitted_count], .{
@@ -283,7 +304,7 @@ pub fn executeOverDds(
 
     // 6. RELEASE explicitly before marking complete.
     releaseAllNodes(io, alloc, &ep, controller_inc, run_id, admitted[0..admitted_count], &next_cmd_id);
-    reserved = false;
+    release_needed = false;
 
     if (bw) |*w| {
         try w.publishComplete(io);
@@ -407,6 +428,32 @@ fn runBarrierPhase(
             .failed_timeout => error.CommandTimeout,
             else => error.CommandRejected,
         };
+    }
+
+    // Reclaim cached command outcomes on nodes via CMD_ACK_EVENT so long scenarios
+    // with > 16 states never exhaust TargetProtocol's 64-slot outcome cache (spec §7.2).
+    if (params.kind != .CMD_RESERVE and params.kind != .CMD_INSTALL_PLAN and params.kind != .CMD_RELEASE) {
+        for (nodes, barrier.slots) |node, slot| {
+            const ack_cid = next_cmd_id.*;
+            next_cmd_id.* += 1;
+            const ack_cmd = proto.makeCommand(.{
+                .run_id = .{ .value = run_id },
+                .node_incarnation = .{ .value = node.node_incarnation },
+                .process_id = 0,
+                .header = .{
+                    .protocol_major = common.frame.PROTOCOL_MAJOR,
+                    .protocol_minor = common.frame.PROTOCOL_MINOR,
+                    .controller_incarnation = .{ .value = controller_inc },
+                    .run_id = .{ .value = run_id },
+                    .node_incarnation = .{ .value = node.node_incarnation },
+                    .process_id = 0,
+                    .command_id = ack_cid,
+                },
+                .kind = .CMD_ACK_EVENT,
+                .chunk_offset = slot.command_id,
+            });
+            ep.writeCommand(io, ack_cmd, barrier.deadline_ns) catch {};
+        }
     }
 }
 
