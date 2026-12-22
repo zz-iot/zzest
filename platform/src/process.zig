@@ -304,10 +304,18 @@ pub const ManagedChild = struct {
             const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
             if (rc == pid) {
                 self.child.id = null;
-                self.pgid = 0;
                 self.reaped = true;
                 const term = decodePosixStatus(status);
                 self.last_term = term;
+                // Clean up any background descendants left in the process group
+                // before retiring pgid (spec §10, A09).
+                if (self.pgid > 0) {
+                    if (self.posixGroupAlive()) {
+                        _ = std.c.kill(-self.pgid, std.posix.SIG.KILL);
+                        _ = self.waitPosixGroupGone(io, 1_000);
+                    }
+                    self.pgid = 0;
+                }
                 return term;
             }
             if (rc < 0 and std.posix.errno(rc) != .INTR) {
@@ -361,6 +369,23 @@ test "ManagedChild waitBounded handles clean exit and forced kill on timeout" {
     var stuck = try ManagedChild.spawnWithOptions(io, stuck_argv, .{ .stdout = .ignore, .stderr = .ignore });
     defer stuck.kill(io);
     try std.testing.expectError(error.ExitTimeout, stuck.waitBounded(io, 50));
+
+    // POSIX: direct child exits cleanly after spawning a background descendant;
+    // waitBounded must clean up the process group before retiring pgid.
+    if (comptime !is_windows) {
+        var bg = try ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "sleep 30 & exit 0" },
+            .{ .stdout = .ignore, .stderr = .ignore },
+        );
+        defer bg.kill(io);
+        const bg_pgid = bg.pgid;
+        const bg_term = try bg.waitBounded(io, 2_000);
+        try std.testing.expect(bg_term.success());
+        try std.testing.expectEqual(@as(std.posix.pid_t, 0), bg.pgid);
+        const probe = std.c.kill(-bg_pgid, @fromBackingInt(0));
+        try std.testing.expect(probe != 0 and std.posix.errno(probe) == .SRCH);
+    }
 }
 
 test "A09: ManagedChild terminateBounded cleans up descendant process tree" {
