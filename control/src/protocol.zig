@@ -332,6 +332,10 @@ pub const TargetProtocol = struct {
         };
         if (!valid_transition) return self.reject(.out_of_order);
 
+        if (cmd.kind == .CMD_PREPARE and cmd.deadline_ms > 0) {
+            const add_ns = std.math.mul(u64, cmd.deadline_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+            self.state_deadline_ns = std.math.add(u64, now_ns, add_ns) catch std.math.maxInt(u64);
+        }
         if (cmd.kind == .CMD_APPLY) {
             self.lifecycle = .STATE_EXECUTING;
         }
@@ -387,10 +391,6 @@ pub const TargetProtocol = struct {
                 self.current_state_id = inf.state_id;
                 self.current_epoch = inf.occurrence_epoch;
                 self.phase = .prepared;
-                if (inf.deadline_ms > 0) {
-                    const add_ns = std.math.mul(u64, inf.deadline_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
-                    self.state_deadline_ns = std.math.add(u64, inf.accepted_ns, add_ns) catch std.math.maxInt(u64);
-                }
             },
             .CMD_ARM => {
                 self.phase = .armed;
