@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     const zidl_cdr_mod = zzdds_dep.module("zidl_cdr");
     const zidl_bindings_mod = zzdds_dep.module("zidl_bindings");
     const zidl_exe = zzdds_dep.artifact("zidl");
+    const zidl_plugin_exe = zzdds_dep.artifact("zidl-gen-zzdds");
 
     const common_dep = b.dependency("zzest_common", .{
         .target = target,
@@ -44,6 +45,26 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
+            .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
+        },
+    });
+
+    // Generate DDS management plane topic wrappers from idl/zzest_control.idl
+    // using the stable control plane's own zidl + zidl-gen-zzdds plugin (spec §7.2).
+    const gen_ctrl = b.addRunArtifact(zidl_exe);
+    gen_ctrl.addArgs(&.{ "-b", "zig", "--single-file", "--no-typeobject-support", "--plugin", "zzdds", "--plugin-path" });
+    gen_ctrl.addPrefixedFileArg("zzdds=", zidl_plugin_exe.getEmittedBin());
+    gen_ctrl.addArg("-o");
+    const ctrl_gen_dir = gen_ctrl.addOutputDirectoryArg("zzest-control-generated");
+    gen_ctrl.addFileArg(idl_dep.path("zzest_control.idl"));
+
+    const ctrl_gen_mod = b.createModule(.{
+        .root_source_file = ctrl_gen_dir.path(b, "zzest_control_zzdds.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zzdds", .module = zzdds_mod },
             .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
             .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
         },
@@ -95,6 +116,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "zzest_common", .module = common_mod },
         .{ .name = "zzest_platform", .module = platform_mod },
         .{ .name = "zzest_ipc_gen", .module = ipc_gen_mod },
+        .{ .name = "zzest_control_gen", .module = ctrl_gen_mod },
         .{ .name = "zzest_resources_gen", .module = resources_gen_mod },
         .{ .name = "zzest_scenario_gen", .module = scenario_gen_mod },
         .{ .name = "control_options", .module = build_opts_mod },
@@ -158,9 +180,22 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const test_step = b.step("test", "Run zzest control plane unit, golden wire, and M1 config tests");
+    const m2_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m2_protocol_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
+    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, and M2 protocol tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
+    test_step.dependOn(&b.addRunArtifact(m2_tests).step);
 
     const m0_tests_llvm = b.addTest(.{
         .name = "zzest-control-m0-tests",
@@ -190,11 +225,28 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const m2_tests_llvm = b.addTest(.{
+        .name = "zzest-control-m2-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m2_protocol_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
     const emit_llvm_step = b.step("emit-tests-llvm", "Install LLVM-compiled test binaries for coverage");
     emit_llvm_step.dependOn(&b.addInstallArtifact(m0_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(m1_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+    emit_llvm_step.dependOn(&b.addInstallArtifact(m2_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
 }
