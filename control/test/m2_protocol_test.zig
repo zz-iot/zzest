@@ -1,5 +1,5 @@
 //! M2a deterministic protocol, wire codec, idempotency, preemption, partial-apply,
-//! deadline-race, and artifact-bundle tests (spec §6, §7, §10, §11, A08, A09).
+//! deadline-race, cache-reclamation, and artifact-bundle tests (spec §6, §7, §10, §11, A08, A09).
 
 const std = @import("std");
 const common = @import("zzest_common");
@@ -41,10 +41,20 @@ fn makeCmd(kind: ctrl.ControlCommandKind, cmd_id: u64, state_id: u32, epoch: u64
     });
 }
 
+fn makeAckEvent(ack_cmd_id: u64, reclaimed_cmd_id: u64) ctrl.ControlCommand {
+    return proto.makeCommand(.{
+        .run_id = .{ .value = RUN_ID },
+        .node_incarnation = .{ .value = NODE_ID },
+        .process_id = 1,
+        .header = baseHeader(ack_cmd_id, 0, 0),
+        .kind = .CMD_ACK_EVENT,
+        .chunk_offset = reclaimed_cmd_id,
+    });
+}
+
 test "zzest_control CDR1-LE roundtrip, trailing-byte, and enum validation" {
     var buf: [4096]u8 = undefined;
 
-    // 1. NodeStatus roundtrip
     const ns = ctrl.NodeStatus{
         .node_incarnation = .{ .value = NODE_ID },
         .protocol_major = 1,
@@ -62,26 +72,22 @@ test "zzest_control CDR1-LE roundtrip, trailing-byte, and enum validation" {
     try std.testing.expectEqual(ctrl.NodeAvailability.NODE_AVAILABLE, ns_dec.availability);
     try std.testing.expectEqualStrings("population", ns_dec.node_label.slice());
 
-    // Trailing bytes rejected
     var with_extra: [4097]u8 = undefined;
     @memcpy(with_extra[0..ns_bytes.len], ns_bytes);
     with_extra[ns_bytes.len] = 0x00;
     try std.testing.expectError(error.TrailingBytes, codec.decode(ctrl.NodeStatus, with_extra[0 .. ns_bytes.len + 1]));
 
-    // Invalid enum discriminant rejected
     var bad_ns = ns;
     bad_ns.availability = @fromBackingInt(99);
     const bad_ns_bytes = try codec.encode(ctrl.NodeStatus, &bad_ns, &buf);
     try std.testing.expectError(error.InvalidEnumValue, codec.decode(ctrl.NodeStatus, bad_ns_bytes));
 
-    // 2. ControlCommand roundtrip & payload hash sensitivity
     const cmd = makeCmd(.CMD_APPLY, 42, 1, 1);
     const cmd_bytes = try codec.encode(ctrl.ControlCommand, &cmd, &buf);
     const cmd_dec = try codec.decode(ctrl.ControlCommand, cmd_bytes);
     try std.testing.expectEqual(ctrl.ControlCommandKind.CMD_APPLY, cmd_dec.kind);
     try std.testing.expectEqualSlices(u8, &cmd.payload_hash.value, &cmd_dec.payload_hash.value);
 
-    // 3. ControlEvent roundtrip
     const ev = ctrl.ControlEvent{
         .run_id = .{ .value = RUN_ID },
         .node_incarnation = .{ .value = NODE_ID },
@@ -98,7 +104,6 @@ test "zzest_control CDR1-LE roundtrip, trailing-byte, and enum validation" {
     try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, ev_dec.kind);
     try std.testing.expectEqual(@as(u32, 16), ev_dec.ready_count);
 
-    // 4. ArtifactChunk roundtrip
     var chunk = ctrl.ArtifactChunk{
         .run_id = .{ .value = RUN_ID },
         .transfer_id = 7,
@@ -117,7 +122,7 @@ test "zzest_control CDR1-LE roundtrip, trailing-byte, and enum validation" {
     try std.testing.expectEqualStrings("hello", chunk_dec.data.slice());
 }
 
-test "A08: full lifecycle, duplicate command idempotency, and command-ID conflict rejection" {
+test "A08: full lifecycle, two-phase command completion, duplicate idempotency, and conflict rejection" {
     var target = proto.TargetProtocol.init(.{
         .controller_incarnation = CTRL_ID,
         .run_id = RUN_ID,
@@ -128,19 +133,23 @@ test "A08: full lifecycle, duplicate command idempotency, and command-ID conflic
         .initial_state = .STATE_CONFIGURING,
     });
 
-    // LAUNCH transitions CONFIGURING -> IDLE
+    // LAUNCH: EVT_ACK_RECEIVED -> caller executes -> finishCommand -> IDLE + EVT_ACK_APPLIED
     const launch = makeCmd(.CMD_LAUNCH, 1, 0, 0);
     const d_launch = target.handleCommand(&launch, 100);
-    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, d_launch.event_kind);
-    try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_IDLE, target.lifecycle);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, d_launch.event_kind);
     try std.testing.expect(d_launch.should_execute);
+    const d_launch_done = try target.finishCommand(true, false, 110);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, d_launch_done.event_kind);
+    try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_IDLE, target.lifecycle);
 
-    // PREPARE -> ARM -> APPLY
+    // PREPARE -> finishCommand -> ARM -> finishCommand -> APPLY
     const prep = makeCmd(.CMD_PREPARE, 2, 1, 1);
-    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, target.handleCommand(&prep, 200).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, target.handleCommand(&prep, 200).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, (try target.finishCommand(true, false, 210)).event_kind);
 
     const arm = makeCmd(.CMD_ARM, 3, 1, 1);
-    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, target.handleCommand(&arm, 300).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, target.handleCommand(&arm, 300).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, (try target.finishCommand(true, false, 310)).event_kind);
 
     const apply = makeCmd(.CMD_APPLY, 4, 1, 1);
     const d_apply = target.handleCommand(&apply, 400);
@@ -161,7 +170,7 @@ test "A08: full lifecycle, duplicate command idempotency, and command-ID conflic
     try std.testing.expect(!d_q.should_execute);
 
     // Finish APPLY (mutates once)
-    const d_done = try target.finishApply(true, true);
+    const d_done = try target.finishCommand(true, true, 470);
     try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, d_done.event_kind);
     try std.testing.expectEqual(@as(u64, 1), target.mutation_count);
 
@@ -183,7 +192,8 @@ test "A08: full lifecycle, duplicate command idempotency, and command-ID conflic
     // Complete state -> END_STATE -> FINALIZE
     try target.markStateComplete();
     const end_st = makeCmd(.CMD_END_STATE, 6, 1, 1);
-    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, target.handleCommand(&end_st, 600).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, target.handleCommand(&end_st, 600).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, (try target.finishCommand(true, false, 610)).event_kind);
     try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_IDLE, target.lifecycle);
 
     // Stale epoch <= last_ended_epoch rejected
@@ -193,11 +203,42 @@ test "A08: full lifecycle, duplicate command idempotency, and command-ID conflic
     try std.testing.expectEqual(proto.RejectReason.stale_epoch, d_stale.reason);
 
     const fin = makeCmd(.CMD_FINALIZE, 8, 0, 0);
-    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, target.handleCommand(&fin, 800).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, target.handleCommand(&fin, 800).event_kind);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, (try target.finishCommand(true, false, 810)).event_kind);
     try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_EXITED, target.lifecycle);
 }
 
-test "A08: stale incarnations, out-of-order frames, preemptive CANCEL, and deadline races" {
+test "A08: failed ARM setup caches EVT_ACK_FAILED instead of false success" {
+    var target = proto.TargetProtocol.init(.{
+        .controller_incarnation = CTRL_ID,
+        .run_id = RUN_ID,
+        .node_incarnation = NODE_ID,
+        .process_id = 1,
+        .plan_hash = PLAN_HASH,
+        .run_deadline_ns = 100 * std.time.ns_per_s,
+    });
+
+    const prep = makeCmd(.CMD_PREPARE, 1, 1, 1);
+    _ = target.handleCommand(&prep, 100);
+    _ = try target.finishCommand(true, false, 110);
+
+    const arm = makeCmd(.CMD_ARM, 2, 1, 1);
+    const d_arm = target.handleCommand(&arm, 200);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, d_arm.event_kind);
+    try std.testing.expect(d_arm.should_execute);
+
+    // Local ARM observation setup fails -> caches EVT_ACK_FAILED
+    const d_fail = try target.finishCommand(false, false, 210);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_FAILED, d_fail.event_kind);
+    try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_FAILED, target.lifecycle);
+
+    // Retry of ARM returns cached EVT_ACK_FAILED (never EVT_ACK_APPLIED)
+    const d_retry = target.handleCommand(&arm, 220);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_FAILED, d_retry.event_kind);
+    try std.testing.expect(d_retry.duplicate_cached);
+}
+
+test "A08: stale incarnations, out-of-order frames, preemptive CANCEL, deadline races, and cache overflow" {
     var target = proto.TargetProtocol.init(.{
         .controller_incarnation = CTRL_ID,
         .run_id = RUN_ID,
@@ -224,8 +265,10 @@ test "A08: stale incarnations, out-of-order frames, preemptive CANCEL, and deadl
     // Prepare -> Arm -> Stuck Apply -> Preemptive CANCEL
     const prep = makeCmd(.CMD_PREPARE, 3, 1, 1);
     _ = target.handleCommand(&prep, 100);
+    _ = try target.finishCommand(true, false, 110);
     const arm = makeCmd(.CMD_ARM, 4, 1, 1);
     _ = target.handleCommand(&arm, 200);
+    _ = try target.finishCommand(true, false, 210);
     const apply = makeCmd(.CMD_APPLY, 5, 1, 1);
     _ = target.handleCommand(&apply, 300);
 
@@ -246,7 +289,7 @@ test "A08: stale incarnations, out-of-order frames, preemptive CANCEL, and deadl
     try std.testing.expectEqual(proto.RejectReason.already_cancelled, d_c2.reason);
     try std.testing.expect(!d_c2.should_execute);
 
-    // Deadline expiry test on a fresh target
+    // Late finishCommand racing state deadline fails with deadline_expired
     var t2 = proto.TargetProtocol.init(.{
         .controller_incarnation = CTRL_ID,
         .run_id = RUN_ID,
@@ -257,12 +300,67 @@ test "A08: stale incarnations, out-of-order frames, preemptive CANCEL, and deadl
     });
     const p2 = makeCmd(.CMD_PREPARE, 1, 1, 1); // deadline_ms = 5_000 -> state_deadline = 5_000_000_100
     _ = t2.handleCommand(&p2, 100);
-    try std.testing.expect(!t2.checkDeadline(5_000_000_099));
-    try std.testing.expect(t2.checkDeadline(5_000_000_100));
+    _ = try t2.finishCommand(true, false, 110);
+    const a2 = makeCmd(.CMD_ARM, 2, 1, 1);
+    _ = t2.handleCommand(&a2, 200);
+    _ = try t2.finishCommand(true, false, 210);
+    const ap2 = makeCmd(.CMD_APPLY, 3, 1, 1);
+    _ = t2.handleCommand(&ap2, 300);
+    const late_done = try t2.finishCommand(true, true, 5_000_000_100);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_FAILED, late_done.event_kind);
+    try std.testing.expectEqual(proto.RejectReason.deadline_expired, late_done.reason);
     try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_FAILED, t2.lifecycle);
+
+    // Outcome cache fails explicitly on overflow and reclaims via CMD_ACK_EVENT (spec §7.2)
+    var t3 = proto.TargetProtocol.init(.{
+        .controller_incarnation = CTRL_ID,
+        .run_id = RUN_ID,
+        .node_incarnation = NODE_ID,
+        .process_id = 1,
+        .plan_hash = PLAN_HASH,
+        .run_deadline_ns = 1_000 * std.time.ns_per_s,
+    });
+    var cid: u64 = 1;
+    var epoch: u64 = 1;
+    // 16 full 4-command states = 64 cached outcomes (fills CACHE_CAPACITY exactly).
+    while (epoch <= 16) : (epoch += 1) {
+        const cp = makeCmd(.CMD_PREPARE, cid, 1, epoch);
+        cid += 1;
+        try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, t3.handleCommand(&cp, epoch * 1000).event_kind);
+        _ = try t3.finishCommand(true, false, epoch * 1000 + 1);
+
+        const ca = makeCmd(.CMD_ARM, cid, 1, epoch);
+        cid += 1;
+        try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, t3.handleCommand(&ca, epoch * 1000 + 2).event_kind);
+        _ = try t3.finishCommand(true, false, epoch * 1000 + 3);
+
+        const cap = makeCmd(.CMD_APPLY, cid, 1, epoch);
+        cid += 1;
+        try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, t3.handleCommand(&cap, epoch * 1000 + 4).event_kind);
+        _ = try t3.finishCommand(true, false, epoch * 1000 + 5);
+
+        const ce = makeCmd(.CMD_END_STATE, cid, 1, epoch);
+        cid += 1;
+        try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, t3.handleCommand(&ce, epoch * 1000 + 6).event_kind);
+        _ = try t3.finishCommand(true, false, epoch * 1000 + 7);
+    }
+    // Reclaiming 1 slot via CMD_ACK_EVENT frees space for 1 more command; without reclamation, next command fails explicitly.
+    const ack_ev = makeAckEvent(999, 1);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_APPLIED, t3.handleCommand(&ack_ev, 50_000).event_kind);
+    const prep17 = makeCmd(.CMD_PREPARE, cid, 1, 17);
+    cid += 1;
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_RECEIVED, t3.handleCommand(&prep17, 50_010).event_kind);
+    _ = try t3.finishCommand(true, false, 50_011);
+
+    // Cache is full again (64/64) -> next command fails session explicitly!
+    const arm17 = makeCmd(.CMD_ARM, cid, 1, 17);
+    const d_full = t3.handleCommand(&arm17, 50_020);
+    try std.testing.expectEqual(ctrl.ControlEventKind.EVT_ACK_FAILED, d_full.event_kind);
+    try std.testing.expectEqual(proto.RejectReason.outcome_cache_full, d_full.reason);
+    try std.testing.expectEqual(ctrl.WorkerLifecycleState.STATE_FAILED, t3.lifecycle);
 }
 
-test "PhaseBarrier: fixed absolute deadline, disconnect after apply, and partial state apply" {
+test "PhaseBarrier: deadline races, disconnect after apply, and out-of-order partial APPLY" {
     const alloc = std.testing.allocator;
     var next_id: u64 = 10;
 
@@ -270,24 +368,34 @@ test "PhaseBarrier: fixed absolute deadline, disconnect after apply, and partial
     var b1 = try proto.PhaseBarrier.init(alloc, .CMD_APPLY, 1, 1, 1_000, 5_000, &.{ 1, 2 }, &next_id);
     defer b1.deinit(alloc);
 
-    // EVT_ACK_RECEIVED does not satisfy the barrier
-    try std.testing.expectEqual(proto.BarrierStatus.pending, b1.onEvent(1, 10, .EVT_ACK_RECEIVED));
-    try std.testing.expectEqual(proto.BarrierStatus.pending, b1.onEvent(2, 11, .EVT_ACK_RECEIVED));
+    try std.testing.expectEqual(proto.BarrierStatus.pending, b1.onEvent(1, 10, .EVT_ACK_RECEIVED, 2_000));
+    try std.testing.expectEqual(proto.BarrierStatus.pending, b1.onEvent(2, 11, .EVT_ACK_RECEIVED, 2_000));
     try std.testing.expect(b1.canRetry(1, 3_000));
 
-    // Worker 1 applies; worker 2 disconnects before ACK_APPLIED -> failed_partial_apply
-    try std.testing.expectEqual(proto.BarrierStatus.pending, b1.onEvent(1, 10, .EVT_ACK_APPLIED));
+    try std.testing.expectEqual(proto.BarrierStatus.pending, b1.onEvent(1, 10, .EVT_ACK_APPLIED, 3_500));
     try std.testing.expectEqual(proto.BarrierStatus.failed_partial_apply, b1.onDisconnect(2));
 
-    // 2. Fixed absolute deadline never extends on retries
-    var b2 = try proto.PhaseBarrier.init(alloc, .CMD_ARM, 1, 1, 10_000, 5_000, &.{ 1, 2 }, &next_id);
-    defer b2.deinit(alloc);
-    try std.testing.expect(b2.canRetry(1, 14_999));
-    try std.testing.expect(!b2.canRetry(1, 15_000));
-    try std.testing.expectEqual(proto.BarrierStatus.failed_timeout, b2.checkDeadline(15_000));
+    // 2. Out-of-order partial APPLY: worker 1 rejects BEFORE worker 2's EVT_ACK_APPLIED arrives
+    var b_ooo = try proto.PhaseBarrier.init(alloc, .CMD_APPLY, 1, 1, 1_000, 5_000, &.{ 1, 2 }, &next_id);
+    defer b_ooo.deinit(alloc);
+    try std.testing.expectEqual(proto.BarrierStatus.failed_rejected, b_ooo.onEvent(1, 12, .EVT_ACK_REJECTED, 2_000));
+    try std.testing.expectEqual(proto.BarrierStatus.failed_partial_apply, b_ooo.onEvent(2, 13, .EVT_ACK_APPLIED, 2_100));
+    try std.testing.expect(b_ooo.anyApplied());
+
+    // 3. Deadline race: event at deadline - 1 succeeds; event at exactly deadline fails timeout
+    var b_ok = try proto.PhaseBarrier.init(alloc, .CMD_ARM, 1, 1, 10_000, 5_000, &.{1}, &next_id);
+    defer b_ok.deinit(alloc);
+    try std.testing.expectEqual(proto.BarrierStatus.satisfied, b_ok.onEvent(1, 14, .EVT_ACK_APPLIED, 14_999));
+
+    var b_exp = try proto.PhaseBarrier.init(alloc, .CMD_ARM, 1, 1, 10_000, 5_000, &.{ 1, 2 }, &next_id);
+    defer b_exp.deinit(alloc);
+    try std.testing.expect(b_exp.canRetry(1, 14_999));
+    try std.testing.expect(!b_exp.canRetry(1, 15_000));
+    try std.testing.expectEqual(proto.BarrierStatus.failed_timeout, b_exp.onEvent(1, 15, .EVT_ACK_APPLIED, 15_000));
+    try std.testing.expectEqual(proto.BarrierStatus.failed_timeout, b_exp.checkDeadline(15_001));
 }
 
-test "A09: BundleWriter atomic publication, path-traversal rejection, budget limit, and PARTIAL markers" {
+test "A09: BundleWriter atomic publication, reserved/duplicate rejection, budget limit, and PARTIAL markers" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -299,14 +407,22 @@ test "A09: BundleWriter atomic publication, path-traversal rejection, budget lim
     var bw = try bundle.BundleWriter.init(io, alloc, dir_path, 128);
     defer bw.deinit();
 
-    // Path traversal rejected (spec §7.4)
+    // Path traversal, hidden/temp, and reserved metadata names rejected (case-insensitively)
     try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "../escape.txt", "bad"));
     try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "sub/file.txt", "bad"));
     try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "C:drive.txt", "bad"));
+    try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, ".hidden.tmp", "bad"));
+    try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "COMPLETE", "bad"));
+    try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "complete", "bad"));
+    try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "PARTIAL", "bad"));
+    try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "manifest.txt", "bad"));
+    try std.testing.expectError(error.InvalidArtifactName, bw.writeArtifact(io, "Manifest.TXT", "bad"));
 
-    // Valid artifact staged atomically
+    // Valid artifact staged atomically; duplicate write (even different case) rejected
     const entry = try bw.writeArtifact(io, "worker_1.log", "hello-worker\n");
     try std.testing.expectEqual(@as(u64, 13), entry.byte_len);
+    try std.testing.expectError(error.DuplicateArtifact, bw.writeArtifact(io, "worker_1.log", "overwrite"));
+    try std.testing.expectError(error.DuplicateArtifact, bw.writeArtifact(io, "WORKER_1.LOG", "overwrite"));
 
     // Budget exceeded rejected
     const too_big: [120]u8 = @splat('x');

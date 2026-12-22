@@ -1,10 +1,11 @@
 //! Deterministic state-machine, idempotency, preemption, and deadline engine
-//! for the zzest v1 control protocol (spec §6, §7.1, §11, A08).
+//! for the zzest v1 control protocol (spec §6, §7.1, §7.2, §11, A08).
 //!
 //! Pure, zero-I/O state machines driven by an injected monotonic clock (`now_ns`)
 //! so protocol faults (duplicate/reordered frames, disconnect after apply before
 //! ack, stale incarnations, partial state apply, preemptive cancel, deadline
-//! races) are tested deterministically without wall-clock sleeps.
+//! races, and outcome-cache overflow) are tested deterministically without
+//! wall-clock sleeps.
 
 const std = @import("std");
 const common = @import("zzest_common");
@@ -30,13 +31,13 @@ pub const RejectReason = enum {
     deadline_expired,
     already_terminal,
     already_cancelled,
+    outcome_cache_full,
 };
 
 pub const StatePhase = enum {
     idle,
     prepared,
     armed,
-    applying,
     applied,
     completed,
 };
@@ -45,8 +46,8 @@ pub const Decision = struct {
     event_kind: ctrl.ControlEventKind,
     worker_state: ctrl.WorkerLifecycleState,
     reason: RejectReason = .none,
-    /// True iff the caller should actually execute candidate/local side effects.
-    /// False for cached duplicate replays, housekeeping, or rejected commands.
+    /// True iff the caller should actually execute candidate/local side effects
+    /// and then call `finishCommand(...)` upon completion.
     should_execute: bool = false,
     /// True iff this decision came from the idempotency cache (no mutation replayed).
     duplicate_cached: bool = false,
@@ -63,8 +64,28 @@ const CachedOutcome = struct {
     reason: RejectReason = .none,
 };
 
+const InFlightCommand = struct {
+    command_id: u64,
+    kind: ctrl.ControlCommandKind,
+    payload_hash: [32]u8,
+    state_id: u32,
+    occurrence_epoch: u64,
+    deadline_ms: u64,
+    accepted_ns: u64,
+};
+
 /// Receiver-side deterministic protocol state machine for a single target
 /// (node or worker process).
+///
+/// Every ordinary command (`LAUNCH`, `PREPARE`, `ARM`, `APPLY`, `END_STATE`,
+/// `FINALIZE`) transitions to in-flight (`EVT_ACK_RECEIVED`, `should_execute = true`)
+/// and only advances phase/lifecycle + persists `EVT_ACK_APPLIED` when the caller
+/// invokes `finishCommand(true, ...)` (so failed setup never caches false success).
+///
+/// Persisted command outcomes are retained until explicitly reclaimed via
+/// `CMD_ACK_EVENT` (`chunk_offset` carries the acknowledged `command_id`) or
+/// `reclaimOutcome`; filling `CACHE_CAPACITY` fails the session explicitly
+/// rather than silently evicting earlier command results (spec §7.2).
 pub const TargetProtocol = struct {
     controller_incarnation: [16]u8,
     run_id: [16]u8,
@@ -80,13 +101,10 @@ pub const TargetProtocol = struct {
     last_ended_epoch: u64 = 0,
     state_deadline_ns: ?u64 = null,
 
-    in_flight_cmd_id: ?u64 = null,
-    in_flight_kind: ?ctrl.ControlCommandKind = null,
-    in_flight_payload_hash: [32]u8 = @splat(0),
+    in_flight: ?InFlightCommand = null,
 
     mutation_count: u64 = 0,
     cache: [CACHE_CAPACITY]CachedOutcome = @splat(.{}),
-    cache_next: usize = 0,
 
     pub fn init(cfg: struct {
         controller_incarnation: [16]u8,
@@ -116,10 +134,9 @@ pub const TargetProtocol = struct {
         const state_expired = if (self.state_deadline_ns) |sd| now_ns >= sd else false;
         if (!run_expired and !state_expired) return false;
 
-        if (self.in_flight_cmd_id) |cmd_id| {
-            self.recordCache(cmd_id, self.in_flight_kind.?, self.in_flight_payload_hash, .EVT_ACK_FAILED, .deadline_expired);
-            self.in_flight_cmd_id = null;
-            self.in_flight_kind = null;
+        if (self.in_flight) |inf| {
+            _ = self.recordCache(inf.command_id, inf.kind, inf.payload_hash, .EVT_ACK_FAILED, .deadline_expired);
+            self.in_flight = null;
         }
         self.lifecycle = .STATE_FAILED;
         self.state_deadline_ns = null;
@@ -131,6 +148,18 @@ pub const TargetProtocol = struct {
             .STATE_EXITED, .STATE_FAILED, .STATE_CANCELLED => true,
             else => false,
         };
+    }
+
+    /// Explicitly reclaims a cached outcome after the controller acknowledges
+    /// receipt of its terminal event (spec §7.2). Returns true if an entry was freed.
+    pub fn reclaimOutcome(self: *TargetProtocol, command_id: u64) bool {
+        for (&self.cache) |*entry| {
+            if (entry.valid and entry.command_id == command_id) {
+                entry.valid = false;
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Processes an incoming `ControlCommand` at monotonic time `now_ns`.
@@ -161,10 +190,20 @@ pub const TargetProtocol = struct {
         }
 
         // 2. Housekeeping commands are outside ordinary sequencing and cannot mutate entities.
-        if (cmd.kind == .CMD_QUERY_STATUS or cmd.kind == .CMD_ACK_EVENT) {
+        if (cmd.kind == .CMD_QUERY_STATUS) {
             _ = self.checkDeadline(now_ns);
             return .{
-                .event_kind = if (cmd.kind == .CMD_QUERY_STATUS) .EVT_STATUS_REPLY else .EVT_ACK_APPLIED,
+                .event_kind = .EVT_STATUS_REPLY,
+                .worker_state = self.lifecycle,
+                .should_execute = false,
+            };
+        }
+        if (cmd.kind == .CMD_ACK_EVENT) {
+            if (cmd.chunk_offset != 0) {
+                _ = self.reclaimOutcome(cmd.chunk_offset);
+            }
+            return .{
+                .event_kind = .EVT_ACK_APPLIED,
                 .worker_state = self.lifecycle,
                 .should_execute = false,
             };
@@ -186,9 +225,9 @@ pub const TargetProtocol = struct {
         }
 
         // Also check if this is a duplicate of the currently in-flight command.
-        if (self.in_flight_cmd_id) |cur_id| {
-            if (cur_id == cmd.header.command_id) {
-                if (self.in_flight_kind.? != cmd.kind or !std.mem.eql(u8, &self.in_flight_payload_hash, &cmd.payload_hash.value)) {
+        if (self.in_flight) |inf| {
+            if (inf.command_id == cmd.header.command_id) {
+                if (inf.kind != cmd.kind or !std.mem.eql(u8, &inf.payload_hash, &cmd.payload_hash.value)) {
                     return self.reject(.command_id_conflict);
                 }
                 return .{
@@ -202,18 +241,17 @@ pub const TargetProtocol = struct {
 
         // 4. CANCEL preempts ANY ordinary command (even if stuck in-flight) and is idempotent.
         if (cmd.kind == .CMD_CANCEL) {
-            const preempted = self.in_flight_cmd_id != null;
-            if (self.in_flight_cmd_id) |cur_id| {
-                self.recordCache(cur_id, self.in_flight_kind.?, self.in_flight_payload_hash, .EVT_ACK_FAILED, .already_cancelled);
-                self.in_flight_cmd_id = null;
-                self.in_flight_kind = null;
+            const preempted = self.in_flight != null;
+            if (self.in_flight) |inf| {
+                _ = self.recordCache(inf.command_id, inf.kind, inf.payload_hash, .EVT_ACK_FAILED, .already_cancelled);
+                self.in_flight = null;
             }
             const already = self.lifecycle == .STATE_CANCELLED;
             if (self.lifecycle != .STATE_EXITED) {
                 self.lifecycle = .STATE_CANCELLED;
             }
             self.state_deadline_ns = null;
-            self.recordCache(cmd.header.command_id, cmd.kind, cmd.payload_hash.value, .EVT_ACK_APPLIED, if (already) .already_cancelled else .none);
+            _ = self.recordCache(cmd.header.command_id, cmd.kind, cmd.payload_hash.value, .EVT_ACK_APPLIED, if (already) .already_cancelled else .none);
             return .{
                 .event_kind = .EVT_ACK_APPLIED,
                 .worker_state = self.lifecycle,
@@ -232,105 +270,153 @@ pub const TargetProtocol = struct {
         }
 
         // 6. At most one outstanding ordinary command per target.
-        if (self.in_flight_cmd_id != null) {
+        if (self.in_flight != null) {
             return self.reject(.command_in_flight);
         }
 
-        // 7. Validate plan_hash on admission/prepare commands.
+        // 7. Ensure outcome cache has room before accepting a new ordinary command
+        //    so persisted outcomes are never silently evicted (spec §7.2).
+        if (!self.hasFreeCacheSlot()) {
+            self.lifecycle = .STATE_FAILED;
+            self.state_deadline_ns = null;
+            return .{
+                .event_kind = .EVT_ACK_FAILED,
+                .worker_state = self.lifecycle,
+                .reason = .outcome_cache_full,
+                .should_execute = false,
+            };
+        }
+
+        // 8. Validate plan_hash on admission/prepare commands.
         if (cmd.kind == .CMD_INSTALL_PLAN or cmd.kind == .CMD_LAUNCH or cmd.kind == .CMD_PREPARE) {
             if (!std.mem.eql(u8, &cmd.plan_hash.value, &self.plan_hash)) {
                 return self.reject(.plan_hash_mismatch);
             }
         }
 
-        // 8. State-machine transition table (spec §6).
-        switch (cmd.kind) {
-            .CMD_LAUNCH => {
-                if (self.lifecycle != .STATE_CONFIGURING) return self.reject(.out_of_order);
-                self.lifecycle = .STATE_IDLE;
-                self.recordCache(cmd.header.command_id, cmd.kind, cmd.payload_hash.value, .EVT_ACK_APPLIED, .none);
-                return .{ .event_kind = .EVT_ACK_APPLIED, .worker_state = self.lifecycle, .should_execute = true };
-            },
-            .CMD_PREPARE => {
-                if (self.lifecycle != .STATE_IDLE or self.phase != .idle) return self.reject(.out_of_order);
+        // 9. Validate transition eligibility before admitting command as in-flight.
+        const valid_transition = switch (cmd.kind) {
+            .CMD_LAUNCH => self.lifecycle == .STATE_CONFIGURING,
+            .CMD_PREPARE => blk: {
+                if (self.lifecycle != .STATE_IDLE or self.phase != .idle) break :blk false;
                 if (cmd.header.occurrence_epoch == 0 or cmd.header.occurrence_epoch <= self.last_ended_epoch) {
                     return self.reject(.stale_epoch);
                 }
-                self.current_state_id = cmd.header.state_id;
-                self.current_epoch = cmd.header.occurrence_epoch;
-                self.phase = .prepared;
-                if (cmd.deadline_ms > 0) {
-                    const add_ns = std.math.mul(u64, cmd.deadline_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
-                    self.state_deadline_ns = std.math.add(u64, now_ns, add_ns) catch std.math.maxInt(u64);
+                break :blk true;
+            },
+            .CMD_ARM => blk: {
+                if (self.lifecycle != .STATE_IDLE or self.phase != .prepared) break :blk false;
+                if (cmd.header.state_id != self.current_state_id or cmd.header.occurrence_epoch != self.current_epoch) {
+                    return self.reject(.stale_epoch);
                 }
-                self.recordCache(cmd.header.command_id, cmd.kind, cmd.payload_hash.value, .EVT_ACK_APPLIED, .none);
-                return .{ .event_kind = .EVT_ACK_APPLIED, .worker_state = self.lifecycle, .should_execute = true };
+                break :blk true;
+            },
+            .CMD_APPLY => blk: {
+                if (self.lifecycle != .STATE_IDLE or self.phase != .armed) break :blk false;
+                if (cmd.header.state_id != self.current_state_id or cmd.header.occurrence_epoch != self.current_epoch) {
+                    return self.reject(.stale_epoch);
+                }
+                break :blk true;
+            },
+            .CMD_END_STATE => blk: {
+                if (self.lifecycle != .STATE_EXECUTING or (self.phase != .applied and self.phase != .completed)) {
+                    break :blk false;
+                }
+                if (cmd.header.state_id != self.current_state_id or cmd.header.occurrence_epoch != self.current_epoch) {
+                    return self.reject(.stale_epoch);
+                }
+                break :blk true;
+            },
+            .CMD_FINALIZE => self.lifecycle == .STATE_IDLE and self.phase == .idle,
+            else => false,
+        };
+        if (!valid_transition) return self.reject(.out_of_order);
+
+        if (cmd.kind == .CMD_APPLY) {
+            self.lifecycle = .STATE_EXECUTING;
+        }
+        self.in_flight = .{
+            .command_id = cmd.header.command_id,
+            .kind = cmd.kind,
+            .payload_hash = cmd.payload_hash.value,
+            .state_id = cmd.header.state_id,
+            .occurrence_epoch = cmd.header.occurrence_epoch,
+            .deadline_ms = cmd.deadline_ms,
+            .accepted_ns = now_ns,
+        };
+        return .{
+            .event_kind = .EVT_ACK_RECEIVED,
+            .worker_state = self.lifecycle,
+            .should_execute = true,
+        };
+    }
+
+    /// Completes the currently in-flight ordinary command at monotonic time `now_ns`.
+    /// Only upon `ok == true` (and before deadline expiry) does the state machine
+    /// advance its phase/lifecycle and cache `EVT_ACK_APPLIED`.
+    pub fn finishCommand(self: *TargetProtocol, ok: bool, mutated: bool, now_ns: u64) error{NoCommandInFlight}!Decision {
+        const inf = self.in_flight orelse return error.NoCommandInFlight;
+
+        // Check if a deadline expired before completion finished.
+        if (self.checkDeadline(now_ns)) {
+            return .{
+                .event_kind = .EVT_ACK_FAILED,
+                .worker_state = self.lifecycle,
+                .reason = .deadline_expired,
+            };
+        }
+
+        self.in_flight = null;
+        if (!ok) {
+            self.lifecycle = .STATE_FAILED;
+            self.state_deadline_ns = null;
+            _ = self.recordCache(inf.command_id, inf.kind, inf.payload_hash, .EVT_ACK_FAILED, .none);
+            return .{
+                .event_kind = .EVT_ACK_FAILED,
+                .worker_state = self.lifecycle,
+            };
+        }
+
+        if (mutated) self.mutation_count += 1;
+        switch (inf.kind) {
+            .CMD_LAUNCH => {
+                self.lifecycle = .STATE_IDLE;
+                self.phase = .idle;
+            },
+            .CMD_PREPARE => {
+                self.current_state_id = inf.state_id;
+                self.current_epoch = inf.occurrence_epoch;
+                self.phase = .prepared;
+                if (inf.deadline_ms > 0) {
+                    const add_ns = std.math.mul(u64, inf.deadline_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+                    self.state_deadline_ns = std.math.add(u64, inf.accepted_ns, add_ns) catch std.math.maxInt(u64);
+                }
             },
             .CMD_ARM => {
-                if (self.lifecycle != .STATE_IDLE or self.phase != .prepared) return self.reject(.out_of_order);
-                if (cmd.header.state_id != self.current_state_id or cmd.header.occurrence_epoch != self.current_epoch) {
-                    return self.reject(.stale_epoch);
-                }
                 self.phase = .armed;
-                self.recordCache(cmd.header.command_id, cmd.kind, cmd.payload_hash.value, .EVT_ACK_APPLIED, .none);
-                return .{ .event_kind = .EVT_ACK_APPLIED, .worker_state = self.lifecycle, .should_execute = true };
             },
             .CMD_APPLY => {
-                if (self.lifecycle != .STATE_IDLE or self.phase != .armed) return self.reject(.out_of_order);
-                if (cmd.header.state_id != self.current_state_id or cmd.header.occurrence_epoch != self.current_epoch) {
-                    return self.reject(.stale_epoch);
-                }
                 self.lifecycle = .STATE_EXECUTING;
-                self.phase = .applying;
-                self.in_flight_cmd_id = cmd.header.command_id;
-                self.in_flight_kind = cmd.kind;
-                self.in_flight_payload_hash = cmd.payload_hash.value;
-                return .{ .event_kind = .EVT_ACK_RECEIVED, .worker_state = self.lifecycle, .should_execute = true };
+                self.phase = .applied;
             },
             .CMD_END_STATE => {
-                if (self.lifecycle != .STATE_EXECUTING or (self.phase != .applied and self.phase != .completed)) {
-                    return self.reject(.out_of_order);
-                }
-                if (cmd.header.state_id != self.current_state_id or cmd.header.occurrence_epoch != self.current_epoch) {
-                    return self.reject(.stale_epoch);
-                }
                 self.lifecycle = .STATE_IDLE;
                 self.phase = .idle;
                 self.last_ended_epoch = self.current_epoch;
                 self.state_deadline_ns = null;
-                self.recordCache(cmd.header.command_id, cmd.kind, cmd.payload_hash.value, .EVT_ACK_APPLIED, .none);
-                return .{ .event_kind = .EVT_ACK_APPLIED, .worker_state = self.lifecycle, .should_execute = true };
             },
             .CMD_FINALIZE => {
-                if (self.lifecycle != .STATE_IDLE or self.phase != .idle) return self.reject(.out_of_order);
                 self.lifecycle = .STATE_EXITED;
                 self.state_deadline_ns = null;
-                self.recordCache(cmd.header.command_id, cmd.kind, cmd.payload_hash.value, .EVT_ACK_APPLIED, .none);
-                return .{ .event_kind = .EVT_ACK_APPLIED, .worker_state = self.lifecycle, .should_execute = true };
             },
-            else => return self.reject(.out_of_order),
+            else => {},
         }
-    }
 
-    /// Marks the currently in-flight `CMD_APPLY` as finished (persisting its
-    /// terminal outcome in the idempotency cache so retries never re-mutate).
-    pub fn finishApply(self: *TargetProtocol, ok: bool, mutated: bool) error{NoCommandInFlight}!Decision {
-        const cmd_id = self.in_flight_cmd_id orelse return error.NoCommandInFlight;
-        const kind = self.in_flight_kind.?;
-        const hash = self.in_flight_payload_hash;
-        self.in_flight_cmd_id = null;
-        self.in_flight_kind = null;
-
-        if (ok) {
-            if (mutated) self.mutation_count += 1;
-            self.phase = .applied;
-            self.recordCache(cmd_id, kind, hash, .EVT_ACK_APPLIED, .none);
-            return .{ .event_kind = .EVT_ACK_APPLIED, .worker_state = self.lifecycle };
-        } else {
-            self.lifecycle = .STATE_FAILED;
-            self.recordCache(cmd_id, kind, hash, .EVT_ACK_FAILED, .none);
-            return .{ .event_kind = .EVT_ACK_FAILED, .worker_state = self.lifecycle };
-        }
+        _ = self.recordCache(inf.command_id, inf.kind, inf.payload_hash, .EVT_ACK_APPLIED, .none);
+        return .{
+            .event_kind = .EVT_ACK_APPLIED,
+            .worker_state = self.lifecycle,
+        };
     }
 
     /// Marks local state completion facts as ready (between APPLY and END_STATE).
@@ -348,6 +434,13 @@ pub const TargetProtocol = struct {
         };
     }
 
+    fn hasFreeCacheSlot(self: *const TargetProtocol) bool {
+        for (&self.cache) |*entry| {
+            if (!entry.valid) return true;
+        }
+        return false;
+    }
+
     fn findCache(self: *const TargetProtocol, command_id: u64) ?*const CachedOutcome {
         for (&self.cache) |*entry| {
             if (entry.valid and entry.command_id == command_id) return entry;
@@ -362,8 +455,7 @@ pub const TargetProtocol = struct {
         payload_hash: [32]u8,
         event_kind: ctrl.ControlEventKind,
         reason: RejectReason,
-    ) void {
-        // Update in place if already present.
+    ) bool {
         for (&self.cache) |*entry| {
             if (entry.valid and entry.command_id == command_id) {
                 entry.* = .{
@@ -374,18 +466,23 @@ pub const TargetProtocol = struct {
                     .event_kind = event_kind,
                     .reason = reason,
                 };
-                return;
+                return true;
             }
         }
-        self.cache[self.cache_next] = .{
-            .valid = true,
-            .command_id = command_id,
-            .kind = kind,
-            .payload_hash = payload_hash,
-            .event_kind = event_kind,
-            .reason = reason,
-        };
-        self.cache_next = (self.cache_next + 1) % CACHE_CAPACITY;
+        for (&self.cache) |*entry| {
+            if (!entry.valid) {
+                entry.* = .{
+                    .valid = true,
+                    .command_id = command_id,
+                    .kind = kind,
+                    .payload_hash = payload_hash,
+                    .event_kind = event_kind,
+                    .reason = reason,
+                };
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -463,9 +560,19 @@ pub const PhaseBarrier = struct {
         return false;
     }
 
-    /// Records a worker/node event; only `EVT_ACK_APPLIED` satisfies the barrier.
-    pub fn onEvent(self: *PhaseBarrier, process_id: u32, ref_command_id: u64, event_kind: ctrl.ControlEventKind) BarrierStatus {
-        if (self.status != .pending) return self.status;
+    /// Records a worker/node event at `now_ns`.
+    /// - Enforces `deadline_ns` BEFORE allowing transition to `.satisfied`.
+    /// - Continues recording slot outcomes even after failure so late APPLY
+    ///   confirmations accurately upgrade `.failed_rejected`/`.failed_timeout`
+    ///   to `.failed_partial_apply` regardless of message arrival order.
+    pub fn onEvent(
+        self: *PhaseBarrier,
+        process_id: u32,
+        ref_command_id: u64,
+        event_kind: ctrl.ControlEventKind,
+        now_ns: u64,
+    ) BarrierStatus {
+        const expired = now_ns >= self.deadline_ns;
         for (self.slots) |*slot| {
             if (slot.process_id != process_id or slot.command_id != ref_command_id) continue;
             switch (event_kind) {
@@ -476,21 +583,37 @@ pub const PhaseBarrier = struct {
                     slot.received_ack = true;
                     slot.applied_ack = true;
                 },
-                .EVT_ACK_REJECTED => {
+                .EVT_ACK_REJECTED, .EVT_ACK_FAILED, .EVT_FAILED => {
                     slot.failed = true;
-                    self.status = if (self.kind == .CMD_APPLY and self.anyApplied()) .failed_partial_apply else .failed_rejected;
-                    return self.status;
-                },
-                .EVT_ACK_FAILED, .EVT_FAILED => {
-                    slot.failed = true;
-                    self.status = if (self.kind == .CMD_APPLY and self.anyApplied()) .failed_partial_apply else .failed_rejected;
-                    return self.status;
                 },
                 else => {},
             }
             break;
         }
-        if (self.allApplied()) {
+
+        if (self.status == .satisfied or self.status == .cancelled) {
+            return self.status;
+        }
+
+        if (self.anyFailed()) {
+            self.status = if (self.kind == .CMD_APPLY and self.anyApplied())
+                .failed_partial_apply
+            else if (self.status == .failed_partial_apply)
+                .failed_partial_apply
+            else
+                .failed_rejected;
+            return self.status;
+        }
+
+        if (expired) {
+            self.status = if (self.kind == .CMD_APPLY and self.anyApplied())
+                .failed_partial_apply
+            else
+                .failed_timeout;
+            return self.status;
+        }
+
+        if (self.status == .pending and self.allApplied()) {
             self.status = .satisfied;
         }
         return self.status;
@@ -498,16 +621,17 @@ pub const PhaseBarrier = struct {
 
     /// Records a target disconnect before `EVT_ACK_APPLIED` arrived.
     pub fn onDisconnect(self: *PhaseBarrier, process_id: u32) BarrierStatus {
-        if (self.status != .pending) return self.status;
+        if (self.status == .satisfied or self.status == .cancelled) return self.status;
         for (self.slots) |*slot| {
             if (slot.process_id == process_id) {
                 slot.disconnected = true;
                 if (!slot.applied_ack) {
                     slot.failed = true;
-                    self.status = if (self.kind == .CMD_APPLY and (self.anyApplied() or slot.received_ack))
-                        .failed_partial_apply
-                    else
-                        .failed_rejected;
+                    if (self.kind == .CMD_APPLY and (self.anyApplied() or slot.received_ack)) {
+                        self.status = .failed_partial_apply;
+                    } else if (self.status != .failed_partial_apply) {
+                        self.status = .failed_rejected;
+                    }
                 }
                 break;
             }
@@ -525,6 +649,13 @@ pub const PhaseBarrier = struct {
                 .failed_timeout;
         }
         return self.status;
+    }
+
+    pub fn anyFailed(self: *const PhaseBarrier) bool {
+        for (self.slots) |s| {
+            if (s.failed) return true;
+        }
+        return false;
     }
 
     pub fn anyApplied(self: *const PhaseBarrier) bool {
