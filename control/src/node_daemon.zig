@@ -15,11 +15,15 @@ const xfer = @import("artifact_transfer.zig");
 const mgmt = @import("mgmt_dds.zig");
 const ctrl = codec.types;
 
+pub const CAP_MGMT_DRY_RUN: u64 = 1 << 0;
+
 pub const ServeConfig = struct {
     node_label: []const u8,
     worker_bin: []const u8,
     worker_version: []const u8 = "zzdds-candidate",
     mgmt_domain_id: u32 = mgmt.DEFAULT_MGMT_DOMAIN_ID,
+    /// Management-plane dry-run mode (no candidate workers spawned; advertised via CAP_MGMT_DRY_RUN).
+    dry_run: bool = false,
     /// If true, exit cleanly after completing and releasing one run.
     once: bool = false,
     /// Optional hard lifetime cap in milliseconds (0 = run indefinitely).
@@ -29,6 +33,7 @@ pub const ServeConfig = struct {
 const ActiveRun = struct {
     controller_incarnation: [16]u8,
     run_id: [16]u8,
+    reservation_deadline_ns: u64,
     reserve_cmd_id: u64,
     reserve_payload_hash: [32]u8,
     install_cmd_id: u64 = 0,
@@ -99,9 +104,11 @@ pub fn serve(io: std.Io, alloc: std.mem.Allocator, cfg: ServeConfig) !void {
             if (now_ns >= stop) break;
         }
 
-        // Watchdog: release expired reservations automatically (spec §7.2, §10).
+        // Watchdog: release expired reservations automatically even after target
+        // enters a terminal state (e.g. controller crash between FINALIZE and RELEASE).
         if (active) |*run| {
-            if (run.target.checkDeadline(now_ns)) {
+            _ = run.target.checkDeadline(now_ns);
+            if (now_ns >= run.reservation_deadline_ns) {
                 run.deinit(alloc);
                 active = null;
                 try publishNodeStatus(&ep, io, node_inc, cfg, worker_sha, .NODE_AVAILABLE, @splat(0));
@@ -196,6 +203,7 @@ fn handleIncomingCommand(
             active.* = .{
                 .controller_incarnation = cmd.header.controller_incarnation.value,
                 .run_id = cmd.header.run_id.value,
+                .reservation_deadline_ns = run_deadline_ns,
                 .reserve_cmd_id = cmd.header.command_id,
                 .reserve_payload_hash = cmd.payload_hash.value,
                 .target = proto.TargetProtocol.init(.{
@@ -317,7 +325,18 @@ fn handleIncomingCommand(
                 try sendEvent(ep, io, cmd, .EVT_ACK_REJECTED, .STATE_IDLE, "not_reserved", write_deadline);
                 return false;
             };
+            // Reject live worker execution unless node was explicitly started in --dry-run mode.
+            if (cmd.kind == .CMD_LAUNCH and !cfg.dry_run) {
+                try sendEvent(ep, io, cmd, .EVT_ACK_REJECTED, run.target.lifecycle, "worker_exec_not_supported", write_deadline);
+                return false;
+            }
             const d = run.target.handleCommand(cmd, now_ns);
+            if (cmd.kind == .CMD_CANCEL) {
+                // TargetProtocol completes CANCEL synchronously (no in-flight command);
+                // reply directly with its applied/idempotent outcome.
+                try sendEvent(ep, io, cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
+                return false;
+            }
             if (!d.should_execute) {
                 try sendEvent(ep, io, cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
                 return false;
@@ -373,13 +392,14 @@ fn stageNodeArtifact(
     run: *ActiveRun,
     stats: mgmt.Stats,
 ) !void {
-    const name = try std.fmt.allocPrint(alloc, "node_{s}_summary.txt", .{cfg.node_label});
+    // Opaque bounded artifact filename independent of display label (spec §7.4).
+    const node_hex = common.guid.formatHex(node_inc);
+    const name = try std.fmt.allocPrint(alloc, "node_{s}_summary.txt", .{node_hex[0..16]});
     errdefer alloc.free(name);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
-    const node_hex = common.guid.formatHex(node_inc);
     const run_hex = common.guid.formatHex(run.run_id);
     const plan_hex = std.fmt.bytesToHex(run.plan_hash, .lower);
     const wsha_hex = std.fmt.bytesToHex(worker_sha, .lower);
@@ -430,7 +450,7 @@ fn publishNodeStatus(
         .os_arch = try codec.makeBoundedStr(64, os_arch),
         .worker_version = try codec.makeBoundedStr(128, cfg.worker_version),
         .worker_binary_sha256 = .{ .value = worker_sha },
-        .capabilities_mask = 0x1,
+        .capabilities_mask = if (cfg.dry_run) CAP_MGMT_DRY_RUN else 0,
         .active_run_id = .{ .value = active_run_id },
         .local_monotonic_ns = now_ns,
     };
