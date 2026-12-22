@@ -1,0 +1,153 @@
+// Versioned DDS management plane types for zzest.control.v1 (spec §7.1, §7.2, §7.4).
+//
+// All records are @final with explicit collection/string bounds so wire decode
+// executes within a fixed memory budget without dynamic allocations.
+module zzest_control {
+
+    @final
+    struct Id16 {
+        octet value[16];
+    };
+
+    @final
+    struct Hash32 {
+        octet value[32];
+    };
+
+    enum NodeAvailability {
+        NODE_AVAILABLE,
+        NODE_BUSY,
+        NODE_DRAINING,
+        NODE_FAILED
+    };
+
+    enum ControlCommandKind {
+        CMD_RESERVE,
+        CMD_INSTALL_PLAN,
+        CMD_LAUNCH,
+        CMD_PREPARE,
+        CMD_ARM,
+        CMD_APPLY,
+        CMD_END_STATE,
+        CMD_FINALIZE,
+        CMD_CANCEL,
+        CMD_RELEASE,
+        CMD_QUERY_STATUS,
+        CMD_ACK_EVENT,
+        CMD_ARTIFACT_REQUEST
+    };
+
+    enum ControlEventKind {
+        EVT_ACK_RECEIVED,
+        EVT_ACK_APPLIED,
+        EVT_ACK_REJECTED,
+        EVT_ACK_FAILED,
+        EVT_COMPLETE,
+        EVT_FAILED,
+        EVT_REPORT_AVAILABLE,
+        EVT_STATUS_REPLY
+    };
+
+    enum WorkerLifecycleState {
+        STATE_CONFIGURING,
+        STATE_IDLE,
+        STATE_EXECUTING,
+        STATE_FINALIZING,
+        STATE_EXITED,
+        STATE_FAILED,
+        STATE_CANCELLED
+    };
+
+    @final
+    struct ControlHeader {
+        unsigned short     protocol_major;
+        unsigned short     protocol_minor;
+        Id16               controller_incarnation;
+        Id16               run_id;
+        Id16               node_incarnation;
+        unsigned long      process_id;
+        unsigned long      state_id;
+        unsigned long long occurrence_epoch;
+        unsigned long long command_id;
+    };
+
+    // Topic: zzest.control.v1.NodeStatus
+    // QoS: reliable, transient-local, keep-last 1 (spec §7.2)
+    @final
+    struct NodeStatus {
+        @key Id16          node_incarnation;
+        unsigned short     protocol_major;
+        unsigned short     protocol_minor;
+        NodeAvailability   availability;
+        string<64>         node_label;
+        string<64>         os_arch;
+        string<128>        worker_version;
+        Hash32             worker_binary_sha256;
+        unsigned long long capabilities_mask;
+        Id16               active_run_id;
+        unsigned long long local_monotonic_ns;
+    };
+
+    // Topic: zzest.control.v1.Command
+    // QoS: reliable, volatile, keep-last 8 (spec §7.2)
+    @final
+    struct ControlCommand {
+        @key Id16          run_id;
+        @key Id16          node_incarnation;
+        @key unsigned long process_id;
+        ControlHeader      header;
+        ControlCommandKind kind;
+        Hash32             payload_hash;
+        Hash32             plan_hash;
+        string<128>        state_name;
+        unsigned long long deadline_ms;
+        unsigned long      domain_id;
+        unsigned long      expected_peers;
+        boolean            mutate;
+        boolean            delete_entities;
+        string<64>         artifact_id;
+        unsigned long long chunk_offset;
+        unsigned long      chunk_count;
+    };
+
+    // Topic: zzest.control.v1.Event
+    // QoS: reliable, volatile, keep-last 32 (spec §7.2)
+    @final
+    struct ControlEvent {
+        @key Id16            run_id;
+        @key Id16            node_incarnation;
+        @key unsigned long   process_id;
+        ControlHeader        header;
+        ControlEventKind     kind;
+        unsigned long long   ref_command_id;
+        WorkerLifecycleState worker_state;
+        unsigned long        matched_count;
+        unsigned long        ready_count;
+        unsigned long long   dropped_events;
+        unsigned long long   local_monotonic_ns;
+        string<64>           artifact_id;
+        unsigned long long   artifact_bytes;
+        Hash32               artifact_sha256;
+        string<128>          detail;
+    };
+
+    // Maximum 32 KiB payload per chunk (spec §7.4).
+    typedef sequence<octet, 32768> ChunkDataSeq;
+
+    // Topic: zzest.control.v1.ArtifactChunk
+    // QoS: reliable, volatile, keep-last 8 (spec §7.2, §7.4)
+    @final
+    struct ArtifactChunk {
+        @key Id16          run_id;
+        @key unsigned long long transfer_id;
+        ControlHeader      header;
+        string<64>         artifact_id;
+        unsigned long      artifact_kind;
+        unsigned long      schema_version;
+        unsigned long long total_bytes;
+        Hash32             artifact_sha256;
+        unsigned long      chunk_index;
+        unsigned long long chunk_offset;
+        ChunkDataSeq       data;
+    };
+};

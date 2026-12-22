@@ -1,4 +1,7 @@
 pub const ipc_codec = @import("ipc_codec.zig");
+pub const control_codec = @import("control_codec.zig");
+pub const protocol = @import("protocol.zig");
+pub const bundle = @import("bundle.zig");
 pub const report = @import("report.zig");
 pub const node_runner = @import("node_runner.zig");
 pub const duration = @import("duration.zig");
