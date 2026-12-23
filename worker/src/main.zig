@@ -2,9 +2,11 @@
 //!
 //! Connects to `zzest-node` over the `ZZST` local IPC channel, authenticates
 //! via `HELLO` (run ID, token, plan hash, candidate label), creates real
-//! candidate DDS entities with `create_datawriter_ex` / `create_datareader_ex`,
-//! captures causal match/readiness/unmatch events with exact peer RTPS GUIDs
-//! into a bounded preallocated log, and reports results on `FINALIZE`.
+//! candidate DDS entities with `create_datawriter_ex` / `create_datareader_ex`
+//! (supporting persistent multi-state lifetimes, independent participant and
+//! endpoint scaling, and post-measurement Probe exchange), captures causal
+//! match/readiness/unmatch events with exact peer RTPS GUIDs into a bounded
+//! preallocated log, and reports results on `FINALIZE`.
 
 const std = @import("std");
 const zzdds = @import("zzdds");
@@ -18,6 +20,8 @@ const codec = @import("ipc_codec.zig");
 const event_log = @import("event_log.zig");
 const ipc = codec.types;
 
+const MAX_ENTITIES: usize = 64;
+
 const Args = struct {
     ipc_endpoint: []const u8,
     run_token: common.guid.Guid,
@@ -26,6 +30,9 @@ const Args = struct {
     process_id: u32,
     role: common.fixture.WorkerRole,
     domain_id: u32,
+    event_buffer_bytes: u64 = 1024 * 1024,
+    hard_timeout_ms: u64 = 120_000,
+    entity_id_base: ?u32 = null,
 };
 
 const Phase = enum {
@@ -131,37 +138,69 @@ const CallbackCtx = struct {
     }
 };
 
-const ActiveEntities = struct {
-    dpf: DDS.DomainParticipantFactory,
-    dp: DDS.DomainParticipant,
-    participant_guid: common.guid.Guid,
-    endpoint_guid: common.guid.Guid,
+const ActiveEndpoint = struct {
     entity_id: u32,
     generation: u32,
+    participant_guid: common.guid.Guid,
+    endpoint_guid: common.guid.Guid,
+    cb_ctx: *CallbackCtx,
+    probe_writer: ?probe_gen.zzest.ProbeDataWriter = null,
+    probe_reader: ?probe_gen.zzest.ProbeDataReader = null,
+};
+
+const ActiveEntities = struct {
+    alloc: std.mem.Allocator,
+    dpf: DDS.DomainParticipantFactory,
+    participants: []DDS.DomainParticipant,
+    endpoints: []ActiveEndpoint,
     role: common.fixture.WorkerRole,
 
     fn destroy(self: *ActiveEntities) void {
-        _ = self.dp.delete_contained_entities();
-        _ = self.dpf.delete_participant(self.dp);
+        for (self.endpoints) |ep| {
+            ep.cb_ctx.quiesceBeforeDestroy();
+        }
+        for (self.participants) |dp| {
+            if (dp.ptr != zzdds.dcps.NIL_PTR) {
+                _ = dp.delete_contained_entities();
+                _ = self.dpf.delete_participant(dp);
+            }
+        }
+        for (self.endpoints) |ep| {
+            self.alloc.destroy(ep.cb_ctx);
+        }
+        self.alloc.free(self.endpoints);
+        self.alloc.free(self.participants);
         _ = DDS.DomainParticipantFactory.delete_instance();
     }
 };
 
-fn teardownEntities(
-    entities: *?ActiveEntities,
-    cb_ctx: *CallbackCtx,
-    log: *event_log.EventLog,
-    role: common.fixture.WorkerRole,
-) void {
+fn resolveAllPending(entities: *?ActiveEntities, log: *event_log.EventLog) void {
+    const active = if (entities.*) |*e| e else return;
+    for (active.endpoints) |ep| {
+        switch (active.role) {
+            .writer => log.resolvePendingHandlesForEntity(ep.entity_id, ep.cb_ctx, CallbackCtx.lookupWriterPeer),
+            .reader => log.resolvePendingHandlesForEntity(ep.entity_id, ep.cb_ctx, CallbackCtx.lookupReaderPeer),
+        }
+    }
+}
+
+fn teardownEntities(entities: *?ActiveEntities, log: *event_log.EventLog, io: std.Io, record_deleted: bool) void {
     if (entities.*) |*e| {
-        // Resolve any pending handles while endpoints are still live, then
-        // prevent callbacks from touching endpoints before destroying them.
-        resolvePending(log, cb_ctx, role);
-        cb_ctx.quiesceBeforeDestroy();
+        resolveAllPending(entities, log);
+        var deleted_ids: [MAX_ENTITIES]u32 = undefined;
+        var deleted_gens: [MAX_ENTITIES]u32 = undefined;
+        const count = @min(e.endpoints.len, MAX_ENTITIES);
+        for (0..count) |i| {
+            deleted_ids[i] = e.endpoints[i].entity_id;
+            deleted_gens[i] = e.endpoints[i].generation;
+        }
         e.destroy();
         entities.* = null;
-    } else {
-        cb_ctx.quiesceBeforeDestroy();
+        if (record_deleted) {
+            for (0..count) |i| {
+                log.record(io, deleted_ids[i], deleted_gens[i], .EVT_ENTITY_DELETED, 0, null);
+            }
+        }
     }
 }
 
@@ -183,8 +222,9 @@ pub fn main(init: std.process.Init) !u8 {
     const wall_start_ns = common.clock.wallUnixNs(io);
     const clock_info = common.clock.info(io);
 
-    // Local maximum runtime watchdog (spec §10): 60s hard ceiling for M0.
-    const hard_deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), 60 * std.time.ns_per_s) catch std.math.maxInt(u64);
+    // Local maximum runtime watchdog (spec §10).
+    const hard_ns = std.math.mul(u64, @max(args.hard_timeout_ms, 5_000), std.time.ns_per_ms) catch std.math.maxInt(u64);
+    const hard_deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), hard_ns) catch std.math.maxInt(u64);
 
     const frame_buf = try alloc.alloc(u8, common.frame.MAX_PAYLOAD_LEN);
     defer alloc.free(frame_buf);
@@ -212,8 +252,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     var log = event_log.EventLog{};
     defer log.deinit();
+    log.setBudgetBytes(args.event_buffer_bytes);
 
-    const entity_id: u32 = switch (args.role) {
+    const entity_id_base: u32 = args.entity_id_base orelse switch (args.role) {
         .writer => common.fixture.WRITER_ENTITY_ID,
         .reader => common.fixture.READER_ENTITY_ID,
     };
@@ -222,17 +263,13 @@ pub fn main(init: std.process.Init) !u8 {
         .reader => .ROLE_READER,
     };
 
-    var cb_ctx = CallbackCtx{
-        .io = io,
-        .log = &log,
-        .entity_id = entity_id,
-        .generation = 1,
-    };
-
     var entities: ?ActiveEntities = null;
-    defer teardownEntities(&entities, &cb_ctx, &log, args.role);
+    defer teardownEntities(&entities, &log, io, false);
 
-    var recorded_identity: ?ipc.EntityIdentity = null;
+    var recorded_identities: ipc.EntityIdentitySeq = .{};
+    var generation: u32 = 0;
+    var probe_sent: u32 = 0;
+    var probe_received: u32 = 0;
     var phase: Phase = .idle;
     var active_state_id: u32 = 0;
     var active_epoch: u64 = 0;
@@ -318,23 +355,31 @@ pub fn main(init: std.process.Init) !u8 {
                         try sendAck(&conn, frame_buf, cmd.header, .ACK_REJECTED, io, "entities already exist", hard_deadline_ns);
                         continue;
                     }
-                    const created = createCandidateEntities(io, alloc, args.domain_id, args.role, &cb_ctx) catch |err| {
+                    generation += 1;
+                    const created = createCandidateEntities(io, alloc, args.domain_id, args.role, entity_id_base, generation, cmd, &log) catch |err| {
                         try sendAck(&conn, frame_buf, cmd.header, .ACK_FAILED, io, @errorName(err), hard_deadline_ns);
                         return err;
                     };
                     entities = created;
-                    recorded_identity = .{
-                        .entity_id = created.entity_id,
-                        .generation = created.generation,
-                        .role = expected_idl_role,
-                        .participant_guid = .{ .value = created.participant_guid },
-                        .endpoint_guid = .{ .value = created.endpoint_guid },
-                        .topic_name = try codec.makeBoundedStr(128, common.fixture.TOPIC_NAME),
-                    };
+                    const topic_slice = if (cmd.topic_name.len > 0) cmd.topic_name.slice() else common.fixture.TOPIC_NAME;
+                    var topic_buf: [129]u8 = undefined;
+                    const tlen = @min(topic_slice.len, 128);
+                    @memcpy(topic_buf[0..tlen], topic_slice[0..tlen]);
+                    topic_buf[tlen] = 0;
+                    const topic_name: [:0]const u8 = topic_buf[0..tlen :0];
+                    for (created.endpoints) |ep| {
+                        recorded_identities.append(.{
+                            .entity_id = ep.entity_id,
+                            .generation = ep.generation,
+                            .role = expected_idl_role,
+                            .participant_guid = .{ .value = ep.participant_guid },
+                            .endpoint_guid = .{ .value = ep.endpoint_guid },
+                            .topic_name = try codec.makeBoundedStr(128, topic_name),
+                        }) catch {};
+                    }
                 } else if (cmd.mutate and cmd.delete_entities) {
                     if (entities != null) {
-                        teardownEntities(&entities, &cb_ctx, &log, args.role);
-                        log.record(io, entity_id, cb_ctx.generation, .EVT_ENTITY_DELETED, 0, null);
+                        teardownEntities(&entities, &log, io, true);
                     } else {
                         try sendAck(&conn, frame_buf, cmd.header, .ACK_REJECTED, io, "no entities to delete", hard_deadline_ns);
                         continue;
@@ -345,8 +390,8 @@ pub fn main(init: std.process.Init) !u8 {
                 try sendAck(&conn, frame_buf, cmd.header, .ACK_APPLIED, io, "applied", hard_deadline_ns);
 
                 // Wait for this state's local completion condition, clamped to hard_deadline_ns.
-                const ok = awaitStateCompletion(io, &log, &cb_ctx, args.role, cmd, hard_deadline_ns);
-                resolvePending(&log, &cb_ctx, args.role);
+                const ok = awaitStateCompletion(io, &log, &entities, cmd, hard_deadline_ns);
+                resolveAllPending(&entities, &log);
 
                 const comp = ipc.StateComplete{
                     .header = cmd.header,
@@ -364,15 +409,29 @@ pub fn main(init: std.process.Init) !u8 {
                     try sendAck(&conn, frame_buf, cmd.header, .ACK_REJECTED, io, "unexpected END_STATE or state/epoch mismatch", hard_deadline_ns);
                     continue;
                 }
-                resolvePending(&log, &cb_ctx, args.role);
+                resolveAllPending(&entities, &log);
                 log.setStateBoundary(0, 0);
                 active_state_id = 0;
                 active_epoch = 0;
                 phase = .idle;
                 try sendAck(&conn, frame_buf, cmd.header, .ACK_APPLIED, io, "ended", hard_deadline_ns);
             },
+            .CMD_PROBE => {
+                // Spec A14: post-measurement Probe sample exchange runs strictly
+                // outside any measured state (phase == .idle) and does not emit
+                // discovery events.
+                if (phase != .idle) {
+                    try sendAck(&conn, frame_buf, cmd.header, .ACK_REJECTED, io, "probe requires idle phase", hard_deadline_ns);
+                    continue;
+                }
+                const res = executeProbeExchange(io, &entities, cmd.timeout_ms, hard_deadline_ns);
+                probe_sent += res.sent;
+                probe_received += res.received;
+                const status: ipc.AckStatus = if (res.ok) .ACK_APPLIED else .ACK_FAILED;
+                try sendAck(&conn, frame_buf, cmd.header, status, io, if (res.ok) "probe_ok" else "probe_timeout", hard_deadline_ns);
+            },
             .CMD_FINALIZE => {
-                teardownEntities(&entities, &cb_ctx, &log, args.role);
+                teardownEntities(&entities, &log, io, false);
 
                 const rep = try alloc.create(ipc.WorkerReport);
                 defer alloc.destroy(rep);
@@ -383,8 +442,11 @@ pub fn main(init: std.process.Init) !u8 {
                     .clock_resolution_ns = clock_info.resolution_ns,
                     .wall_start_unix_ns = wall_start_ns,
                     .dropped_events = 0,
+                    .underflow_anomalies = log.underflowCount(),
+                    .probe_sent = probe_sent,
+                    .probe_received = probe_received,
                 };
-                if (recorded_identity) |id| {
+                for (recorded_identities.slice()) |id| {
                     try rep.entities.append(id);
                 }
                 rep.dropped_events = log.exportInto(&rep.events);
@@ -393,7 +455,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return 0;
             },
             .CMD_CANCEL => {
-                teardownEntities(&entities, &cb_ctx, &log, args.role);
+                teardownEntities(&entities, &log, io, false);
                 try sendAck(&conn, frame_buf, cmd.header, .ACK_APPLIED, io, "cancelled", hard_deadline_ns);
                 return 0;
             },
@@ -412,121 +474,242 @@ fn createCandidateEntities(
     alloc: std.mem.Allocator,
     domain_id: u32,
     role: common.fixture.WorkerRole,
-    cb_ctx: *CallbackCtx,
+    entity_id_base: u32,
+    generation: u32,
+    cmd: ipc.Command,
+    log: *event_log.EventLog,
 ) !ActiveEntities {
+    const p_count: usize = if (cmd.participant_count == 0) 1 else @min(@as(usize, cmd.participant_count), MAX_ENTITIES);
+    const e_count: usize = if (cmd.entity_count == 0) 1 else @min(@as(usize, cmd.entity_count), MAX_ENTITIES);
+    const topic_slice = if (cmd.topic_name.len > 0) cmd.topic_name.slice() else common.fixture.TOPIC_NAME;
+    var topic_buf: [129]u8 = undefined;
+    const tlen = @min(topic_slice.len, 128);
+    @memcpy(topic_buf[0..tlen], topic_slice[0..tlen]);
+    topic_buf[tlen] = 0;
+    const topic_name: [:0]const u8 = topic_buf[0..tlen :0];
+    const hist_depth: i32 = if (cmd.history_depth == 0) 1 else @intCast(@min(cmd.history_depth, 1024));
+
     const dpf = DDS.DomainParticipantFactory.get_instance();
     if (dpf.ptr == zzdds.dcps.NIL_PTR) return error.FactoryInitFailed;
     errdefer _ = DDS.DomainParticipantFactory.delete_instance();
 
-    const dp = dpf.create_participant(domain_id, .{}, null, 0);
-    if (dp.ptr == zzdds.dcps.NIL_PTR) return error.CreateParticipantFailed;
+    const participants = try alloc.alloc(DDS.DomainParticipant, p_count);
+    @memset(participants, std.mem.zeroes(DDS.DomainParticipant));
+    const topics = try alloc.alloc(DDS.Topic, p_count);
+    defer alloc.free(topics);
+    const p_guids = try alloc.alloc(common.guid.Guid, p_count);
+    defer alloc.free(p_guids);
+
+    const endpoints = try alloc.alloc(ActiveEndpoint, e_count);
+    var created_eps: usize = 0;
+
     errdefer {
-        cb_ctx.quiesceBeforeDestroy();
-        _ = dp.delete_contained_entities();
-        _ = dpf.delete_participant(dp);
+        for (endpoints[0..created_eps]) |ep| {
+            ep.cb_ctx.quiesceBeforeDestroy();
+        }
+        for (participants) |dp| {
+            if (dp.ptr != zzdds.dcps.NIL_PTR) {
+                _ = dp.delete_contained_entities();
+                _ = dpf.delete_participant(dp);
+            }
+        }
+        for (endpoints[0..created_eps]) |ep| {
+            alloc.destroy(ep.cb_ctx);
+        }
+        alloc.free(endpoints);
+        alloc.free(participants);
     }
 
-    if (!probe_gen.zzest.ProbeTypeSupport.register(dp, common.fixture.TYPE_NAME, alloc)) {
-        return error.RegisterTypeSupportFailed;
+    for (0..p_count) |pi| {
+        const dp = dpf.create_participant(domain_id, .{}, null, 0);
+        if (dp.ptr == zzdds.dcps.NIL_PTR) return error.CreateParticipantFailed;
+        participants[pi] = dp;
+
+        if (!probe_gen.zzest.ProbeTypeSupport.register(dp, common.fixture.TYPE_NAME, alloc)) {
+            return error.RegisterTypeSupportFailed;
+        }
+        const topic = dp.create_topic(topic_name, common.fixture.TYPE_NAME, .{}, null, 0);
+        if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
+        topics[pi] = topic;
+
+        const zdp = zzdds.asZzddsDomainParticipant(dp) orelse return error.ParticipantExtensionUnavailable;
+        var pg: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
+        if (zdp.get_rtps_guid(&pg) != DDS.RETCODE_OK) return error.GetParticipantGuidFailed;
+        p_guids[pi] = pg.value;
     }
 
-    const topic = dp.create_topic(common.fixture.TOPIC_NAME, common.fixture.TYPE_NAME, .{}, null, 0);
-    if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
-
-    const zdp = zzdds.asZzddsDomainParticipant(dp) orelse return error.ParticipantExtensionUnavailable;
-    var p_guid: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
-    if (zdp.get_rtps_guid(&p_guid) != DDS.RETCODE_OK) return error.GetParticipantGuidFailed;
-
-    // Configure endpoint QoS through zzdds Layer 1 qos_profiles (PR #283).
+    // Configure endpoint QoS through zzdds Layer 1 qos_profiles.
     const endpoint_qos = zzdds.qos_profiles.EndpointQos{
-        .reliability = .RELIABLE_RELIABILITY_QOS,
-        .durability = .VOLATILE_DURABILITY_QOS,
+        .reliability = if (cmd.best_effort) .BEST_EFFORT_RELIABILITY_QOS else .RELIABLE_RELIABILITY_QOS,
+        .durability = if (cmd.transient_local) .TRANSIENT_LOCAL_DURABILITY_QOS else .VOLATILE_DURABILITY_QOS,
         .history_kind = .KEEP_LAST_HISTORY_QOS,
-        .history_depth = 1,
+        .history_depth = hist_depth,
     };
     try endpoint_qos.validate();
 
-    // Record entity creation BEFORE create_*_ex so any synchronous in-creation
-    // match callback preserves strict causal ordering (CREATED < MATCHED).
-    cb_ctx.log.record(io, cb_ctx.entity_id, cb_ctx.generation, .EVT_ENTITY_CREATED, 0, null);
+    for (0..e_count) |ei| {
+        const pi = ei % p_count;
+        const dp = participants[pi];
+        const topic = topics[pi];
+        const eid = entity_id_base + @as(u32, @intCast(ei));
 
-    var ep_guid: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
-    switch (role) {
-        .writer => {
-            const pub_ = dp.create_publisher(.{}, null, 0);
-            if (pub_.ptr == zzdds.dcps.NIL_PTR) return error.CreatePublisherFailed;
-            const zpub = zzdds.asZzddsPublisher(pub_) orelse return error.PublisherExtensionUnavailable;
+        const cb_ctx = try alloc.create(CallbackCtx);
+        errdefer alloc.destroy(cb_ctx);
+        cb_ctx.* = .{
+            .io = io,
+            .log = log,
+            .entity_id = eid,
+            .generation = generation,
+        };
 
-            var dw_qos = zzdds.qos_profiles.defaultDataWriterQos();
-            endpoint_qos.apply(&dw_qos);
-            var rep_buf: [1]i16 = undefined;
-            try endpoint_qos.applyRepresentation(&dw_qos, &rep_buf);
+        // Record entity creation BEFORE create_*_ex so any synchronous in-creation
+        // match callback preserves strict causal ordering (CREATED < MATCHED).
+        log.record(io, eid, generation, .EVT_ENTITY_CREATED, 0, null);
 
-            const dw = zpub.create_datawriter_ex(topic, dw_qos, ZZDDS.dataWriterListenerEx(cb_ctx, .{
-                .on_reader_match_changed = CallbackCtx.onReaderMatchChanged,
-                .on_reliable_reader_ready = CallbackCtx.onReliableReaderReady,
-            }), 0);
-            if (dw.ptr == zzdds.dcps.NIL_PTR) return error.CreateDataWriterFailed;
+        var ep_guid: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
+        var probe_writer: ?probe_gen.zzest.ProbeDataWriter = null;
+        var probe_reader: ?probe_gen.zzest.ProbeDataReader = null;
 
-            const zdw = zzdds.asZzddsDataWriter(dw) orelse return error.WriterExtensionUnavailable;
-            if (zdw.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetWriterGuidFailed;
-            cb_ctx.zdw = zdw;
-            cb_ctx.writer_ready.store(true, .release);
-            resolvePending(cb_ctx.log, cb_ctx, .writer);
-        },
-        .reader => {
-            const sub = dp.create_subscriber(.{}, null, 0);
-            if (sub.ptr == zzdds.dcps.NIL_PTR) return error.CreateSubscriberFailed;
-            const zsub = zzdds.asZzddsSubscriber(sub) orelse return error.SubscriberExtensionUnavailable;
+        switch (role) {
+            .writer => {
+                const pub_ = dp.create_publisher(.{}, null, 0);
+                if (pub_.ptr == zzdds.dcps.NIL_PTR) return error.CreatePublisherFailed;
+                const zpub = zzdds.asZzddsPublisher(pub_) orelse return error.PublisherExtensionUnavailable;
 
-            var dr_qos: DDS.DataReaderQos = .{};
-            endpoint_qos.apply(&dr_qos);
-            var rep_buf: [1]i16 = undefined;
-            try endpoint_qos.applyRepresentation(&dr_qos, &rep_buf);
+                var dw_qos = zzdds.qos_profiles.defaultDataWriterQos();
+                endpoint_qos.apply(&dw_qos);
+                var rep_buf: [1]i16 = undefined;
+                try endpoint_qos.applyRepresentation(&dw_qos, &rep_buf);
 
-            const topic_desc = dp.lookup_topicdescription(common.fixture.TOPIC_NAME);
-            if (topic_desc.ptr == zzdds.dcps.NIL_PTR) return error.LookupTopicDescriptionFailed;
-            const dr = zsub.create_datareader_ex(topic_desc, dr_qos, ZZDDS.dataReaderListenerEx(cb_ctx, .{
-                .on_writer_match_changed = CallbackCtx.onWriterMatchChanged,
-                .on_reliable_writer_ready = CallbackCtx.onReliableWriterReady,
-            }), 0);
-            if (dr.ptr == zzdds.dcps.NIL_PTR) return error.CreateDataReaderFailed;
+                const dw = zpub.create_datawriter_ex(topic, dw_qos, ZZDDS.dataWriterListenerEx(cb_ctx, .{
+                    .on_reader_match_changed = CallbackCtx.onReaderMatchChanged,
+                    .on_reliable_reader_ready = CallbackCtx.onReliableReaderReady,
+                }), 0);
+                if (dw.ptr == zzdds.dcps.NIL_PTR) return error.CreateDataWriterFailed;
 
-            const zdr = zzdds.asZzddsDataReader(dr) orelse return error.ReaderExtensionUnavailable;
-            if (zdr.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetReaderGuidFailed;
-            cb_ctx.zdr = zdr;
-            cb_ctx.reader_ready.store(true, .release);
-            resolvePending(cb_ctx.log, cb_ctx, .reader);
-        },
+                const zdw = zzdds.asZzddsDataWriter(dw) orelse return error.WriterExtensionUnavailable;
+                if (zdw.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetWriterGuidFailed;
+                cb_ctx.zdw = zdw;
+                cb_ctx.writer_ready.store(true, .release);
+                probe_writer = probe_gen.zzest.ProbeDataWriter.init(dw, alloc);
+                log.resolvePendingHandlesForEntity(eid, cb_ctx, CallbackCtx.lookupWriterPeer);
+            },
+            .reader => {
+                const sub = dp.create_subscriber(.{}, null, 0);
+                if (sub.ptr == zzdds.dcps.NIL_PTR) return error.CreateSubscriberFailed;
+                const zsub = zzdds.asZzddsSubscriber(sub) orelse return error.SubscriberExtensionUnavailable;
+
+                var dr_qos: DDS.DataReaderQos = .{};
+                endpoint_qos.apply(&dr_qos);
+                var rep_buf: [1]i16 = undefined;
+                try endpoint_qos.applyRepresentation(&dr_qos, &rep_buf);
+
+                const topic_desc = dp.lookup_topicdescription(topic_name);
+                if (topic_desc.ptr == zzdds.dcps.NIL_PTR) return error.LookupTopicDescriptionFailed;
+                const dr = zsub.create_datareader_ex(topic_desc, dr_qos, ZZDDS.dataReaderListenerEx(cb_ctx, .{
+                    .on_writer_match_changed = CallbackCtx.onWriterMatchChanged,
+                    .on_reliable_writer_ready = CallbackCtx.onReliableWriterReady,
+                }), 0);
+                if (dr.ptr == zzdds.dcps.NIL_PTR) return error.CreateDataReaderFailed;
+
+                const zdr = zzdds.asZzddsDataReader(dr) orelse return error.ReaderExtensionUnavailable;
+                if (zdr.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetReaderGuidFailed;
+                cb_ctx.zdr = zdr;
+                cb_ctx.reader_ready.store(true, .release);
+                probe_reader = probe_gen.zzest.ProbeDataReader.init(dr, alloc);
+                log.resolvePendingHandlesForEntity(eid, cb_ctx, CallbackCtx.lookupReaderPeer);
+            },
+        }
+
+        endpoints[created_eps] = .{
+            .entity_id = eid,
+            .generation = generation,
+            .participant_guid = p_guids[pi],
+            .endpoint_guid = ep_guid.value,
+            .cb_ctx = cb_ctx,
+            .probe_writer = probe_writer,
+            .probe_reader = probe_reader,
+        };
+        created_eps += 1;
     }
 
     return .{
+        .alloc = alloc,
         .dpf = dpf,
-        .dp = dp,
-        .participant_guid = p_guid.value,
-        .endpoint_guid = ep_guid.value,
-        .entity_id = cb_ctx.entity_id,
-        .generation = cb_ctx.generation,
+        .participants = participants,
+        .endpoints = endpoints,
         .role = role,
     };
 }
 
-fn resolvePending(log: *event_log.EventLog, cb_ctx: *CallbackCtx, role: common.fixture.WorkerRole) void {
-    switch (role) {
-        .writer => log.resolvePendingHandles(cb_ctx, CallbackCtx.lookupWriterPeer),
-        .reader => log.resolvePendingHandles(cb_ctx, CallbackCtx.lookupReaderPeer),
+const ProbeResult = struct {
+    ok: bool,
+    sent: u32,
+    received: u32,
+};
+
+fn executeProbeExchange(
+    io: std.Io,
+    entities: *?ActiveEntities,
+    timeout_ms: u32,
+    hard_deadline_ns: u64,
+) ProbeResult {
+    const active = if (entities.*) |*e| e else return .{ .ok = true, .sent = 0, .received = 0 };
+    const wait_ms: u64 = if (timeout_ms == 0) 2_000 else timeout_ms;
+    const deadline = @min(
+        std.math.add(u64, common.clock.monotonicNs(io), wait_ms * std.time.ns_per_ms) catch hard_deadline_ns,
+        hard_deadline_ns,
+    );
+
+    switch (active.role) {
+        .writer => {
+            var sent: u32 = 0;
+            for (active.endpoints) |*ep| {
+                if (ep.probe_writer) |*pw| {
+                    pw.write(.{ .seq = 1 }, DDS.HANDLE_NIL) catch continue;
+                    sent += 1;
+                }
+            }
+            // Brief settle so reliable readers on peer processes/hosts can receive
+            // the Probe sample before FINALIZE tears down the writer participant.
+            if (sent > 0) common.clock.sleepNs(io, 150 * std.time.ns_per_ms);
+            return .{ .ok = sent == active.endpoints.len, .sent = sent, .received = 0 };
+        },
+        .reader => {
+            var received: u32 = 0;
+            while (true) {
+                for (active.endpoints) |*ep| {
+                    if (ep.probe_reader) |*pr| {
+                        var sample: probe_gen.zzest.Probe = .{ .seq = 0 };
+                        var info: DDS.SampleInfo = undefined;
+                        while (true) {
+                            const got = pr.take_next_sample(&sample, &info) catch break;
+                            if (!got) break;
+                            if (info.valid_data) received += 1;
+                        }
+                    }
+                }
+                if (received > 0) return .{ .ok = true, .sent = 0, .received = received };
+                if (common.clock.monotonicNs(io) >= deadline) return .{ .ok = false, .sent = 0, .received = 0 };
+                common.clock.sleepNs(io, 10 * std.time.ns_per_ms);
+            }
+        },
     }
 }
 
 fn awaitStateCompletion(
     io: std.Io,
     log: *event_log.EventLog,
-    cb_ctx: *CallbackCtx,
-    role: common.fixture.WorkerRole,
+    entities: *?ActiveEntities,
     cmd: ipc.Command,
     hard_deadline_ns: u64,
 ) bool {
     if (cmd.delete_entities) return true;
+
+    // Non-mutating duration state with no expected peers or departure check completes immediately.
+    if (!cmd.mutate and cmd.expected_peers == 0 and !cmd.wait_for_departure and entities.* == null) {
+        return true;
+    }
 
     const state_deadline = std.math.add(
         u64,
@@ -536,15 +719,27 @@ fn awaitStateCompletion(
     const deadline = @min(state_deadline, hard_deadline_ns);
 
     while (true) {
-        resolvePending(log, cb_ctx, role);
+        resolveAllPending(entities, log);
         const m = log.matched_count.load(.acquire);
         const r = log.ready_count.load(.acquire);
-        if (cmd.expected_peers > 0) {
-            if (m >= cmd.expected_peers and r >= cmd.expected_peers) return true;
-        } else {
-            if (m == 0 and r == 0 and log.saw_not_ready.load(.acquire) and log.saw_unmatched.load(.acquire)) {
-                return true;
+        if (cmd.wait_for_departure) {
+            if (cmd.expected_peers == 0) {
+                if (m == 0 and (cmd.best_effort or r == 0) and log.saw_unmatched.load(.acquire) and
+                    (cmd.best_effort or log.saw_not_ready.load(.acquire)))
+                {
+                    return true;
+                }
+            } else {
+                if (m <= cmd.expected_peers and (cmd.best_effort or r <= cmd.expected_peers) and
+                    log.saw_unmatched.load(.acquire))
+                {
+                    return true;
+                }
             }
+        } else if (cmd.expected_peers > 0) {
+            if (m >= cmd.expected_peers and (cmd.best_effort or r >= cmd.expected_peers)) return true;
+        } else {
+            return true;
         }
         if (common.clock.monotonicNs(io) >= deadline) return false;
         common.clock.sleepNs(io, 10 * std.time.ns_per_ms);
@@ -590,6 +785,9 @@ fn parseArgsFromSlice(argv: []const []const u8) !Args {
     var process_id: ?u32 = null;
     var role: ?common.fixture.WorkerRole = null;
     var domain_id: u32 = common.fixture.DEFAULT_DOMAIN_ID;
+    var event_buffer_bytes: u64 = 1024 * 1024;
+    var hard_timeout_ms: u64 = 120_000;
+    var entity_id_base: ?u32 = null;
 
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
@@ -635,6 +833,18 @@ fn parseArgsFromSlice(argv: []const []const u8) !Args {
             i += 1;
             if (i >= argv.len) return error.MissingDomain;
             domain_id = try std.fmt.parseInt(u32, argv[i], 10);
+        } else if (std.mem.eql(u8, arg, "--event-buffer-bytes")) {
+            i += 1;
+            if (i >= argv.len) return error.MissingEventBufferBytes;
+            event_buffer_bytes = try std.fmt.parseInt(u64, argv[i], 10);
+        } else if (std.mem.eql(u8, arg, "--hard-timeout-ms")) {
+            i += 1;
+            if (i >= argv.len) return error.MissingHardTimeoutMs;
+            hard_timeout_ms = try std.fmt.parseInt(u64, argv[i], 10);
+        } else if (std.mem.eql(u8, arg, "--entity-id-base")) {
+            i += 1;
+            if (i >= argv.len) return error.MissingEntityIdBase;
+            entity_id_base = try std.fmt.parseInt(u32, argv[i], 10);
         } else {
             return error.UnknownArg;
         }
@@ -648,11 +858,14 @@ fn parseArgsFromSlice(argv: []const []const u8) !Args {
         .process_id = process_id orelse return error.MissingProcessId,
         .role = role orelse return error.MissingRole,
         .domain_id = domain_id,
+        .event_buffer_bytes = event_buffer_bytes,
+        .hard_timeout_ms = hard_timeout_ms,
+        .entity_id_base = entity_id_base,
     };
 }
 
 fn parseArgs(it: *std.process.Args.Iterator) !Args {
-    var buf: [32][]const u8 = undefined;
+    var buf: [48][]const u8 = undefined;
     var n: usize = 0;
     while (it.next()) |arg| {
         if (n >= buf.len) return error.TooManyArgs;
@@ -662,22 +875,28 @@ fn parseArgs(it: *std.process.Args.Iterator) !Args {
     return parseArgsFromSlice(buf[0..n]);
 }
 
-test "parseArgsFromSlice validates required flags and rejects bad inputs" {
+test "parseArgsFromSlice validates required and optional M3 flags" {
     const testing = std.testing;
     const good = [_][]const u8{
-        "--ipc",        "/tmp/zzest.sock",
-        "--token",      "0102030405060708090a0b0c0d0e0f10",
-        "--run-id",     "1112131415161718191a1b1c1d1e1f20",
-        "--plan-hash",  "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-        "--process-id", "1",
-        "--role",       "writer",
-        "--domain",     "77",
+        "--ipc",                "/tmp/zzest.sock",
+        "--token",              "0102030405060708090a0b0c0d0e0f10",
+        "--run-id",             "1112131415161718191a1b1c1d1e1f20",
+        "--plan-hash",          "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "--process-id",         "1",
+        "--role",               "writer",
+        "--domain",             "77",
+        "--event-buffer-bytes", "4096",
+        "--hard-timeout-ms",    "30000",
+        "--entity-id-base",     "500",
     };
     const parsed = try parseArgsFromSlice(&good);
     try testing.expectEqualStrings("/tmp/zzest.sock", parsed.ipc_endpoint);
     try testing.expectEqual(@as(u32, 1), parsed.process_id);
     try testing.expectEqual(common.fixture.WorkerRole.writer, parsed.role);
     try testing.expectEqual(@as(u32, 77), parsed.domain_id);
+    try testing.expectEqual(@as(u64, 4096), parsed.event_buffer_bytes);
+    try testing.expectEqual(@as(u64, 30000), parsed.hard_timeout_ms);
+    try testing.expectEqual(@as(?u32, 500), parsed.entity_id_base);
 
     try testing.expectError(error.InvalidRole, parseArgsFromSlice(&.{
         "--ipc",        "/tmp/zzest.sock",

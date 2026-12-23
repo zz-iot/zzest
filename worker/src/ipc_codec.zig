@@ -66,6 +66,7 @@ fn validateCommandKind(v: ipc.CommandKind) error{InvalidEnumValue}!void {
         .CMD_FINALIZE,
         .CMD_CANCEL,
         .CMD_QUERY_STATUS,
+        .CMD_PROBE,
         => {},
         else => return error.InvalidEnumValue,
     }

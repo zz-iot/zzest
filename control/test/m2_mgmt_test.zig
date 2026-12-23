@@ -197,10 +197,11 @@ test "Live zzest.control.v1 DDS management plane: 2 nodes, full state lifecycle,
         .candidate_domain_id = 180,
         .dry_run = true,
     }));
-    // Non-dry-run explicitly rejected until M3 candidate worker orchestration lands.
-    try std.testing.expectError(error.WorkerExecutionNotSupported, controller_run.executeOverDds(io, alloc, &plan, .{
+    // Non-dry-run requires CAP_WORKER_EXEC nodes; with no worker-exec nodes present it times out cleanly.
+    try std.testing.expectError(error.NodeDiscoveryTimeout, controller_run.executeOverDds(io, alloc, &plan, .{
         .mgmt_domain_id = 180,
         .candidate_domain_id = 181,
+        .discovery_timeout_ms = 200,
         .dry_run = false,
     }));
 
