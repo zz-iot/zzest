@@ -1,0 +1,719 @@
+//! Canonical run report builder, CDR1-LE codec, JSON export, and human text
+//! renderer (spec §9, §10, A11).
+//!
+//! `report.cdr1`, `report.json`, and `report.txt` are all derived from the exact
+//! same generated `zzest_report::RunReport` record so canonical CDR and JSON
+//! exports never drift. All 64-bit integer timestamps, counts, durations, and
+//! byte sizes are emitted as decimal strings in JSON to avoid binary64 loss.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const zidl_cdr = @import("zidl_cdr");
+const common = @import("zzest_common");
+const build_opts = @import("control_options");
+const planner = @import("planner.zig");
+const node_plan = @import("node_plan.zig");
+const reconcile = @import("reconcile.zig");
+
+pub const types = @import("zzest_report_gen").zzest_report;
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MAX_REPORT_CDR_BYTES: usize = 512 * 1024;
+
+const Cdr1Writer = zidl_cdr.Writer(.{ .version = .xcdr1, .order = .little, .output = .fixed });
+const Cdr1Reader = zidl_cdr.Reader(.{ .version = .xcdr1, .order = .little });
+
+pub const ReportMeta = struct {
+    run_id: [16]u8,
+    candidate_domain_id: u32,
+    repetitions: u32,
+    probe_enabled: bool,
+    dry_run: bool,
+};
+
+pub const LoadedBundle = struct {
+    alloc: std.mem.Allocator,
+    bundle_dir: []u8,
+    is_complete: bool,
+    report: *types.RunReport,
+
+    pub fn deinit(self: *LoadedBundle) void {
+        self.alloc.free(self.bundle_dir);
+        self.alloc.destroy(self.report);
+        self.* = undefined;
+    }
+};
+
+fn makeStr(comptime N: usize, s: []const u8) zidl_cdr.BoundedArray(u8, N) {
+    const len = @min(s.len, N);
+    return zidl_cdr.BoundedArray(u8, N).fromSlice(s[0..len]) catch unreachable;
+}
+
+/// Builds a canonical `RunReport` from the execution plan, collected
+/// `NodeArtifact`s, and offline `ReconcileResult`.
+///
+/// All discovery timing deltas are computed strictly from same-process local
+/// monotonic timestamps; remote monotonic clocks are never subtracted.
+pub fn buildRunReport(
+    alloc: std.mem.Allocator,
+    plan: *const planner.ExecutionPlan,
+    artifacts: []const node_plan.NodeArtifact,
+    recon: *const reconcile.ReconcileResult,
+    meta: ReportMeta,
+) !*types.RunReport {
+    const rep = try alloc.create(types.RunReport);
+    errdefer alloc.destroy(rep);
+
+    rep.* = .{
+        .schema_version = SCHEMA_VERSION,
+        .histogram_scheme = makeStr(32, common.stats.SCHEME_NAME),
+        .histogram_scheme_version = common.stats.SCHEME_VERSION,
+        .histogram_subdivisions = common.stats.SUBDIVISIONS,
+        .run_id = .{ .value = meta.run_id },
+        .plan_hash = .{ .value = plan.plan_hash },
+        .scenario_name = makeStr(128, plan.name),
+        .control_zzdds_pin = makeStr(64, build_opts.control_zzdds_pin),
+        .control_zidl_pin = makeStr(64, build_opts.control_zidl_pin),
+        .build_mode = makeStr(32, @tagName(builtin.mode)),
+        .event_buffer_bytes_per_worker = plan.event_buffer_bytes_per_worker,
+        .probe_enabled = meta.probe_enabled,
+        .dry_run = meta.dry_run,
+        .repetitions = meta.repetitions,
+        .candidate_domain_id = meta.candidate_domain_id,
+        .execution_ok = recon.execution_ok,
+        .topology_ok = recon.topology_ok,
+        .measurement_valid = recon.measurement_valid,
+        .threshold_configured = false,
+        .threshold_ok = false,
+        .overall_pass = recon.overall_pass,
+        .failure_class = makeStr(64, @tagName(recon.failure_class)),
+        .workers_expected = @intCast(recon.total_workers_expected),
+        .workers_reported = @intCast(recon.total_workers_reported),
+        .dropped_events = recon.total_dropped_events,
+        .underflow_anomalies = recon.total_underflow_anomalies,
+        .probe_sent = recon.total_probe_sent,
+        .probe_received = recon.total_probe_received,
+        .probe_failed_workers = recon.probe_failed_workers,
+        .incumbent_guid_violations = recon.incumbent_guid_violations,
+    };
+
+    // 1. Per-state reconciliation summaries.
+    for (recon.states) |st| {
+        if (rep.states.len >= 64) break;
+        rep.states.append(.{
+            .state_id = st.state_id,
+            .state_name = makeStr(128, st.state_name),
+            .expected_pairs = st.expected_pairs,
+            .validated_pairs = st.validated_pairs,
+            .missing_pairs = st.missing_pairs,
+            .missing_ready_pairs = st.missing_ready_pairs,
+            .unexpected_peers = st.unexpected_peers,
+            .regressions = st.regressions,
+            .departures_incomplete = st.departures_incomplete,
+            .ok = st.ok,
+        }) catch break;
+    }
+
+    // 2. Same-process local monotonic discovery timing distributions (spec §9).
+    var h_match = try common.stats.Histogram.init(alloc);
+    defer h_match.deinit();
+    var h_all_match = try common.stats.Histogram.init(alloc);
+    defer h_all_match.deinit();
+    var h_ready = try common.stats.Histogram.init(alloc);
+    defer h_ready.deinit();
+    var h_unmatch = try common.stats.Histogram.init(alloc);
+    defer h_unmatch.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (artifacts) |*na| {
+        for (na.workers) |*wa| {
+            // Per-entity creation timestamp and last-match timestamp (within creation epoch)
+            // plus per-entity last reliable-not-ready timestamp for departure observation.
+            var created_ts = std.AutoHashMapUnmanaged(u32, u64){};
+            var created_epoch = std.AutoHashMapUnmanaged(u32, u64){};
+            var max_match_delta = std.AutoHashMapUnmanaged(u32, u64){};
+            var not_ready_ts = std.AutoHashMapUnmanaged(u64, u64){};
+
+            for (wa.events) |ev| {
+                switch (ev.kind) {
+                    .EVT_ENTITY_CREATED => {
+                        try created_ts.put(a, ev.entity_id, ev.local_monotonic_ns);
+                        try created_epoch.put(a, ev.entity_id, ev.occurrence_epoch);
+                    },
+                    .EVT_MATCHED => {
+                        // Only record discovery-latency observations for entities
+                        // created in this epoch (persistent incumbents do not
+                        // produce fake discovery latencies on state transitions).
+                        if (created_ts.get(ev.entity_id)) |cts| {
+                            if (created_epoch.get(ev.entity_id)) |ce| {
+                                if (ev.occurrence_epoch == ce and ev.local_monotonic_ns >= cts) {
+                                    const dt = ev.local_monotonic_ns - cts;
+                                    h_match.recordUnsigned(dt);
+                                    const prev = max_match_delta.get(ev.entity_id) orelse 0;
+                                    if (dt >= prev) try max_match_delta.put(a, ev.entity_id, dt);
+                                }
+                            }
+                        }
+                    },
+                    .EVT_RELIABLE_READY => {
+                        if (created_ts.get(ev.entity_id)) |cts| {
+                            if (created_epoch.get(ev.entity_id)) |ce| {
+                                if (ev.occurrence_epoch == ce and ev.local_monotonic_ns >= cts) {
+                                    h_ready.recordUnsigned(ev.local_monotonic_ns - cts);
+                                }
+                            }
+                        }
+                    },
+                    .EVT_RELIABLE_NOT_READY => {
+                        if (ev.peer_guid_known) {
+                            const key = pairHashKey(ev.entity_id, ev.peer_guid);
+                            try not_ready_ts.put(a, key, ev.local_monotonic_ns);
+                        }
+                    },
+                    .EVT_UNMATCHED => {
+                        if (ev.peer_guid_known) {
+                            const key = pairHashKey(ev.entity_id, ev.peer_guid);
+                            if (not_ready_ts.get(key)) |nrts| {
+                                if (ev.local_monotonic_ns >= nrts) {
+                                    h_unmatch.recordUnsigned(ev.local_monotonic_ns - nrts);
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+
+            var it = max_match_delta.valueIterator();
+            while (it.next()) |dt| {
+                h_all_match.recordUnsigned(dt.*);
+            }
+        }
+    }
+
+    // Record censored/missing observations when reconciliation detected deficits.
+    var total_missing_matches: u64 = 0;
+    var total_missing_ready: u64 = 0;
+    for (recon.states) |st| {
+        total_missing_matches +|= st.missing_pairs;
+        total_missing_ready +|= st.missing_ready_pairs;
+    }
+    h_match.recordMissing(total_missing_matches);
+    h_ready.recordMissing(total_missing_ready);
+
+    const metric_specs = [_]struct { name: []const u8, hist: *const common.stats.Histogram }{
+        .{ .name = "match_observation", .hist = &h_match },
+        .{ .name = "all_expected_matches", .hist = &h_all_match },
+        .{ .name = "reliable_ready", .hist = &h_ready },
+        .{ .name = "unmatch_observation", .hist = &h_unmatch },
+    };
+    for (metric_specs) |ms| {
+        const s = ms.hist.summarize();
+        rep.metrics.append(summaryToMetricReport(ms.name, "run", s)) catch break;
+    }
+
+    // 3. Per-node resource summaries (node-agent and workers kept strictly separate).
+    for (artifacts) |*na| {
+        if (rep.nodes.len >= 32) break;
+        var has_w_cpu = false;
+        var w_cpu_sum: u64 = 0;
+        var has_w_wall = false;
+        var w_wall_max: u64 = 0;
+        var has_w_peak = false;
+        var w_peak_sum: u64 = 0;
+
+        for (na.workers) |*w| {
+            if (w.worker_cpu_ns) |c| {
+                has_w_cpu = true;
+                w_cpu_sum +|= c;
+            }
+            if (w.worker_wall_ns) |wl| {
+                has_w_wall = true;
+                if (wl > w_wall_max) w_wall_max = wl;
+            }
+            if (w.worker_peak_rss_bytes orelse w.worker_rss_bytes) |r| {
+                has_w_peak = true;
+                w_peak_sum +|= r;
+            }
+        }
+
+        rep.nodes.append(.{
+            .node_label = makeStr(64, na.node_label),
+            .os_arch = makeStr(64, na.os_arch),
+            .worker_version = makeStr(128, na.worker_version),
+            .worker_binary_sha256 = .{ .value = na.worker_binary_sha256 },
+            .worker_count = @intCast(na.workers.len),
+            .has_agent_cpu = na.node_agent_cpu_ns != null,
+            .agent_cpu_ns = na.node_agent_cpu_ns orelse 0,
+            .has_agent_wall = na.node_agent_wall_ns != null,
+            .agent_wall_ns = na.node_agent_wall_ns orelse 0,
+            .has_agent_rss = na.node_agent_rss_bytes != null,
+            .agent_rss_bytes = na.node_agent_rss_bytes orelse 0,
+            .has_agent_peak_rss = na.node_agent_peak_rss_bytes != null,
+            .agent_peak_rss_bytes = na.node_agent_peak_rss_bytes orelse 0,
+            .peak_rss_semantics = makeStr(64, na.peak_rss_semantics),
+            .has_workers_cpu = has_w_cpu,
+            .workers_cpu_ns = w_cpu_sum,
+            .has_workers_wall = has_w_wall,
+            .workers_wall_ns = w_wall_max,
+            .has_workers_peak_rss = has_w_peak,
+            .workers_peak_rss_bytes = w_peak_sum,
+        }) catch break;
+    }
+
+    return rep;
+}
+
+pub fn summaryToMetricReport(name: []const u8, scope: []const u8, s: common.stats.DistributionSummary) types.MetricReport {
+    const has_stats = s.min_ns != null and !s.counter_overflow;
+    return .{
+        .metric_name = makeStr(64, name),
+        .scope_label = makeStr(64, scope),
+        .valid_count = s.valid_count,
+        .missing_count = s.missing_count,
+        .invalid_count = s.invalid_count,
+        .overflow_count = s.overflow_count,
+        .counter_overflow = s.counter_overflow,
+        .has_stats = has_stats,
+        .min_ns = s.min_ns orelse 0,
+        .max_ns = s.max_ns orelse 0,
+        .mean_ns = s.mean_ns orelse 0.0,
+        .population_variance_ns2 = s.population_variance_ns2 orelse 0.0,
+        .p50_lower_ns = if (s.p50) |q| q.lower_ns else 0,
+        .p50_upper_ns = if (s.p50) |q| q.upper_ns else 0,
+        .p50_mid_ns = if (s.p50) |q| q.midpoint_ns else 0,
+        .p90_lower_ns = if (s.p90) |q| q.lower_ns else 0,
+        .p90_upper_ns = if (s.p90) |q| q.upper_ns else 0,
+        .p90_mid_ns = if (s.p90) |q| q.midpoint_ns else 0,
+        .p95_lower_ns = if (s.p95) |q| q.lower_ns else 0,
+        .p95_upper_ns = if (s.p95) |q| q.upper_ns else 0,
+        .p95_mid_ns = if (s.p95) |q| q.midpoint_ns else 0,
+        .p99_lower_ns = if (s.p99) |q| q.lower_ns else 0,
+        .p99_upper_ns = if (s.p99) |q| q.upper_ns else 0,
+        .p99_mid_ns = if (s.p99) |q| q.midpoint_ns else 0,
+        .has_p999 = s.p999 != null,
+        .p999_suppressed = s.p999_suppressed,
+        .p999_lower_ns = if (s.p999) |q| q.lower_ns else 0,
+        .p999_upper_ns = if (s.p999) |q| q.upper_ns else 0,
+        .p999_mid_ns = if (s.p999) |q| q.midpoint_ns else 0,
+    };
+}
+
+/// Encodes `RunReport` as canonical CDR1 little-endian bytes (`report.cdr1`).
+pub fn encodeCdr1(alloc: std.mem.Allocator, report: *const types.RunReport) ![]u8 {
+    const buf = try alloc.alloc(u8, MAX_REPORT_CDR_BYTES);
+    defer alloc.free(buf);
+    var w = Cdr1Writer.initFixed(buf, .xcdr1, .little);
+    try w.writeEncapHeader();
+    try types.RunReport.serialize(&w, report.*);
+    return alloc.dupe(u8, w.bytes());
+}
+
+/// Decodes and validates a canonical `RunReport` from CDR1-LE bytes.
+pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport {
+    if (bytes.len == 0 or bytes.len > MAX_REPORT_CDR_BYTES) return error.InvalidReportSize;
+    const out = try alloc.create(types.RunReport);
+    errdefer alloc.destroy(out);
+    out.* = .{};
+    var r = try Cdr1Reader.init(bytes);
+    var empty: [0]u8 = .{};
+    var fba = std.heap.FixedBufferAllocator.init(&empty);
+    try types.RunReport.deserializeValidated(out, &r, fba.allocator());
+    if (r.pos != bytes.len) return error.TrailingBytes;
+    if (out.schema_version != SCHEMA_VERSION) return error.UnsupportedReportSchema;
+    return out;
+}
+
+/// Loads `report.cdr1` and completeness state (`COMPLETE` marker) from a run bundle.
+pub fn loadBundleReport(io: std.Io, alloc: std.mem.Allocator, bundle_dir: []const u8) !LoadedBundle {
+    const complete_path = try std.fmt.allocPrint(alloc, "{s}/COMPLETE", .{bundle_dir});
+    defer alloc.free(complete_path);
+    const is_complete = blk: {
+        std.Io.Dir.cwd().access(io, complete_path, .{}) catch break :blk false;
+        break :blk true;
+    };
+
+    const cdr_path = try std.fmt.allocPrint(alloc, "{s}/report.cdr1", .{bundle_dir});
+    defer alloc.free(cdr_path);
+    const cdr_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cdr_path, alloc, .limited(MAX_REPORT_CDR_BYTES));
+    defer alloc.free(cdr_bytes);
+
+    const rep = try decodeCdr1(alloc, cdr_bytes);
+    errdefer alloc.destroy(rep);
+    const owned_dir = try alloc.dupe(u8, bundle_dir);
+    return .{
+        .alloc = alloc,
+        .bundle_dir = owned_dir,
+        .is_complete = is_complete,
+        .report = rep,
+    };
+}
+
+/// Formats `RunReport` as canonical JSON with all 64-bit integer counts,
+/// timestamps, durations, and byte sizes serialized as decimal strings (spec §10).
+pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_complete: bool) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    const run_hex = common.guid.formatHex(report.run_id.value);
+    const plan_hex = std.fmt.bytesToHex(report.plan_hash.value, .lower);
+
+    try w.writeAll("{\n");
+    try w.print("  \"schema_version\": {d},\n", .{report.schema_version});
+    try w.print("  \"bundle_complete\": {},\n", .{is_complete});
+    try w.print("  \"run_id\": \"{s}\",\n", .{run_hex});
+    try w.print("  \"plan_hash\": \"{s}\",\n", .{plan_hex});
+    try w.writeAll("  \"scenario_name\": ");
+    try writeJsonStr(w, report.scenario_name.slice());
+    try w.writeAll(",\n");
+    try w.writeAll("  \"histogram_definition\": {\n");
+    try w.writeAll("    \"scheme\": ");
+    try writeJsonStr(w, report.histogram_scheme.slice());
+    try w.writeAll(",\n");
+    try w.print("    \"version\": {d},\n", .{report.histogram_scheme_version});
+    try w.print("    \"subdivisions\": {d}\n", .{report.histogram_subdivisions});
+    try w.writeAll("  },\n");
+    try w.writeAll("  \"provenance\": {\n");
+    try w.writeAll("    \"control_zzdds_pin\": ");
+    try writeJsonStr(w, report.control_zzdds_pin.slice());
+    try w.writeAll(",\n");
+    try w.writeAll("    \"control_zidl_pin\": ");
+    try writeJsonStr(w, report.control_zidl_pin.slice());
+    try w.writeAll(",\n");
+    try w.writeAll("    \"build_mode\": ");
+    try writeJsonStr(w, report.build_mode.slice());
+    try w.writeAll(",\n");
+    try w.print("    \"event_buffer_bytes_per_worker\": \"{d}\",\n", .{report.event_buffer_bytes_per_worker});
+    try w.print("    \"probe_enabled\": {},\n", .{report.probe_enabled});
+    try w.print("    \"dry_run\": {},\n", .{report.dry_run});
+    try w.print("    \"repetitions\": {d},\n", .{report.repetitions});
+    try w.print("    \"candidate_domain_id\": {d}\n", .{report.candidate_domain_id});
+    try w.writeAll("  },\n");
+    try w.writeAll("  \"dimensions\": {\n");
+    try w.print("    \"execution_ok\": {},\n", .{report.execution_ok});
+    try w.print("    \"topology_ok\": {},\n", .{report.topology_ok});
+    try w.print("    \"measurement_valid\": {},\n", .{report.measurement_valid});
+    if (report.threshold_configured) {
+        try w.print("    \"threshold_result\": \"{s}\",\n", .{if (report.threshold_ok) "PASS" else "FAIL"});
+    } else {
+        try w.writeAll("    \"threshold_result\": \"NOT_CONFIGURED\",\n");
+    }
+    try w.print("    \"overall_pass\": {},\n", .{report.overall_pass});
+    try w.writeAll("    \"failure_class\": ");
+    try writeJsonStr(w, report.failure_class.slice());
+    try w.writeAll("\n  },\n");
+    try w.writeAll("  \"accounting\": {\n");
+    try w.print("    \"workers_expected\": {d},\n", .{report.workers_expected});
+    try w.print("    \"workers_reported\": {d},\n", .{report.workers_reported});
+    try w.print("    \"dropped_events\": \"{d}\",\n", .{report.dropped_events});
+    try w.print("    \"underflow_anomalies\": \"{d}\",\n", .{report.underflow_anomalies});
+    try w.print("    \"probe_sent\": \"{d}\",\n", .{report.probe_sent});
+    try w.print("    \"probe_received\": \"{d}\",\n", .{report.probe_received});
+    try w.print("    \"probe_failed_workers\": \"{d}\",\n", .{report.probe_failed_workers});
+    try w.print("    \"incumbent_guid_violations\": \"{d}\"\n", .{report.incumbent_guid_violations});
+    try w.writeAll("  },\n");
+
+    try w.writeAll("  \"states\": [\n");
+    for (report.states.slice(), 0..) |st, i| {
+        if (i > 0) try w.writeAll(",\n");
+        try w.writeAll("    {\n");
+        try w.print("      \"state_id\": {d},\n", .{st.state_id});
+        try w.writeAll("      \"state_name\": ");
+        try writeJsonStr(w, st.state_name.slice());
+        try w.writeAll(",\n");
+        try w.print("      \"expected_pairs\": \"{d}\",\n", .{st.expected_pairs});
+        try w.print("      \"validated_pairs\": \"{d}\",\n", .{st.validated_pairs});
+        try w.print("      \"missing_pairs\": \"{d}\",\n", .{st.missing_pairs});
+        try w.print("      \"missing_ready_pairs\": \"{d}\",\n", .{st.missing_ready_pairs});
+        try w.print("      \"unexpected_peers\": \"{d}\",\n", .{st.unexpected_peers});
+        try w.print("      \"regressions\": \"{d}\",\n", .{st.regressions});
+        try w.print("      \"departures_incomplete\": \"{d}\",\n", .{st.departures_incomplete});
+        try w.print("      \"ok\": {}\n", .{st.ok});
+        try w.writeAll("    }");
+    }
+    try w.writeAll("\n  ],\n");
+
+    try w.writeAll("  \"metrics\": [\n");
+    for (report.metrics.slice(), 0..) |m, i| {
+        if (i > 0) try w.writeAll(",\n");
+        try w.writeAll("    {\n");
+        try w.writeAll("      \"metric_name\": ");
+        try writeJsonStr(w, m.metric_name.slice());
+        try w.writeAll(",\n");
+        try w.writeAll("      \"scope\": ");
+        try writeJsonStr(w, m.scope_label.slice());
+        try w.writeAll(",\n");
+        try w.print("      \"valid_count\": \"{d}\",\n", .{m.valid_count});
+        try w.print("      \"missing_count\": \"{d}\",\n", .{m.missing_count});
+        try w.print("      \"invalid_count\": \"{d}\",\n", .{m.invalid_count});
+        try w.print("      \"overflow_count\": \"{d}\",\n", .{m.overflow_count});
+        try w.print("      \"counter_overflow\": {},\n", .{m.counter_overflow});
+        if (m.has_stats) {
+            try w.print("      \"min_ns\": \"{d}\",\n", .{m.min_ns});
+            try w.print("      \"max_ns\": \"{d}\",\n", .{m.max_ns});
+            try w.print("      \"mean_ns\": {d:.3},\n", .{m.mean_ns});
+            try w.print("      \"population_variance_ns2\": {d:.3},\n", .{m.population_variance_ns2});
+            try w.print("      \"p50\": {{ \"lower_ns\": \"{d}\", \"upper_ns\": \"{d}\", \"midpoint_ns\": \"{d}\" }},\n", .{ m.p50_lower_ns, m.p50_upper_ns, m.p50_mid_ns });
+            try w.print("      \"p90\": {{ \"lower_ns\": \"{d}\", \"upper_ns\": \"{d}\", \"midpoint_ns\": \"{d}\" }},\n", .{ m.p90_lower_ns, m.p90_upper_ns, m.p90_mid_ns });
+            try w.print("      \"p95\": {{ \"lower_ns\": \"{d}\", \"upper_ns\": \"{d}\", \"midpoint_ns\": \"{d}\" }},\n", .{ m.p95_lower_ns, m.p95_upper_ns, m.p95_mid_ns });
+            try w.print("      \"p99\": {{ \"lower_ns\": \"{d}\", \"upper_ns\": \"{d}\", \"midpoint_ns\": \"{d}\" }},\n", .{ m.p99_lower_ns, m.p99_upper_ns, m.p99_mid_ns });
+        } else {
+            try w.writeAll("      \"min_ns\": null,\n");
+            try w.writeAll("      \"max_ns\": null,\n");
+            try w.writeAll("      \"mean_ns\": null,\n");
+            try w.writeAll("      \"population_variance_ns2\": null,\n");
+            try w.writeAll("      \"p50\": null,\n");
+            try w.writeAll("      \"p90\": null,\n");
+            try w.writeAll("      \"p95\": null,\n");
+            try w.writeAll("      \"p99\": null,\n");
+        }
+        if (m.has_p999) {
+            try w.print("      \"p999\": {{ \"lower_ns\": \"{d}\", \"upper_ns\": \"{d}\", \"midpoint_ns\": \"{d}\" }},\n", .{ m.p999_lower_ns, m.p999_upper_ns, m.p999_mid_ns });
+            try w.writeAll("      \"p999_suppressed\": false\n");
+        } else {
+            try w.writeAll("      \"p999\": null,\n");
+            try w.print("      \"p999_suppressed\": {}", .{m.p999_suppressed});
+            if (m.p999_suppressed) {
+                try w.writeAll(",\n      \"p999_note\": ");
+                try writeJsonStr(w, common.stats.P999_SUPPRESSED_NOTE);
+                try w.writeAll("\n");
+            } else {
+                try w.writeAll("\n");
+            }
+        }
+        try w.writeAll("    }");
+    }
+    try w.writeAll("\n  ],\n");
+
+    try w.writeAll("  \"nodes\": [\n");
+    for (report.nodes.slice(), 0..) |n, i| {
+        if (i > 0) try w.writeAll(",\n");
+        const wsha = std.fmt.bytesToHex(n.worker_binary_sha256.value, .lower);
+        try w.writeAll("    {\n");
+        try w.writeAll("      \"node_label\": ");
+        try writeJsonStr(w, n.node_label.slice());
+        try w.writeAll(",\n");
+        try w.writeAll("      \"os_arch\": ");
+        try writeJsonStr(w, n.os_arch.slice());
+        try w.writeAll(",\n");
+        try w.writeAll("      \"worker_version\": ");
+        try writeJsonStr(w, n.worker_version.slice());
+        try w.writeAll(",\n");
+        try w.print("      \"worker_binary_sha256\": \"{s}\",\n", .{wsha});
+        try w.print("      \"worker_count\": {d},\n", .{n.worker_count});
+        try w.writeAll("      \"peak_rss_semantics\": ");
+        try writeJsonStr(w, n.peak_rss_semantics.slice());
+        try w.writeAll(",\n");
+        try writeOptU64StrField(w, "      ", "agent_cpu_ns", n.has_agent_cpu, n.agent_cpu_ns, true);
+        try writeOptU64StrField(w, "      ", "agent_wall_ns", n.has_agent_wall, n.agent_wall_ns, true);
+        try writeOptU64StrField(w, "      ", "agent_rss_bytes", n.has_agent_rss, n.agent_rss_bytes, true);
+        try writeOptU64StrField(w, "      ", "agent_peak_rss_bytes", n.has_agent_peak_rss, n.agent_peak_rss_bytes, true);
+        try writeOptU64StrField(w, "      ", "workers_cpu_ns", n.has_workers_cpu, n.workers_cpu_ns, true);
+        try writeOptU64StrField(w, "      ", "workers_wall_ns", n.has_workers_wall, n.workers_wall_ns, true);
+        try writeOptU64StrField(w, "      ", "workers_peak_rss_bytes", n.has_workers_peak_rss, n.workers_peak_rss_bytes, false);
+        try w.writeAll("    }");
+    }
+    try w.writeAll("\n  ]\n}\n");
+
+    return out.toOwnedSlice();
+}
+
+/// Formats `RunReport` as a human-readable text report (`report.txt`).
+pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_complete: bool) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    const run_hex = common.guid.formatHex(report.run_id.value);
+    const plan_hex = std.fmt.bytesToHex(report.plan_hash.value, .lower);
+
+    try w.print("zzest Run Report ({s})\n", .{report.scenario_name.slice()});
+    try w.writeAll("========================================================================\n");
+    try w.print("bundle_status:          {s}\n", .{if (is_complete) "COMPLETE" else "PARTIAL (missing COMPLETE marker)"});
+    try w.print("schema_version:         {d} (histogram={s} v{d}, subdivisions={d})\n", .{
+        report.schema_version,
+        report.histogram_scheme.slice(),
+        report.histogram_scheme_version,
+        report.histogram_subdivisions,
+    });
+    try w.print("run_id:                 {s}\n", .{run_hex});
+    try w.print("plan_hash:              {s}\n", .{plan_hex});
+    try w.print("control_pins:           zzdds={s} zidl={s} build={s}\n", .{
+        report.control_zzdds_pin.slice(),
+        report.control_zidl_pin.slice(),
+        report.build_mode.slice(),
+    });
+    try w.print("run_config:             domain={d} reps={d} probe={} dry_run={} ev_buf={d}B\n", .{
+        report.candidate_domain_id,
+        report.repetitions,
+        report.probe_enabled,
+        report.dry_run,
+        report.event_buffer_bytes_per_worker,
+    });
+
+    try w.writeAll("\nDimensions (spec §10):\n");
+    try w.print("  execution_outcome:    {s}\n", .{if (report.execution_ok) "PASS" else "FAIL"});
+    try w.print("  topology_correctness: {s}\n", .{if (report.topology_ok) "PASS" else "FAIL"});
+    try w.print("  measurement_validity: {s}\n", .{if (report.measurement_valid) "PASS" else "FAIL"});
+    try w.print("  threshold_result:     {s}\n", .{if (!report.threshold_configured) "NOT_CONFIGURED" else if (report.threshold_ok) "PASS" else "FAIL"});
+    try w.print("  overall:              {s} (failure_class={s})\n", .{
+        if (report.overall_pass) "PASS" else "FAIL",
+        report.failure_class.slice(),
+    });
+
+    try w.writeAll("\nAccounting:\n");
+    try w.print("  workers:              {d}/{d}\n", .{ report.workers_reported, report.workers_expected });
+    try w.print("  dropped_events:       {d} (underflow_anomalies={d})\n", .{ report.dropped_events, report.underflow_anomalies });
+    try w.print("  probe:                sent={d} received={d} failed_workers={d}\n", .{ report.probe_sent, report.probe_received, report.probe_failed_workers });
+    try w.print("  incumbent_violations: {d}\n", .{report.incumbent_guid_violations});
+
+    try w.writeAll("\nStates:\n");
+    for (report.states.slice()) |st| {
+        try w.print("  [{d}] {s}: {s} validated={d}/{d} missing={d} missing_ready={d} unexpected={d} regressions={d} dep_incomplete={d}\n", .{
+            st.state_id,
+            st.state_name.slice(),
+            if (st.ok) "PASS" else "FAIL",
+            st.validated_pairs,
+            st.expected_pairs,
+            st.missing_pairs,
+            st.missing_ready_pairs,
+            st.unexpected_peers,
+            st.regressions,
+            st.departures_incomplete,
+        });
+    }
+
+    try w.writeAll("\nDiscovery Distributions (local monotonic ns, same-process deltas only):\n");
+    for (report.metrics.slice()) |m| {
+        if (!m.has_stats) {
+            try w.print("  {s} ({s}): n={d} missing={d} invalid={d} overflow={d} [absent]\n", .{
+                m.metric_name.slice(),
+                m.scope_label.slice(),
+                m.valid_count,
+                m.missing_count,
+                m.invalid_count,
+                m.overflow_count,
+            });
+            continue;
+        }
+        try w.print(
+            "  {s} ({s}): n={d} missing={d} min={d}ns max={d}ns mean={d:.1}ns var={d:.1}ns^2 p50=[{d},{d})~{d}ns p95=[{d},{d})~{d}ns p99=[{d},{d})~{d}ns",
+            .{
+                m.metric_name.slice(),
+                m.scope_label.slice(),
+                m.valid_count,
+                m.missing_count,
+                m.min_ns,
+                m.max_ns,
+                m.mean_ns,
+                m.population_variance_ns2,
+                m.p50_lower_ns,
+                m.p50_upper_ns,
+                m.p50_mid_ns,
+                m.p95_lower_ns,
+                m.p95_upper_ns,
+                m.p95_mid_ns,
+                m.p99_lower_ns,
+                m.p99_upper_ns,
+                m.p99_mid_ns,
+            },
+        );
+        if (m.has_p999) {
+            try w.print(" p99.9=[{d},{d})~{d}ns\n", .{ m.p999_lower_ns, m.p999_upper_ns, m.p999_mid_ns });
+        } else if (m.p999_suppressed) {
+            try w.writeAll(" p99.9=suppressed(<10000)\n");
+        } else {
+            try w.writeAll("\n");
+        }
+    }
+
+    try w.writeAll("\nNodes & Resource Overhead (node-agent vs candidate workers separated):\n");
+    for (report.nodes.slice()) |n| {
+        const wsha = std.fmt.bytesToHex(n.worker_binary_sha256.value, .lower);
+        try w.print("  {s} ({s}): workers={d} candidate={s} sha256={s}\n", .{
+            n.node_label.slice(),
+            n.os_arch.slice(),
+            n.worker_count,
+            n.worker_version.slice(),
+            wsha[0..16],
+        });
+        try w.writeAll("    node-agent: ");
+        if (n.has_agent_cpu and n.has_agent_wall and n.agent_wall_ns > 0) {
+            const pct = (@as(f64, @floatFromInt(n.agent_cpu_ns)) / @as(f64, @floatFromInt(n.agent_wall_ns))) * 100.0;
+            try w.print("cpu={d}ns ({d:.2}% of 1 CPU)", .{ n.agent_cpu_ns, pct });
+        } else if (n.has_agent_cpu) {
+            try w.print("cpu={d}ns", .{n.agent_cpu_ns});
+        } else {
+            try w.writeAll("cpu=unavailable");
+        }
+        if (n.has_agent_peak_rss) {
+            try w.print(" peak_rss={d}B ({s})\n", .{ n.agent_peak_rss_bytes, n.peak_rss_semantics.slice() });
+        } else {
+            try w.writeAll(" peak_rss=unavailable\n");
+        }
+
+        try w.writeAll("    workers:    ");
+        if (n.has_workers_cpu and n.has_workers_wall and n.workers_wall_ns > 0) {
+            const pct = (@as(f64, @floatFromInt(n.workers_cpu_ns)) / @as(f64, @floatFromInt(n.workers_wall_ns))) * 100.0;
+            try w.print("cpu={d}ns ({d:.2}% of 1 CPU)", .{ n.workers_cpu_ns, pct });
+        } else if (n.has_workers_cpu) {
+            try w.print("cpu={d}ns", .{n.workers_cpu_ns});
+        } else {
+            try w.writeAll("cpu=unavailable");
+        }
+        if (n.has_workers_peak_rss) {
+            try w.print(" peak_rss={d}B ({s})\n", .{ n.workers_peak_rss_bytes, n.peak_rss_semantics.slice() });
+        } else {
+            try w.writeAll(" peak_rss=unavailable\n");
+        }
+    }
+
+    return out.toOwnedSlice();
+}
+
+fn pairHashKey(entity_id: u32, peer_guid: [16]u8) u64 {
+    var h = std.hash.Wyhash.init(entity_id);
+    h.update(&peer_guid);
+    return h.final();
+}
+
+fn writeOptU64StrField(
+    w: anytype,
+    indent: []const u8,
+    key: []const u8,
+    present: bool,
+    val: u64,
+    comma: bool,
+) !void {
+    try w.print("{s}\"{s}\": ", .{ indent, key });
+    if (present) {
+        try w.print("\"{d}\"", .{val});
+    } else {
+        try w.writeAll("null");
+    }
+    if (comma) try w.writeAll(",\n") else try w.writeAll("\n");
+}
+
+pub fn writeJsonStr(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
