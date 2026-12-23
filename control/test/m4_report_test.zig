@@ -267,6 +267,14 @@ test "M4 canonical RunReport CDR1-LE round-trip, JSON 64-bit decimal strings, an
     defer parsed.deinit();
     try std.testing.expectEqual(std.json.Value.object, std.meta.activeTag(parsed.value));
 
+    // Pre-publish report (is_complete == null) must NOT claim COMPLETE.
+    const pending_json = try run_report.formatJson(alloc, dec, null);
+    defer alloc.free(pending_json);
+    try std.testing.expect(std.mem.indexOf(u8, pending_json, "\"bundle_complete\": null") != null);
+    const pending_txt = try run_report.formatText(alloc, dec, null);
+    defer alloc.free(pending_txt);
+    try std.testing.expect(std.mem.indexOf(u8, pending_txt, "PENDING (check COMPLETE marker)") != null);
+
     // Text export sanity check.
     const txt = try run_report.formatText(alloc, dec, true);
     defer alloc.free(txt);
@@ -314,7 +322,19 @@ test "M4 compareReports flags incompatible schema, plan, instrumentation, build 
     defer alloc.free(js);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, js, .{});
     defer parsed.deinit();
-    try std.testing.expect(!parsed.value.object.get("compatible").?.bool);
+    // Swapping logical-to-physical node assignment and changing worker_build_mode
+    // must both be flagged as incompatible.
+    const base_swap = try makeSyntheticReport(alloc, io);
+    defer alloc.destroy(base_swap);
+    const cand_swap = try makeSyntheticReport(alloc, io);
+    defer alloc.destroy(cand_swap);
+    cand_swap.nodes.sliceMut()[0].node_label = try ctrl_lib.control_codec.makeBoundedStr(64, "arrival");
+    cand_swap.nodes.sliceMut()[1].node_label = try ctrl_lib.control_codec.makeBoundedStr(64, "population");
+    cand_swap.nodes.sliceMut()[0].worker_build_mode = try ctrl_lib.control_codec.makeBoundedStr(32, "ReleaseSafe");
+    var c_swap = try compare.compareReports(alloc, base_swap, true, cand_swap, true);
+    defer c_swap.deinit();
+    try std.testing.expect(!c_swap.compatible);
+    try std.testing.expect(c_swap.incompatibilities.len >= 3);
 }
 
 test "M4 loadBundleReport detects COMPLETE vs PARTIAL bundles" {

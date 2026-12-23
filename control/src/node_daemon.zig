@@ -1093,6 +1093,7 @@ fn stageLiveNodeArtifact(
             .process_id = w.plan_proc.process_id,
             .role_index = w.plan_proc.role_index,
             .candidate_version = rep.candidate_version.slice(),
+            .worker_build_mode = if (rep.worker_build_mode.len > 0) rep.worker_build_mode.slice() else "unknown",
             .clock_source = rep.clock_source.slice(),
             .clock_resolution_ns = rep.clock_resolution_ns,
             .wall_start_unix_ns = rep.wall_start_unix_ns,

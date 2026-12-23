@@ -377,6 +377,7 @@ pub const WorkerArtifact = struct {
     process_id: u32,
     role_index: u32,
     candidate_version: []const u8,
+    worker_build_mode: []const u8 = "unknown",
     clock_source: []const u8,
     clock_resolution_ns: u64,
     wall_start_unix_ns: i64,
@@ -441,6 +442,7 @@ pub const NodeArtifact = struct {
             try writeInt(&buf, alloc, u32, w.process_id);
             try writeInt(&buf, alloc, u32, w.role_index);
             try writeStr(&buf, alloc, w.candidate_version);
+            try writeStr(&buf, alloc, w.worker_build_mode);
             try writeStr(&buf, alloc, w.clock_source);
             try writeInt(&buf, alloc, u64, w.clock_resolution_ns);
             try writeInt(&buf, alloc, i64, w.wall_start_unix_ns);
@@ -518,6 +520,7 @@ pub const NodeArtifact = struct {
             w.process_id = try r.readInt(u32);
             w.role_index = try r.readInt(u32);
             w.candidate_version = try a.dupe(u8, try r.readStr(128));
+            w.worker_build_mode = try a.dupe(u8, try r.readStr(32));
             w.clock_source = try a.dupe(u8, try r.readStr(64));
             w.clock_resolution_ns = try r.readInt(u64);
             w.wall_start_unix_ns = try r.readInt(i64);

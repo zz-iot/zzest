@@ -245,33 +245,49 @@ pub fn compareReports(
         }));
     }
 
-    // Placement / OS-arch compatibility.
+    // Placement (logical-to-physical assignment), OS-arch, worker count, and worker build mode compatibility.
     if (base.nodes.len != cand.nodes.len) {
         try incomp.append(a, try std.fmt.allocPrint(a, "node count mismatch: {d} vs {d}", .{ base.nodes.len, cand.nodes.len }));
     } else {
         for (base.nodes.slice()) |bn| {
+            const b_logical = if (bn.plan_node_label.len > 0) bn.plan_node_label.slice() else bn.node_label.slice();
             var matched_node = false;
             for (cand.nodes.slice()) |cn| {
-                if (!std.mem.eql(u8, bn.node_label.slice(), cn.node_label.slice())) continue;
+                const c_logical = if (cn.plan_node_label.len > 0) cn.plan_node_label.slice() else cn.node_label.slice();
+                if (!std.mem.eql(u8, b_logical, c_logical)) continue;
                 matched_node = true;
+                if (!std.mem.eql(u8, bn.node_label.slice(), cn.node_label.slice())) {
+                    try incomp.append(a, try std.fmt.allocPrint(a, "logical node '{s}' physical target mismatch: '{s}' vs '{s}'", .{
+                        b_logical,
+                        bn.node_label.slice(),
+                        cn.node_label.slice(),
+                    }));
+                }
                 if (!std.mem.eql(u8, bn.os_arch.slice(), cn.os_arch.slice())) {
                     try incomp.append(a, try std.fmt.allocPrint(a, "node '{s}' os_arch mismatch: '{s}' vs '{s}'", .{
-                        bn.node_label.slice(),
+                        b_logical,
                         bn.os_arch.slice(),
                         cn.os_arch.slice(),
                     }));
                 }
                 if (bn.worker_count != cn.worker_count) {
                     try incomp.append(a, try std.fmt.allocPrint(a, "node '{s}' worker_count mismatch: {d} vs {d}", .{
-                        bn.node_label.slice(),
+                        b_logical,
                         bn.worker_count,
                         cn.worker_count,
+                    }));
+                }
+                if (!std.mem.eql(u8, bn.worker_build_mode.slice(), cn.worker_build_mode.slice())) {
+                    try incomp.append(a, try std.fmt.allocPrint(a, "node '{s}' worker_build_mode mismatch: '{s}' vs '{s}'", .{
+                        b_logical,
+                        bn.worker_build_mode.slice(),
+                        cn.worker_build_mode.slice(),
                     }));
                 }
                 break;
             }
             if (!matched_node) {
-                try incomp.append(a, try std.fmt.allocPrint(a, "node placement label '{s}' missing in candidate", .{bn.node_label.slice()}));
+                try incomp.append(a, try std.fmt.allocPrint(a, "logical node placement '{s}' missing in candidate", .{b_logical}));
             }
         }
     }
