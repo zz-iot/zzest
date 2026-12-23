@@ -19,6 +19,8 @@ const proto = @import("protocol.zig");
 const xfer = @import("artifact_transfer.zig");
 const mgmt = @import("mgmt_dds.zig");
 const node_daemon = @import("node_daemon.zig");
+const node_plan = @import("node_plan.zig");
+const reconcile = @import("reconcile.zig");
 const planner = @import("planner.zig");
 const bundle = @import("bundle.zig");
 const ctrl = codec.types;
@@ -37,8 +39,10 @@ pub const RunOptions = struct {
     discovery_timeout_ms: u64 = 10_000,
     command_timeout_ms: u64 = 5_000,
     artifact_dir: ?[]const u8 = null,
-    /// Must be true in M2b (management-plane orchestration dry-run without candidate workers).
+    /// When true, runs management-plane dry-run without spawning candidate workers.
     dry_run: bool = false,
+    /// When true (live runs), runs post-measurement Probe exchange (A14).
+    enable_probe: bool = false,
 };
 
 pub const AdmittedNode = struct {
@@ -57,8 +61,16 @@ pub const RunResult = struct {
     run_id: [16]u8,
     plan_hash: [32]u8,
     ok: bool,
+    execution_ok: bool = true,
+    topology_ok: bool = true,
+    measurement_valid: bool = true,
+    failure_class: reconcile.FailureClass = .none,
+    repetitions_completed: u32 = 1,
     states_completed: usize,
     artifacts_collected: usize,
+    total_dropped_events: u64 = 0,
+    total_probe_sent: u64 = 0,
+    total_probe_received: u64 = 0,
     stats: mgmt.Stats,
 };
 
@@ -72,15 +84,32 @@ pub fn executeOverDds(
     if (opts.mgmt_domain_id == opts.candidate_domain_id) {
         return error.ManagementCandidateDomainCollision;
     }
-    // Never claim a candidate run passed without launching workers (spec §10).
-    if (!opts.dry_run) {
-        return error.WorkerExecutionNotSupported;
-    }
-    // Reject repetitions > 1 explicitly rather than silently running only once.
-    if (plan.repetitions != 1) {
-        return error.MultipleRepetitionsNotSupported;
-    }
+    if (plan.repetitions == 0) return error.InvalidRepetitions;
 
+    var last_res: RunResult = undefined;
+    var reps_done: u32 = 0;
+    for (0..plan.repetitions) |rep_idx| {
+        var rep_dir_buf: [512]u8 = undefined;
+        var rep_opts = opts;
+        if (opts.artifact_dir) |base_dir| {
+            if (plan.repetitions > 1) {
+                rep_opts.artifact_dir = try std.fmt.bufPrint(&rep_dir_buf, "{s}/rep_{d}", .{ base_dir, rep_idx + 1 });
+            }
+        }
+        last_res = try executeSingleRepetition(io, alloc, plan, rep_opts);
+        reps_done += 1;
+        if (!last_res.ok) break;
+    }
+    last_res.repetitions_completed = reps_done;
+    return last_res;
+}
+
+fn executeSingleRepetition(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    plan: *const planner.ExecutionPlan,
+    opts: RunOptions,
+) !RunResult {
     var controller_inc: [16]u8 = undefined;
     var run_id: [16]u8 = undefined;
     io.random(&controller_inc);
@@ -132,7 +161,8 @@ pub fn executeOverDds(
         while (try ep.takeNodeStatus(&status_sample)) {
             if (status_sample.protocol_major != common.frame.PROTOCOL_MAJOR) continue;
             if (status_sample.availability != .NODE_AVAILABLE) continue;
-            if (opts.dry_run and (status_sample.capabilities_mask & node_daemon.CAP_MGMT_DRY_RUN) == 0) continue;
+            const req_cap: u64 = if (opts.dry_run) node_daemon.CAP_MGMT_DRY_RUN else node_daemon.CAP_WORKER_EXEC;
+            if ((status_sample.capabilities_mask & req_cap) == 0) continue;
             const adv_label = status_sample.node_label.slice();
 
             // Match against any unfulfilled required plan node label.
@@ -174,7 +204,7 @@ pub fn executeOverDds(
     const run_deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), plan.run_timeout_ns) catch std.math.maxInt(u64);
     const cmd_timeout_ns = opts.command_timeout_ms * std.time.ns_per_ms;
 
-    // 2. RESERVE -> INSTALL_PLAN -> LAUNCH
+    // 2. RESERVE -> (push NodePlans in live mode) -> INSTALL_PLAN -> LAUNCH
     try runBarrierPhase(io, alloc, &ep, controller_inc, run_id, plan.plan_hash, admitted[0..admitted_count], .{
         .kind = .CMD_RESERVE,
         .state_id = 0,
@@ -183,6 +213,76 @@ pub fn executeOverDds(
         .domain_id = opts.candidate_domain_id,
         .timeout_ns = cmd_timeout_ns,
     }, &next_cmd_id);
+
+    if (!opts.dry_run) {
+        for (admitted[0..admitted_count]) |node| {
+            var np = try node_plan.NodePlan.fromExecutionPlan(alloc, plan, node.plan_label, opts.candidate_domain_id, opts.enable_probe);
+            defer np.deinit();
+            const np_bytes = try np.encode(alloc);
+            defer alloc.free(np_bytes);
+
+            const xfer_id = next_cmd_id;
+            next_cmd_id += 1;
+            var sender = try xfer.ArtifactSender.init(
+                xfer_id,
+                "node_plan.zznp",
+                node_plan.ARTIFACT_KIND_NODE_PLAN,
+                1,
+                np_bytes,
+                plan.limits.max_plan_bytes_per_node,
+            );
+            const push_deadline = deadlineAfterMs(io, @max(opts.command_timeout_ms, 15_000));
+            const hdr = ctrl.ControlHeader{
+                .protocol_major = common.frame.PROTOCOL_MAJOR,
+                .protocol_minor = common.frame.PROTOCOL_MINOR,
+                .controller_incarnation = .{ .value = controller_inc },
+                .run_id = .{ .value = run_id },
+                .node_incarnation = .{ .value = node.node_incarnation },
+                .process_id = 0,
+                .state_id = 0,
+                .occurrence_epoch = 0,
+                .command_id = xfer_id,
+            };
+
+            var confirmed = false;
+            var next_retransmit_ns = deadlineAfterMs(io, 500);
+            var ev: ctrl.ControlEvent = .{};
+            while (!confirmed) {
+                while (sender.nextChunk(run_id, hdr)) |chk| {
+                    try ep.writeChunk(io, chk, push_deadline);
+                }
+
+                var got_ev = false;
+                while (try ep.takeEvent(&ev)) {
+                    if (!std.mem.eql(u8, &ev.run_id.value, &run_id)) continue;
+                    if (!std.mem.eql(u8, &ev.node_incarnation.value, &node.node_incarnation)) continue;
+                    if (ev.ref_command_id != xfer_id) continue;
+                    got_ev = true;
+                    if (ev.kind == .EVT_ACK_APPLIED) {
+                        confirmed = true;
+                        break;
+                    } else if (ev.kind == .EVT_ACK_RECEIVED) {
+                        sender.onAck(ev.artifact_bytes) catch {};
+                        next_retransmit_ns = deadlineAfterMs(io, 500);
+                    } else if (ev.kind == .EVT_ACK_FAILED or ev.kind == .EVT_ACK_REJECTED) {
+                        return error.PlanTransferFailed;
+                    }
+                }
+                if (confirmed) break;
+
+                const now_ns = common.clock.monotonicNs(io);
+                if (now_ns >= push_deadline) return error.PlanTransferTimeout;
+                if (!got_ev) {
+                    if (now_ns >= next_retransmit_ns) {
+                        sender.rewindUnacked();
+                        next_retransmit_ns = deadlineAfterMs(io, 500);
+                    } else {
+                        sleepMs(io, 10);
+                    }
+                }
+            }
+        }
+    }
 
     try runBarrierPhase(io, alloc, &ep, controller_inc, run_id, plan.plan_hash, admitted[0..admitted_count], .{
         .kind = .CMD_INSTALL_PLAN,
@@ -278,8 +378,24 @@ pub fn executeOverDds(
 
     // 5. Post-measurement chunked artifact transfer (spec §7.4, A13)
     var artifacts_collected: usize = 0;
+    var decoded_artifacts: std.ArrayList(node_plan.NodeArtifact) = .empty;
+    defer {
+        for (decoded_artifacts.items) |*da| da.deinit();
+        decoded_artifacts.deinit(alloc);
+    }
+
     for (admitted[0..admitted_count]) |*node| {
         const art_id = node.artifact_id orelse continue;
+        // Scale per-node artifact budget by local worker count.
+        var node_workers: u64 = 1;
+        for (plan.budgets.nodes) |nb| {
+            if (std.mem.eql(u8, nb.node, node.plan_label)) {
+                node_workers = @max(nb.process_count, 1);
+                break;
+            }
+        }
+        const node_max_art = std.math.mul(u64, plan.limits.max_artifact_bytes_per_worker, node_workers) catch std.math.maxInt(u64);
+
         const data = try pullArtifactOverDds(
             io,
             alloc,
@@ -290,7 +406,7 @@ pub fn executeOverDds(
             art_id,
             node.artifact_bytes,
             node.artifact_sha256,
-            plan.limits.max_artifact_bytes_per_worker,
+            node_max_art,
             &next_cmd_id,
             opts.command_timeout_ms,
         );
@@ -299,12 +415,44 @@ pub fn executeOverDds(
         if (bw) |*w| {
             _ = try w.writeArtifact(io, art_id, data);
         }
+        if (!opts.dry_run) {
+            try decoded_artifacts.append(alloc, try node_plan.NodeArtifact.decode(alloc, data));
+        }
         artifacts_collected += 1;
     }
 
-    // 6. RELEASE explicitly before marking complete.
+    // 6. RELEASE explicitly before final reconciliation/publication.
     releaseAllNodes(io, alloc, &ep, controller_inc, run_id, admitted[0..admitted_count], &next_cmd_id);
     release_needed = false;
+
+    var execution_ok = true;
+    var topology_ok = true;
+    var measurement_valid = true;
+    var overall_ok = true;
+    var failure_class: reconcile.FailureClass = .none;
+    var total_dropped: u64 = 0;
+    var total_probe_sent: u64 = 0;
+    var total_probe_received: u64 = 0;
+
+    if (!opts.dry_run) {
+        var recon = try reconcile.reconcileRun(alloc, plan, decoded_artifacts.items, opts.enable_probe);
+        defer recon.deinit();
+
+        execution_ok = recon.execution_ok;
+        topology_ok = recon.topology_ok;
+        measurement_valid = recon.measurement_valid;
+        overall_ok = recon.overall_pass;
+        failure_class = recon.failure_class;
+        total_dropped = recon.total_dropped_events;
+        total_probe_sent = recon.total_probe_sent;
+        total_probe_received = recon.total_probe_received;
+
+        if (bw) |*w| {
+            const r_txt = try recon.formatSummary(alloc);
+            defer alloc.free(r_txt);
+            _ = try w.writeArtifact(io, "reconciliation.txt", r_txt);
+        }
+    }
 
     if (bw) |*w| {
         try w.publishComplete(io);
@@ -314,9 +462,16 @@ pub fn executeOverDds(
     return .{
         .run_id = run_id,
         .plan_hash = plan.plan_hash,
-        .ok = true,
+        .ok = overall_ok,
+        .execution_ok = execution_ok,
+        .topology_ok = topology_ok,
+        .measurement_valid = measurement_valid,
+        .failure_class = failure_class,
         .states_completed = states_completed,
         .artifacts_collected = artifacts_collected,
+        .total_dropped_events = total_dropped,
+        .total_probe_sent = total_probe_sent,
+        .total_probe_received = total_probe_received,
         .stats = ep.stats,
     };
 }

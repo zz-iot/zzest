@@ -71,20 +71,17 @@ jobs:
         shell: bash
         run: (cd platform && zig build test)
 
-      - name: Test control (M0 + M1)
+      - name: Test and build worker
+        shell: bash
+        run: (cd worker && zig build test && zig build)
+
+      - name: Test control (M0 + M1 + M2 + M3)
         shell: bash
         run: (cd control && zig build test)
 
-      - name: Test worker
+      - name: Build control binaries
         shell: bash
-        run: (cd worker && zig build test)
-
-      - name: Build control and worker binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd control && zig build)
-          (cd worker && zig build)
+        run: (cd control && zig build)
 
       - name: M1 CLI validate & plan smoke checks
         shell: bash
@@ -147,13 +144,13 @@ jobs:
       - name: Install kcov
         run: sudo install -m755 /tmp/kcov-build/src/kcov /usr/local/bin/kcov
 
-      - name: Build LLVM test binaries
+      - name: Build LLVM test binaries and worker executable
         run: |
           set -euo pipefail
           (cd common && zig build emit-tests-llvm -Doptimize=Debug)
           (cd platform && zig build emit-tests-llvm -Doptimize=Debug)
+          (cd worker && zig build && zig build emit-tests-llvm -Doptimize=Debug)
           (cd control && zig build emit-tests-llvm -Doptimize=Debug)
-          (cd worker && zig build emit-tests-llvm -Doptimize=Debug)
 
       - name: Run tests under kcov
         run: |
