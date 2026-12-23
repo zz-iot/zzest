@@ -31,8 +31,8 @@ echo ""
 echo "--- 2. Package unit & golden wire tests ---"
 (cd "$ROOT_DIR/common" && "$ZIG" build test)
 (cd "$ROOT_DIR/platform" && "$ZIG" build test)
+(cd "$ROOT_DIR/worker" && "$ZIG" build test && "$ZIG" build)
 (cd "$ROOT_DIR/control" && "$ZIG" build test)
-(cd "$ROOT_DIR/worker" && "$ZIG" build test)
 
 echo ""
 echo "--- 3. Build baseline control plane and candidate worker ---"

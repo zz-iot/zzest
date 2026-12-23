@@ -130,6 +130,13 @@ pub const ManagedChild = struct {
         }
     }
 
+    /// Returns the OS process identifier on POSIX (or null on Windows / exited).
+    pub fn osPid(self: *const ManagedChild) ?i64 {
+        if (comptime is_windows) return null;
+        if (self.pgid > 0) return @intCast(self.pgid);
+        return null;
+    }
+
     /// Waits for clean exit up to `timeout_ms`; if the child has not exited
     /// within the bound, forcibly kills its process tree and returns `error.ExitTimeout`.
     pub fn waitBounded(self: *ManagedChild, io: std.Io, timeout_ms: u32) !std.process.Child.Term {

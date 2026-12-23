@@ -7,7 +7,7 @@ pub fn build(b: *std.Build) void {
         []const u8,
         "candidate-label",
         "Human-readable candidate zzdds build identifier recorded in HELLO/WorkerReport",
-    ) orelse "zzdds-v0.4.1-zig.0.17.1";
+    ) orelse "zzdds-v0.4.2-zig.0.17.1";
 
     // Worker obtains all DDS and zidl runtime modules strictly from its own
     // candidate zzdds dependency (spec §3).

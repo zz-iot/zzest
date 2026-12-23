@@ -1,0 +1,618 @@
+//! Compact node-local execution plan (`NodePlan`) and collected worker
+//! artifact (`NodeArtifact`) binary codecs (spec §7.4, §8, §10).
+//!
+//! - `NodePlan` (`ZZNP` v1): pushed from controller -> node via `ArtifactChunk`
+//!   (`artifact_kind = 2`) before `CMD_INSTALL_PLAN`, giving each node the exact
+//!   subset of processes, entities, QoS, and per-state actions it owns.
+//! - `NodeArtifact` (`ZZNA` v1): pulled from node -> controller via
+//!   `ArtifactChunk` (`artifact_kind = 1`) after `CMD_FINALIZE`, carrying entity
+//!   identity manifests, timestamped event logs, probe counts, and separated
+//!   node-agent vs candidate-worker CPU/RSS resource samples.
+
+const std = @import("std");
+const common = @import("zzest_common");
+const planner = @import("planner.zig");
+const ipc_codec = @import("ipc_codec.zig");
+const ipc = ipc_codec.types;
+
+pub const ARTIFACT_KIND_NODE_REPORT: u32 = 1;
+pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
+
+const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
+const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
+const FORMAT_VERSION: u16 = 1;
+
+pub const CompletionMode = enum(u8) {
+    expected_graph_ready = 1,
+    expected_graph_remaining = 2,
+    duration = 3,
+};
+
+pub const WorkerRoleKind = enum(u8) {
+    writer = 1,
+    reader = 2,
+};
+
+pub const NodeProcessPlan = struct {
+    process_id: u32,
+    role_index: u32,
+    role: WorkerRoleKind,
+    participant_count: u32,
+    entity_count: u32,
+    entity_id_base: u32,
+    best_effort: bool,
+    transient_local: bool,
+    history_depth: u32,
+    topic_name: []const u8,
+};
+
+pub const NodeProcessAction = struct {
+    process_id: u32,
+    mutate: bool,
+    delete_entities: bool,
+    wait_for_departure: bool,
+    expected_peers: u32,
+};
+
+pub const NodeStatePlan = struct {
+    state_id: u32,
+    occurrence_epoch: u64,
+    name: []const u8,
+    timeout_ms: u32,
+    duration_ms: u64,
+    completion: CompletionMode,
+    actions: []const NodeProcessAction,
+};
+
+pub const NodePlan = struct {
+    arena: std.heap.ArenaAllocator,
+    plan_hash: [32]u8,
+    candidate_domain_id: u32,
+    event_buffer_bytes_per_worker: u64,
+    max_artifact_bytes_per_worker: u64,
+    run_timeout_ms: u64,
+    enable_probe: bool,
+    processes: []const NodeProcessPlan,
+    states: []const NodeStatePlan,
+
+    pub fn deinit(self: *NodePlan) void {
+        self.arena.deinit();
+    }
+
+    /// Extracts the node-local execution plan for `plan_label` from a global
+    /// `ExecutionPlan`.
+    pub fn fromExecutionPlan(
+        backing_alloc: std.mem.Allocator,
+        plan: *const planner.ExecutionPlan,
+        plan_label: []const u8,
+        candidate_domain_id: u32,
+        enable_probe: bool,
+    ) !NodePlan {
+        var arena = std.heap.ArenaAllocator.init(backing_alloc);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var procs: std.ArrayList(NodeProcessPlan) = .empty;
+        for (plan.processes) |pp| {
+            if (!std.mem.eql(u8, pp.node, plan_label)) continue;
+            if (pp.entities.len == 0) return error.EmptyProcessEntities;
+            const first = pp.entities[0];
+            try procs.append(a, .{
+                .process_id = pp.process_id,
+                .role_index = pp.role_index,
+                .role = switch (first.role) {
+                    .writer => .writer,
+                    .reader => .reader,
+                },
+                .participant_count = @intCast(@max(pp.participant_ids.len, 1)),
+                .entity_count = @intCast(pp.entities.len),
+                .entity_id_base = first.entity_id,
+                .best_effort = first.qos.reliability == .BEST_EFFORT_RELIABILITY_QOS,
+                .transient_local = first.qos.durability == .TRANSIENT_LOCAL_DURABILITY_QOS,
+                .history_depth = @intCast(@max(first.qos.history_depth, 1)),
+                .topic_name = try a.dupe(u8, first.topic_name),
+            });
+        }
+
+        // Track per-process expected peers across states so `wait_for_departure`
+        // is set ONLY on processes whose expected peer count actually decreased
+        // (e.g. writers when a reader role departs, not surviving sibling readers).
+        const prev_peers = try a.alloc(u64, procs.items.len);
+        @memset(prev_peers, 0);
+
+        var states: std.ArrayList(NodeStatePlan) = .empty;
+        for (plan.states, 0..) |st, si| {
+            var actions: std.ArrayList(NodeProcessAction) = .empty;
+            for (procs.items, 0..) |np, pi| {
+                var mutate = false;
+                var delete_entities = false;
+                for (st.entry_ops) |op| {
+                    for (op.role_indices) |ri| {
+                        if (ri == np.role_index) {
+                            mutate = true;
+                            if (op.operation == .delete_application_entities) delete_entities = true;
+                        }
+                    }
+                }
+
+                // Compute total expected peer associations across all entities in this process.
+                var exp_peers: u64 = 0;
+                for (st.edges) |edge| {
+                    if (np.role == .writer and edge.writer_role_index == np.role_index) {
+                        const r_role = plan.roles[edge.reader_role_index];
+                        exp_peers += @as(u64, r_role.count) * edge.pairs_per_instance_pair;
+                    } else if (np.role == .reader and edge.reader_role_index == np.role_index) {
+                        const w_role = plan.roles[edge.writer_role_index];
+                        exp_peers += @as(u64, w_role.count) * edge.pairs_per_instance_pair;
+                    }
+                }
+
+                const wait_dep = (st.completion == .expected_graph_remaining) and !delete_entities and (prev_peers[pi] > exp_peers);
+                prev_peers[pi] = if (delete_entities) 0 else exp_peers;
+                try actions.append(a, .{
+                    .process_id = np.process_id,
+                    .mutate = mutate,
+                    .delete_entities = delete_entities,
+                    .wait_for_departure = wait_dep,
+                    .expected_peers = @intCast(@min(exp_peers, std.math.maxInt(u32))),
+                });
+            }
+
+            const comp_mode: CompletionMode = switch (st.completion) {
+                .expected_graph_ready => .expected_graph_ready,
+                .expected_graph_remaining => .expected_graph_remaining,
+                .duration => .duration,
+                else => return error.InvalidCompletionMode,
+            };
+
+            try states.append(a, .{
+                .state_id = st.state_id,
+                .occurrence_epoch = @intCast(si + 1),
+                .name = try a.dupe(u8, st.name),
+                .timeout_ms = @intCast(@max(st.timeout_ns / std.time.ns_per_ms, 1_000)),
+                .duration_ms = if (st.duration_ns) |d| d / std.time.ns_per_ms else 0,
+                .completion = comp_mode,
+                .actions = try actions.toOwnedSlice(a),
+            });
+        }
+
+        return .{
+            .arena = arena,
+            .plan_hash = plan.plan_hash,
+            .candidate_domain_id = candidate_domain_id,
+            .event_buffer_bytes_per_worker = plan.event_buffer_bytes_per_worker,
+            .max_artifact_bytes_per_worker = plan.limits.max_artifact_bytes_per_worker,
+            .run_timeout_ms = @max(plan.run_timeout_ns / std.time.ns_per_ms, 5_000),
+            .enable_probe = enable_probe,
+            .processes = try procs.toOwnedSlice(a),
+            .states = try states.toOwnedSlice(a),
+        };
+    }
+
+    pub fn encode(self: *const NodePlan, alloc: std.mem.Allocator) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(alloc);
+
+        try buf.appendSlice(alloc, &PLAN_MAGIC);
+        try writeInt(&buf, alloc, u16, FORMAT_VERSION);
+        try buf.appendSlice(alloc, &self.plan_hash);
+        try writeInt(&buf, alloc, u32, self.candidate_domain_id);
+        try writeInt(&buf, alloc, u64, self.event_buffer_bytes_per_worker);
+        try writeInt(&buf, alloc, u64, self.max_artifact_bytes_per_worker);
+        try writeInt(&buf, alloc, u64, self.run_timeout_ms);
+        try buf.append(alloc, @intFromBool(self.enable_probe));
+
+        try writeInt(&buf, alloc, u32, @intCast(self.processes.len));
+        for (self.processes) |p| {
+            try writeInt(&buf, alloc, u32, p.process_id);
+            try writeInt(&buf, alloc, u32, p.role_index);
+            try buf.append(alloc, @backingInt(p.role));
+            try writeInt(&buf, alloc, u32, p.participant_count);
+            try writeInt(&buf, alloc, u32, p.entity_count);
+            try writeInt(&buf, alloc, u32, p.entity_id_base);
+            try buf.append(alloc, @intFromBool(p.best_effort));
+            try buf.append(alloc, @intFromBool(p.transient_local));
+            try writeInt(&buf, alloc, u32, p.history_depth);
+            try writeStr(&buf, alloc, p.topic_name);
+        }
+
+        try writeInt(&buf, alloc, u32, @intCast(self.states.len));
+        for (self.states) |st| {
+            try writeInt(&buf, alloc, u32, st.state_id);
+            try writeInt(&buf, alloc, u64, st.occurrence_epoch);
+            try writeStr(&buf, alloc, st.name);
+            try writeInt(&buf, alloc, u32, st.timeout_ms);
+            try writeInt(&buf, alloc, u64, st.duration_ms);
+            try buf.append(alloc, @backingInt(st.completion));
+            try writeInt(&buf, alloc, u32, @intCast(st.actions.len));
+            for (st.actions) |act| {
+                try writeInt(&buf, alloc, u32, act.process_id);
+                try buf.append(alloc, @intFromBool(act.mutate));
+                try buf.append(alloc, @intFromBool(act.delete_entities));
+                try buf.append(alloc, @intFromBool(act.wait_for_departure));
+                try writeInt(&buf, alloc, u32, act.expected_peers);
+            }
+        }
+
+        return buf.toOwnedSlice(alloc);
+    }
+
+    pub fn decode(backing_alloc: std.mem.Allocator, bytes: []const u8) !NodePlan {
+        var r = Reader{ .bytes = bytes };
+        const magic = try r.readBytes(4);
+        if (!std.mem.eql(u8, magic, &PLAN_MAGIC)) return error.InvalidPlanMagic;
+        const ver = try r.readInt(u16);
+        if (ver != FORMAT_VERSION) return error.UnsupportedPlanVersion;
+
+        var arena = std.heap.ArenaAllocator.init(backing_alloc);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var plan_hash: [32]u8 = undefined;
+        @memcpy(&plan_hash, try r.readBytes(32));
+        const candidate_domain_id = try r.readInt(u32);
+        const event_buffer_bytes_per_worker = try r.readInt(u64);
+        const max_artifact_bytes_per_worker = try r.readInt(u64);
+        const run_timeout_ms = try r.readInt(u64);
+        const enable_probe = try r.readBool();
+
+        const proc_count = try r.readInt(u32);
+        if (proc_count > 4096) return error.TooManyProcesses;
+        const procs = try a.alloc(NodeProcessPlan, proc_count);
+        for (procs) |*p| {
+            p.process_id = try r.readInt(u32);
+            p.role_index = try r.readInt(u32);
+            p.role = switch (try r.readByte()) {
+                1 => .writer,
+                2 => .reader,
+                else => return error.InvalidRoleKind,
+            };
+            p.participant_count = try r.readInt(u32);
+            p.entity_count = try r.readInt(u32);
+            p.entity_id_base = try r.readInt(u32);
+            p.best_effort = try r.readBool();
+            p.transient_local = try r.readBool();
+            p.history_depth = try r.readInt(u32);
+            p.topic_name = try a.dupe(u8, try r.readStr(128));
+        }
+
+        const state_count = try r.readInt(u32);
+        if (state_count > 1024) return error.TooManyStates;
+        const states = try a.alloc(NodeStatePlan, state_count);
+        for (states) |*st| {
+            st.state_id = try r.readInt(u32);
+            st.occurrence_epoch = try r.readInt(u64);
+            st.name = try a.dupe(u8, try r.readStr(128));
+            st.timeout_ms = try r.readInt(u32);
+            st.duration_ms = try r.readInt(u64);
+            st.completion = switch (try r.readByte()) {
+                1 => .expected_graph_ready,
+                2 => .expected_graph_remaining,
+                3 => .duration,
+                else => return error.InvalidCompletionMode,
+            };
+            const act_count = try r.readInt(u32);
+            if (act_count > 4096) return error.TooManyActions;
+            const acts = try a.alloc(NodeProcessAction, act_count);
+            for (acts) |*act| {
+                act.process_id = try r.readInt(u32);
+                act.mutate = try r.readBool();
+                act.delete_entities = try r.readBool();
+                act.wait_for_departure = try r.readBool();
+                act.expected_peers = try r.readInt(u32);
+            }
+            st.actions = acts;
+        }
+        if (r.pos != bytes.len) return error.TrailingBytes;
+
+        return .{
+            .arena = arena,
+            .plan_hash = plan_hash,
+            .candidate_domain_id = candidate_domain_id,
+            .event_buffer_bytes_per_worker = event_buffer_bytes_per_worker,
+            .max_artifact_bytes_per_worker = max_artifact_bytes_per_worker,
+            .run_timeout_ms = run_timeout_ms,
+            .enable_probe = enable_probe,
+            .processes = procs,
+            .states = states,
+        };
+    }
+};
+
+pub const EntityRecord = struct {
+    entity_id: u32,
+    generation: u32,
+    role: WorkerRoleKind,
+    participant_guid: [16]u8,
+    endpoint_guid: [16]u8,
+    topic_name: []const u8,
+};
+
+pub const EventEntry = struct {
+    event_id: u64,
+    state_id: u32,
+    occurrence_epoch: u64,
+    entity_id: u32,
+    generation: u32,
+    kind: ipc.EventKind,
+    local_monotonic_ns: u64,
+    peer_guid: [16]u8,
+    peer_guid_known: bool,
+};
+
+pub const WorkerArtifact = struct {
+    process_id: u32,
+    role_index: u32,
+    candidate_version: []const u8,
+    clock_source: []const u8,
+    clock_resolution_ns: u64,
+    wall_start_unix_ns: i64,
+    dropped_events: u64,
+    underflow_anomalies: u64,
+    probe_sent: u32,
+    probe_received: u32,
+    worker_cpu_ns: ?u64 = null,
+    worker_rss_bytes: ?u64 = null,
+    worker_peak_rss_bytes: ?u64 = null,
+    entities: []const EntityRecord,
+    events: []const EventEntry,
+};
+
+pub const NodeArtifact = struct {
+    arena: std.heap.ArenaAllocator,
+    node_label: []const u8,
+    node_incarnation: [16]u8,
+    os_arch: []const u8,
+    worker_version: []const u8,
+    worker_binary_sha256: [32]u8,
+    run_id: [16]u8,
+    plan_hash: [32]u8,
+    candidate_domain_id: u32,
+    states_executed: u32,
+    node_agent_cpu_ns: ?u64 = null,
+    node_agent_rss_bytes: ?u64 = null,
+    node_agent_peak_rss_bytes: ?u64 = null,
+    peak_rss_semantics: []const u8 = "unavailable",
+    workers: []const WorkerArtifact,
+
+    pub fn deinit(self: *NodeArtifact) void {
+        self.arena.deinit();
+    }
+
+    pub fn encode(self: *const NodeArtifact, alloc: std.mem.Allocator) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(alloc);
+
+        try buf.appendSlice(alloc, &ARTIFACT_MAGIC);
+        try writeInt(&buf, alloc, u16, FORMAT_VERSION);
+        try writeStr(&buf, alloc, self.node_label);
+        try buf.appendSlice(alloc, &self.node_incarnation);
+        try writeStr(&buf, alloc, self.os_arch);
+        try writeStr(&buf, alloc, self.worker_version);
+        try buf.appendSlice(alloc, &self.worker_binary_sha256);
+        try buf.appendSlice(alloc, &self.run_id);
+        try buf.appendSlice(alloc, &self.plan_hash);
+        try writeInt(&buf, alloc, u32, self.candidate_domain_id);
+        try writeInt(&buf, alloc, u32, self.states_executed);
+        try writeOptU64(&buf, alloc, self.node_agent_cpu_ns);
+        try writeOptU64(&buf, alloc, self.node_agent_rss_bytes);
+        try writeOptU64(&buf, alloc, self.node_agent_peak_rss_bytes);
+        try writeStr(&buf, alloc, self.peak_rss_semantics);
+
+        try writeInt(&buf, alloc, u32, @intCast(self.workers.len));
+        for (self.workers) |w| {
+            try writeInt(&buf, alloc, u32, w.process_id);
+            try writeInt(&buf, alloc, u32, w.role_index);
+            try writeStr(&buf, alloc, w.candidate_version);
+            try writeStr(&buf, alloc, w.clock_source);
+            try writeInt(&buf, alloc, u64, w.clock_resolution_ns);
+            try writeInt(&buf, alloc, i64, w.wall_start_unix_ns);
+            try writeInt(&buf, alloc, u64, w.dropped_events);
+            try writeInt(&buf, alloc, u64, w.underflow_anomalies);
+            try writeInt(&buf, alloc, u32, w.probe_sent);
+            try writeInt(&buf, alloc, u32, w.probe_received);
+            try writeOptU64(&buf, alloc, w.worker_cpu_ns);
+            try writeOptU64(&buf, alloc, w.worker_rss_bytes);
+            try writeOptU64(&buf, alloc, w.worker_peak_rss_bytes);
+
+            try writeInt(&buf, alloc, u32, @intCast(w.entities.len));
+            for (w.entities) |e| {
+                try writeInt(&buf, alloc, u32, e.entity_id);
+                try writeInt(&buf, alloc, u32, e.generation);
+                try buf.append(alloc, @backingInt(e.role));
+                try buf.appendSlice(alloc, &e.participant_guid);
+                try buf.appendSlice(alloc, &e.endpoint_guid);
+                try writeStr(&buf, alloc, e.topic_name);
+            }
+
+            try writeInt(&buf, alloc, u32, @intCast(w.events.len));
+            for (w.events) |ev| {
+                try writeInt(&buf, alloc, u64, ev.event_id);
+                try writeInt(&buf, alloc, u32, ev.state_id);
+                try writeInt(&buf, alloc, u64, ev.occurrence_epoch);
+                try writeInt(&buf, alloc, u32, ev.entity_id);
+                try writeInt(&buf, alloc, u32, ev.generation);
+                try buf.append(alloc, @intCast(@backingInt(ev.kind)));
+                try writeInt(&buf, alloc, u64, ev.local_monotonic_ns);
+                try buf.appendSlice(alloc, &ev.peer_guid);
+                try buf.append(alloc, @intFromBool(ev.peer_guid_known));
+            }
+        }
+
+        return buf.toOwnedSlice(alloc);
+    }
+
+    pub fn decode(backing_alloc: std.mem.Allocator, bytes: []const u8) !NodeArtifact {
+        var r = Reader{ .bytes = bytes };
+        const magic = try r.readBytes(4);
+        if (!std.mem.eql(u8, magic, &ARTIFACT_MAGIC)) return error.InvalidArtifactMagic;
+        const ver = try r.readInt(u16);
+        if (ver != FORMAT_VERSION) return error.UnsupportedArtifactVersion;
+
+        var arena = std.heap.ArenaAllocator.init(backing_alloc);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        const node_label = try a.dupe(u8, try r.readStr(64));
+        var node_inc: [16]u8 = undefined;
+        @memcpy(&node_inc, try r.readBytes(16));
+        const os_arch = try a.dupe(u8, try r.readStr(64));
+        const worker_version = try a.dupe(u8, try r.readStr(128));
+        var worker_sha: [32]u8 = undefined;
+        @memcpy(&worker_sha, try r.readBytes(32));
+        var run_id: [16]u8 = undefined;
+        @memcpy(&run_id, try r.readBytes(16));
+        var plan_hash: [32]u8 = undefined;
+        @memcpy(&plan_hash, try r.readBytes(32));
+        const candidate_domain_id = try r.readInt(u32);
+        const states_executed = try r.readInt(u32);
+        const node_agent_cpu_ns = try r.readOptU64();
+        const node_agent_rss_bytes = try r.readOptU64();
+        const node_agent_peak_rss_bytes = try r.readOptU64();
+        const peak_rss_semantics = try a.dupe(u8, try r.readStr(64));
+
+        const worker_count = try r.readInt(u32);
+        if (worker_count > 4096) return error.TooManyWorkers;
+        const workers = try a.alloc(WorkerArtifact, worker_count);
+        for (workers) |*w| {
+            w.process_id = try r.readInt(u32);
+            w.role_index = try r.readInt(u32);
+            w.candidate_version = try a.dupe(u8, try r.readStr(128));
+            w.clock_source = try a.dupe(u8, try r.readStr(64));
+            w.clock_resolution_ns = try r.readInt(u64);
+            w.wall_start_unix_ns = try r.readInt(i64);
+            w.dropped_events = try r.readInt(u64);
+            w.underflow_anomalies = try r.readInt(u64);
+            w.probe_sent = try r.readInt(u32);
+            w.probe_received = try r.readInt(u32);
+            w.worker_cpu_ns = try r.readOptU64();
+            w.worker_rss_bytes = try r.readOptU64();
+            w.worker_peak_rss_bytes = try r.readOptU64();
+
+            const ent_count = try r.readInt(u32);
+            if (ent_count > 256) return error.TooManyEntities;
+            const ents = try a.alloc(EntityRecord, ent_count);
+            for (ents) |*e| {
+                e.entity_id = try r.readInt(u32);
+                e.generation = try r.readInt(u32);
+                e.role = switch (try r.readByte()) {
+                    1 => .writer,
+                    2 => .reader,
+                    else => return error.InvalidRoleKind,
+                };
+                @memcpy(&e.participant_guid, try r.readBytes(16));
+                @memcpy(&e.endpoint_guid, try r.readBytes(16));
+                e.topic_name = try a.dupe(u8, try r.readStr(128));
+            }
+            w.entities = ents;
+
+            const ev_count = try r.readInt(u32);
+            if (ev_count > 65536) return error.TooManyEvents;
+            const evs = try a.alloc(EventEntry, ev_count);
+            for (evs) |*ev| {
+                ev.event_id = try r.readInt(u64);
+                ev.state_id = try r.readInt(u32);
+                ev.occurrence_epoch = try r.readInt(u64);
+                ev.entity_id = try r.readInt(u32);
+                ev.generation = try r.readInt(u32);
+                const raw_kind = try r.readByte();
+                ev.kind = switch (raw_kind) {
+                    0 => .EVT_ENTITY_CREATED,
+                    1 => .EVT_MATCHED,
+                    2 => .EVT_RELIABLE_READY,
+                    3 => .EVT_RELIABLE_NOT_READY,
+                    4 => .EVT_UNMATCHED,
+                    5 => .EVT_ENTITY_DELETED,
+                    else => return error.InvalidEventKind,
+                };
+                ev.local_monotonic_ns = try r.readInt(u64);
+                @memcpy(&ev.peer_guid, try r.readBytes(16));
+                ev.peer_guid_known = try r.readBool();
+            }
+            w.events = evs;
+        }
+        if (r.pos != bytes.len) return error.TrailingBytes;
+
+        return .{
+            .arena = arena,
+            .node_label = node_label,
+            .node_incarnation = node_inc,
+            .os_arch = os_arch,
+            .worker_version = worker_version,
+            .worker_binary_sha256 = worker_sha,
+            .run_id = run_id,
+            .plan_hash = plan_hash,
+            .candidate_domain_id = candidate_domain_id,
+            .states_executed = states_executed,
+            .node_agent_cpu_ns = node_agent_cpu_ns,
+            .node_agent_rss_bytes = node_agent_rss_bytes,
+            .node_agent_peak_rss_bytes = node_agent_peak_rss_bytes,
+            .peak_rss_semantics = peak_rss_semantics,
+            .workers = workers,
+        };
+    }
+};
+
+fn writeInt(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, comptime T: type, v: T) !void {
+    var tmp: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &tmp, v, .little);
+    try buf.appendSlice(alloc, &tmp);
+}
+
+fn writeStr(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+    if (s.len > std.math.maxInt(u16)) return error.StringTooLong;
+    try writeInt(buf, alloc, u16, @intCast(s.len));
+    try buf.appendSlice(alloc, s);
+}
+
+fn writeOptU64(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, v: ?u64) !void {
+    if (v) |val| {
+        try buf.append(alloc, 1);
+        try writeInt(buf, alloc, u64, val);
+    } else {
+        try buf.append(alloc, 0);
+    }
+}
+
+const Reader = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+
+    fn readBytes(self: *Reader, n: usize) ![]const u8 {
+        if (self.pos + n > self.bytes.len) return error.Truncated;
+        const out = self.bytes[self.pos .. self.pos + n];
+        self.pos += n;
+        return out;
+    }
+
+    fn readByte(self: *Reader) !u8 {
+        const b = try self.readBytes(1);
+        return b[0];
+    }
+
+    fn readBool(self: *Reader) !bool {
+        return switch (try self.readByte()) {
+            0 => false,
+            1 => true,
+            else => error.InvalidBool,
+        };
+    }
+
+    fn readInt(self: *Reader, comptime T: type) !T {
+        const b = try self.readBytes(@sizeOf(T));
+        return std.mem.readInt(T, b[0..@sizeOf(T)], .little);
+    }
+
+    fn readStr(self: *Reader, max_len: usize) ![]const u8 {
+        const len = try self.readInt(u16);
+        if (len > max_len) return error.StringTooLong;
+        return self.readBytes(len);
+    }
+
+    fn readOptU64(self: *Reader) !?u64 {
+        if (try self.readBool()) {
+            return try self.readInt(u64);
+        }
+        return null;
+    }
+};

@@ -371,6 +371,7 @@ fn broadcastPhase(io: std.Io, frame_buf: []u8, workers: *[2]WorkerHandle, args: 
             .expected_peers = action.expected_peers,
             .mutate = action.mutate,
             .delete_entities = action.delete_entities,
+            .wait_for_departure = (action.expected_peers == 0 and !action.delete_entities),
         };
         const rem = common.clock.remainingMs(io, phase_deadline_ns);
         if (rem <= 0) return error.Timeout;

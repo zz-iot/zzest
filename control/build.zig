@@ -103,8 +103,8 @@ pub fn build(b: *std.Build) void {
     });
 
     const build_opts = b.addOptions();
-    build_opts.addOption([]const u8, "control_zzdds_pin", "v0.4.1-zig.0.17.1");
-    build_opts.addOption([]const u8, "control_zidl_pin", "v0.6.0-zig.0.17.1");
+    build_opts.addOption([]const u8, "control_zzdds_pin", "v0.4.2-zig.0.17.1");
+    build_opts.addOption([]const u8, "control_zidl_pin", "v0.6.2-zig.0.17.1");
     const build_opts_mod = build_opts.createModule();
 
     const shared_imports = &[_]std.Build.Module.Import{
@@ -204,11 +204,24 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, and M2 protocol/management tests");
+    const m3_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m3_discovery_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
+    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, M2 protocol/management, and M3 discovery tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
     test_step.dependOn(&b.addRunArtifact(m2_tests).step);
     test_step.dependOn(&b.addRunArtifact(m2_mgmt_tests).step);
+    test_step.dependOn(&b.addRunArtifact(m3_tests).step);
 
     const m0_tests_llvm = b.addTest(.{
         .name = "zzest-control-m0-tests",
@@ -266,6 +279,20 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const m3_tests_llvm = b.addTest(.{
+        .name = "zzest-control-m3-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m3_discovery_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
     const emit_llvm_step = b.step("emit-tests-llvm", "Install LLVM-compiled test binaries for coverage");
     emit_llvm_step.dependOn(&b.addInstallArtifact(m0_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
@@ -277,6 +304,9 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(m2_mgmt_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+    emit_llvm_step.dependOn(&b.addInstallArtifact(m3_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
 }
