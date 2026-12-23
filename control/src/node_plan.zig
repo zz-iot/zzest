@@ -52,6 +52,7 @@ pub const NodeProcessAction = struct {
     delete_entities: bool,
     wait_for_departure: bool,
     expected_peers: u32,
+    expected_ready_peers: u32,
 };
 
 pub const NodeStatePlan = struct {
@@ -97,6 +98,27 @@ pub const NodePlan = struct {
             if (!std.mem.eql(u8, pp.node, plan_label)) continue;
             if (pp.entities.len == 0) return error.EmptyProcessEntities;
             const first = pp.entities[0];
+            const p_count: usize = @max(pp.participant_ids.len, 1);
+            // Validate that every entity in this process matches the single-worker
+            // homogeneous layout (role, topic, QoS, contiguous entity IDs, and
+            // round-robin participant assignment) so we never silently run a
+            // different application than the planner validated.
+            for (pp.entities, 0..) |ent, ei| {
+                if (ent.role != first.role) return error.UnsupportedProcessLayout;
+                if (!std.mem.eql(u8, ent.topic_name, first.topic_name)) return error.UnsupportedProcessLayout;
+                if (ent.qos.reliability != first.qos.reliability or
+                    ent.qos.durability != first.qos.durability or
+                    ent.qos.history_depth != first.qos.history_depth)
+                {
+                    return error.UnsupportedProcessLayout;
+                }
+                if (ent.entity_id != first.entity_id + @as(u32, @intCast(ei))) {
+                    return error.UnsupportedProcessLayout;
+                }
+                if (pp.participant_ids.len > 0 and ent.participant_id != pp.participant_ids[ei % p_count]) {
+                    return error.UnsupportedProcessLayout;
+                }
+            }
             try procs.append(a, .{
                 .process_id = pp.process_id,
                 .role_index = pp.role_index,
@@ -104,7 +126,7 @@ pub const NodePlan = struct {
                     .writer => .writer,
                     .reader => .reader,
                 },
-                .participant_count = @intCast(@max(pp.participant_ids.len, 1)),
+                .participant_count = @intCast(p_count),
                 .entity_count = @intCast(pp.entities.len),
                 .entity_id_base = first.entity_id,
                 .best_effort = first.qos.reliability == .BEST_EFFORT_RELIABILITY_QOS,
@@ -135,15 +157,23 @@ pub const NodePlan = struct {
                     }
                 }
 
-                // Compute total expected peer associations across all entities in this process.
+                // Compute total expected peer associations and reliable-ready
+                // associations separately so mixed-reliability pairs (e.g.
+                // reliable writer <-> best-effort reader) do not wait for
+                // reliable readiness from best-effort peers.
                 var exp_peers: u64 = 0;
+                var exp_ready_peers: u64 = 0;
                 for (st.edges) |edge| {
                     if (np.role == .writer and edge.writer_role_index == np.role_index) {
                         const r_role = plan.roles[edge.reader_role_index];
-                        exp_peers += @as(u64, r_role.count) * edge.pairs_per_instance_pair;
+                        const pairs = @as(u64, r_role.count) * edge.pairs_per_instance_pair;
+                        exp_peers += pairs;
+                        if (edge.reliable) exp_ready_peers += pairs;
                     } else if (np.role == .reader and edge.reader_role_index == np.role_index) {
                         const w_role = plan.roles[edge.writer_role_index];
-                        exp_peers += @as(u64, w_role.count) * edge.pairs_per_instance_pair;
+                        const pairs = @as(u64, w_role.count) * edge.pairs_per_instance_pair;
+                        exp_peers += pairs;
+                        if (edge.reliable) exp_ready_peers += pairs;
                     }
                 }
 
@@ -155,6 +185,7 @@ pub const NodePlan = struct {
                     .delete_entities = delete_entities,
                     .wait_for_departure = wait_dep,
                     .expected_peers = @intCast(@min(exp_peers, std.math.maxInt(u32))),
+                    .expected_ready_peers = @intCast(@min(exp_ready_peers, std.math.maxInt(u32))),
                 });
             }
 
@@ -231,6 +262,7 @@ pub const NodePlan = struct {
                 try buf.append(alloc, @intFromBool(act.delete_entities));
                 try buf.append(alloc, @intFromBool(act.wait_for_departure));
                 try writeInt(&buf, alloc, u32, act.expected_peers);
+                try writeInt(&buf, alloc, u32, act.expected_ready_peers);
             }
         }
 
@@ -300,6 +332,7 @@ pub const NodePlan = struct {
                 act.delete_entities = try r.readBool();
                 act.wait_for_departure = try r.readBool();
                 act.expected_peers = try r.readInt(u32);
+                act.expected_ready_peers = try r.readInt(u32);
             }
             st.actions = acts;
         }
@@ -351,7 +384,9 @@ pub const WorkerArtifact = struct {
     underflow_anomalies: u64,
     probe_sent: u32,
     probe_received: u32,
+    probe_failed: bool = false,
     worker_cpu_ns: ?u64 = null,
+    worker_wall_ns: ?u64 = null,
     worker_rss_bytes: ?u64 = null,
     worker_peak_rss_bytes: ?u64 = null,
     entities: []const EntityRecord,
@@ -370,6 +405,7 @@ pub const NodeArtifact = struct {
     candidate_domain_id: u32,
     states_executed: u32,
     node_agent_cpu_ns: ?u64 = null,
+    node_agent_wall_ns: ?u64 = null,
     node_agent_rss_bytes: ?u64 = null,
     node_agent_peak_rss_bytes: ?u64 = null,
     peak_rss_semantics: []const u8 = "unavailable",
@@ -395,6 +431,7 @@ pub const NodeArtifact = struct {
         try writeInt(&buf, alloc, u32, self.candidate_domain_id);
         try writeInt(&buf, alloc, u32, self.states_executed);
         try writeOptU64(&buf, alloc, self.node_agent_cpu_ns);
+        try writeOptU64(&buf, alloc, self.node_agent_wall_ns);
         try writeOptU64(&buf, alloc, self.node_agent_rss_bytes);
         try writeOptU64(&buf, alloc, self.node_agent_peak_rss_bytes);
         try writeStr(&buf, alloc, self.peak_rss_semantics);
@@ -411,7 +448,9 @@ pub const NodeArtifact = struct {
             try writeInt(&buf, alloc, u64, w.underflow_anomalies);
             try writeInt(&buf, alloc, u32, w.probe_sent);
             try writeInt(&buf, alloc, u32, w.probe_received);
+            try buf.append(alloc, @intFromBool(w.probe_failed));
             try writeOptU64(&buf, alloc, w.worker_cpu_ns);
+            try writeOptU64(&buf, alloc, w.worker_wall_ns);
             try writeOptU64(&buf, alloc, w.worker_rss_bytes);
             try writeOptU64(&buf, alloc, w.worker_peak_rss_bytes);
 
@@ -467,6 +506,7 @@ pub const NodeArtifact = struct {
         const candidate_domain_id = try r.readInt(u32);
         const states_executed = try r.readInt(u32);
         const node_agent_cpu_ns = try r.readOptU64();
+        const node_agent_wall_ns = try r.readOptU64();
         const node_agent_rss_bytes = try r.readOptU64();
         const node_agent_peak_rss_bytes = try r.readOptU64();
         const peak_rss_semantics = try a.dupe(u8, try r.readStr(64));
@@ -485,7 +525,9 @@ pub const NodeArtifact = struct {
             w.underflow_anomalies = try r.readInt(u64);
             w.probe_sent = try r.readInt(u32);
             w.probe_received = try r.readInt(u32);
+            w.probe_failed = try r.readBool();
             w.worker_cpu_ns = try r.readOptU64();
+            w.worker_wall_ns = try r.readOptU64();
             w.worker_rss_bytes = try r.readOptU64();
             w.worker_peak_rss_bytes = try r.readOptU64();
 
@@ -545,6 +587,7 @@ pub const NodeArtifact = struct {
             .candidate_domain_id = candidate_domain_id,
             .states_executed = states_executed,
             .node_agent_cpu_ns = node_agent_cpu_ns,
+            .node_agent_wall_ns = node_agent_wall_ns,
             .node_agent_rss_bytes = node_agent_rss_bytes,
             .node_agent_peak_rss_bytes = node_agent_peak_rss_bytes,
             .peak_rss_semantics = peak_rss_semantics,

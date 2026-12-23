@@ -51,6 +51,7 @@ pub const EventLog = struct {
     // Mutated only under `mu`; mirrored as atomics for lock-free state polling.
     matched_count: std.atomic.Value(u32) = .init(0),
     ready_count: std.atomic.Value(u32) = .init(0),
+    saw_any_ready: std.atomic.Value(bool) = .init(false),
     saw_not_ready: std.atomic.Value(bool) = .init(false),
     saw_unmatched: std.atomic.Value(bool) = .init(false),
 
@@ -151,6 +152,7 @@ pub const EventLog = struct {
             .EVT_RELIABLE_READY => {
                 const cur = self.ready_count.load(.monotonic);
                 self.ready_count.store(cur +| 1, .release);
+                self.saw_any_ready.store(true, .release);
             },
             .EVT_RELIABLE_NOT_READY => {
                 const cur = self.ready_count.load(.monotonic);

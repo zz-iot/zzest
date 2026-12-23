@@ -218,6 +218,10 @@ const PosixConn = struct {
         }
     }
 
+    pub fn waitReadable(self: *PosixConn, io: std.Io, timeout_ms: i32) IpcError!bool {
+        return pollEvents(self.fd, std.posix.POLL.IN, io, deadlineFromMs(io, timeout_ms));
+    }
+
     pub fn close(self: *PosixConn) void {
         if (self.fd >= 0) {
             _ = std.c.close(self.fd);
@@ -359,6 +363,15 @@ const win = if (is_windows) struct {
     extern "kernel32" fn CancelIoEx(
         hFile: HANDLE,
         lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+
+    extern "kernel32" fn PeekNamedPipe(
+        hNamedPipe: HANDLE,
+        lpBuffer: ?*anyopaque,
+        nBufferSize: DWORD,
+        lpBytesRead: ?*DWORD,
+        lpTotalBytesAvail: ?*DWORD,
+        lpBytesLeftThisMessage: ?*DWORD,
     ) callconv(.winapi) BOOL;
 
     extern "kernel32" fn GetOverlappedResult(
@@ -574,6 +587,24 @@ const WindowsConn = struct {
             }
             if (got == 0) return error.EndOfStream;
             offset += got;
+        }
+    }
+
+    pub fn waitReadable(self: *WindowsConn, io: std.Io, timeout_ms: i32) IpcError!bool {
+        const deadline_ns = deadlineFromMs(io, timeout_ms);
+        while (true) {
+            var avail: win.DWORD = 0;
+            if (win.PeekNamedPipe(self.handle, null, 0, null, &avail, null) == .FALSE) {
+                if (win.GetLastError() == win.ERROR_BROKEN_PIPE) return true;
+                return error.ReadFailed;
+            }
+            if (avail > 0) return true;
+            if (remainingMs(io, deadline_ns) <= 0) return false;
+            const sleep_dur = std.Io.Clock.Duration{
+                .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms },
+                .clock = .awake,
+            };
+            sleep_dur.sleep(io) catch {};
         }
     }
 

@@ -722,22 +722,24 @@ fn awaitStateCompletion(
         resolveAllPending(entities, log);
         const m = log.matched_count.load(.acquire);
         const r = log.ready_count.load(.acquire);
+        const exp_r: u32 = if (cmd.best_effort) 0 else cmd.expected_ready_peers;
         if (cmd.wait_for_departure) {
             if (cmd.expected_peers == 0) {
-                if (m == 0 and (cmd.best_effort or r == 0) and log.saw_unmatched.load(.acquire) and
-                    (cmd.best_effort or log.saw_not_ready.load(.acquire)))
+                const need_not_ready = !cmd.best_effort and log.saw_any_ready.load(.acquire);
+                if (m == 0 and r == 0 and log.saw_unmatched.load(.acquire) and
+                    (!need_not_ready or log.saw_not_ready.load(.acquire)))
                 {
                     return true;
                 }
             } else {
-                if (m <= cmd.expected_peers and (cmd.best_effort or r <= cmd.expected_peers) and
+                if (m <= cmd.expected_peers and r <= exp_r and
                     log.saw_unmatched.load(.acquire))
                 {
                     return true;
                 }
             }
         } else if (cmd.expected_peers > 0) {
-            if (m >= cmd.expected_peers and (cmd.best_effort or r >= cmd.expected_peers)) return true;
+            if (m >= cmd.expected_peers and r >= exp_r) return true;
         } else {
             return true;
         }

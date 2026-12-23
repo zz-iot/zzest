@@ -231,7 +231,7 @@ fn executeSingleRepetition(
                 np_bytes,
                 plan.limits.max_plan_bytes_per_node,
             );
-            const push_deadline = deadlineAfterMs(io, opts.command_timeout_ms);
+            const push_deadline = deadlineAfterMs(io, @max(opts.command_timeout_ms, 15_000));
             const hdr = ctrl.ControlHeader{
                 .protocol_major = common.frame.PROTOCOL_MAJOR,
                 .protocol_minor = common.frame.PROTOCOL_MINOR,
@@ -243,8 +243,43 @@ fn executeSingleRepetition(
                 .occurrence_epoch = 0,
                 .command_id = xfer_id,
             };
-            while (sender.nextChunk(run_id, hdr)) |chk| {
-                try ep.writeChunk(io, chk, push_deadline);
+
+            var confirmed = false;
+            var next_retransmit_ns = deadlineAfterMs(io, 500);
+            var ev: ctrl.ControlEvent = .{};
+            while (!confirmed) {
+                while (sender.nextChunk(run_id, hdr)) |chk| {
+                    try ep.writeChunk(io, chk, push_deadline);
+                }
+
+                var got_ev = false;
+                while (try ep.takeEvent(&ev)) {
+                    if (!std.mem.eql(u8, &ev.run_id.value, &run_id)) continue;
+                    if (!std.mem.eql(u8, &ev.node_incarnation.value, &node.node_incarnation)) continue;
+                    if (ev.ref_command_id != xfer_id) continue;
+                    got_ev = true;
+                    if (ev.kind == .EVT_ACK_APPLIED) {
+                        confirmed = true;
+                        break;
+                    } else if (ev.kind == .EVT_ACK_RECEIVED) {
+                        sender.onAck(ev.artifact_bytes) catch {};
+                        next_retransmit_ns = deadlineAfterMs(io, 500);
+                    } else if (ev.kind == .EVT_ACK_FAILED or ev.kind == .EVT_ACK_REJECTED) {
+                        return error.PlanTransferFailed;
+                    }
+                }
+                if (confirmed) break;
+
+                const now_ns = common.clock.monotonicNs(io);
+                if (now_ns >= push_deadline) return error.PlanTransferTimeout;
+                if (!got_ev) {
+                    if (now_ns >= next_retransmit_ns) {
+                        sender.rewindUnacked();
+                        next_retransmit_ns = deadlineAfterMs(io, 500);
+                    } else {
+                        sleepMs(io, 10);
+                    }
+                }
             }
         }
     }
