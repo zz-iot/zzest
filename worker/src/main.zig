@@ -410,7 +410,10 @@ pub fn main(init: std.process.Init) !u8 {
                     continue;
                 }
                 resolveAllPending(&entities, &log);
-                log.setStateBoundary(0, 0);
+                // Keep active_epoch in the event log with state_id=0 so any
+                // between-state callbacks are attributed to the exact boundary
+                // immediately following `active_epoch` (even across silent states).
+                log.setStateBoundary(0, active_epoch);
                 active_state_id = 0;
                 active_epoch = 0;
                 phase = .idle;

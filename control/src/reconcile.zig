@@ -219,19 +219,23 @@ pub fn reconcileRun(
         }
 
         // Preserve each worker's recorded causal order so between-state events
-        // (occurrence_epoch == 0 after CMD_END_STATE) are applied at the exact
-        // boundary after the preceding state rather than before state 1.
+        // (state_id == 0 after CMD_END_STATE) are applied at the exact boundary
+        // immediately after the preceding state, even across silent duration states.
         var last_epoch: u64 = 0;
         for (wa.events, 0..) |ev, order| {
-            const eff_epoch: u64 = if (ev.occurrence_epoch > 0) blk: {
+            const in_state = ev.state_id > 0 and ev.occurrence_epoch > 0;
+            const eff_epoch: u64 = if (in_state) blk: {
                 last_epoch = ev.occurrence_epoch;
                 break :blk ev.occurrence_epoch;
+            } else if (ev.occurrence_epoch > 0) blk: {
+                last_epoch = @max(last_epoch, ev.occurrence_epoch);
+                break :blk ev.occurrence_epoch + 1;
             } else last_epoch + 1;
             if (entity_idx_by_id.get(ev.entity_id)) |eidx| {
                 try all_events.append(a, .{
                     .entity_idx = eidx,
                     .effective_epoch = eff_epoch,
-                    .in_state = ev.occurrence_epoch > 0,
+                    .in_state = in_state,
                     .worker_order = order,
                     .ev = ev,
                 });
