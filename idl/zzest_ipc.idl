@@ -142,6 +142,7 @@ module zzest_ipc {
     struct WorkerReport {
         MessageHeader      header;
         string<128>        candidate_version;
+        string<32>         worker_build_mode;
         string<64>         clock_source;
         unsigned long long clock_resolution_ns;
         long long          wall_start_unix_ns;

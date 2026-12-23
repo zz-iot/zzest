@@ -981,7 +981,8 @@ fn launchLocalWorkers(
 
         var hello: ipc.Hello = .{};
         try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &conn, frame_buf, .hello, ipc.Hello, &hello, deadline_ns, preempted, released);
-        if (hello.header.protocol_major != common.frame.PROTOCOL_MAJOR) return error.ProtocolVersionMismatch;
+        if (hello.header.protocol_major != common.frame.PROTOCOL_MAJOR or
+            hello.header.protocol_minor != common.frame.PROTOCOL_MINOR) return error.ProtocolVersionMismatch;
         if (!common.guid.eql(hello.header.run_id.value, run.run_id)) return error.RunIdMismatch;
         if (!common.guid.eql(hello.run_token.value, run_token)) return error.TokenMismatch;
         if (!std.mem.eql(u8, &hello.plan_hash.value, &np.plan_hash)) return error.PlanHashMismatch;
@@ -1093,6 +1094,7 @@ fn stageLiveNodeArtifact(
             .process_id = w.plan_proc.process_id,
             .role_index = w.plan_proc.role_index,
             .candidate_version = rep.candidate_version.slice(),
+            .worker_build_mode = if (rep.worker_build_mode.len > 0) rep.worker_build_mode.slice() else "unknown",
             .clock_source = rep.clock_source.slice(),
             .clock_resolution_ns = rep.clock_resolution_ns,
             .wall_start_unix_ns = rep.wall_start_unix_ns,

@@ -11,5 +11,6 @@
         "zzest_control.idl",
         "zzest_resources.idl",
         "zzest_scenario.idl",
+        "zzest_report.idl",
     },
 }

@@ -138,7 +138,8 @@ pub fn executeM0(io: std.Io, alloc: std.mem.Allocator, cfg: RunConfig) !RunOutco
         if (rem_hello <= 0) return error.Timeout;
         var hello: ipc.Hello = .{};
         try codec.recvInto(&conn, io, frame_buf, .hello, ipc.Hello, &hello, rem_hello);
-        if (hello.header.protocol_major != common.frame.PROTOCOL_MAJOR) return error.ProtocolVersionMismatch;
+        if (hello.header.protocol_major != common.frame.PROTOCOL_MAJOR or
+            hello.header.protocol_minor != common.frame.PROTOCOL_MINOR) return error.ProtocolVersionMismatch;
         if (!common.guid.eql(hello.header.run_id.value, run_id)) return error.RunIdMismatch;
         if (!common.guid.eql(hello.run_token.value, run_token)) return error.TokenMismatch;
         if (!std.mem.eql(u8, &hello.plan_hash.value, &plan_hash)) return error.PlanHashMismatch;

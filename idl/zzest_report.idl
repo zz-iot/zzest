@@ -1,0 +1,132 @@
+// Versioned canonical run report record for zzest (spec §9, §10).
+//
+// Serialized on disk as CDR1 little-endian (`report.cdr1`) inside every run
+// bundle and exported to JSON (`report.json`, with 64-bit integer fields
+// represented as decimal strings) and human text (`report.txt`) from the exact
+// same schema.
+module zzest_report {
+
+    @final
+    struct Id16 {
+        octet value[16];
+    };
+
+    @final
+    struct Hash32 {
+        octet value[32];
+    };
+
+    @final
+    struct StateReport {
+        unsigned long      state_id;
+        string<128>        state_name;
+        unsigned long long expected_pairs;
+        unsigned long long validated_pairs;
+        unsigned long long missing_pairs;
+        unsigned long long missing_ready_pairs;
+        unsigned long long unexpected_peers;
+        unsigned long long regressions;
+        unsigned long long departures_incomplete;
+        boolean            ok;
+    };
+
+    @final
+    struct MetricReport {
+        string<64>         metric_name;
+        string<64>         scope_label;
+        unsigned long long valid_count;
+        unsigned long long missing_count;
+        unsigned long long invalid_count;
+        unsigned long long overflow_count;
+        boolean            counter_overflow;
+        boolean            has_stats;
+        unsigned long long min_ns;
+        unsigned long long max_ns;
+        double             mean_ns;
+        double             population_variance_ns2;
+        unsigned long long p50_lower_ns;
+        unsigned long long p50_upper_ns;
+        unsigned long long p50_mid_ns;
+        unsigned long long p90_lower_ns;
+        unsigned long long p90_upper_ns;
+        unsigned long long p90_mid_ns;
+        unsigned long long p95_lower_ns;
+        unsigned long long p95_upper_ns;
+        unsigned long long p95_mid_ns;
+        unsigned long long p99_lower_ns;
+        unsigned long long p99_upper_ns;
+        unsigned long long p99_mid_ns;
+        boolean            has_p999;
+        boolean            p999_suppressed;
+        unsigned long long p999_lower_ns;
+        unsigned long long p999_upper_ns;
+        unsigned long long p999_mid_ns;
+    };
+
+    @final
+    struct NodeReport {
+        string<64>         plan_node_label;
+        string<64>         node_label;
+        string<64>         os_arch;
+        string<128>        worker_version;
+        string<32>         worker_build_mode;
+        Hash32             worker_binary_sha256;
+        unsigned long      worker_count;
+        boolean            has_agent_cpu;
+        unsigned long long agent_cpu_ns;
+        boolean            has_agent_wall;
+        unsigned long long agent_wall_ns;
+        boolean            has_agent_rss;
+        unsigned long long agent_rss_bytes;
+        boolean            has_agent_peak_rss;
+        unsigned long long agent_peak_rss_bytes;
+        string<64>         peak_rss_semantics;
+        boolean            has_workers_cpu;
+        unsigned long long workers_cpu_ns;
+        boolean            has_workers_wall;
+        unsigned long long workers_wall_ns;
+        boolean            has_workers_peak_rss;
+        unsigned long long workers_peak_rss_bytes;
+    };
+
+    typedef sequence<StateReport, 1024> StateReportSeq;
+    typedef sequence<MetricReport, 32>  MetricReportSeq;
+    typedef sequence<NodeReport, 64>    NodeReportSeq;
+
+    @final
+    struct RunReport {
+        unsigned long      schema_version;
+        string<32>         histogram_scheme;
+        unsigned short     histogram_scheme_version;
+        unsigned long      histogram_subdivisions;
+        Id16               run_id;
+        Hash32             plan_hash;
+        string<128>        scenario_name;
+        string<64>         control_zzdds_pin;
+        string<64>         control_zidl_pin;
+        string<32>         build_mode;
+        unsigned long long event_buffer_bytes_per_worker;
+        boolean            probe_enabled;
+        boolean            dry_run;
+        unsigned long      repetitions;
+        unsigned long      candidate_domain_id;
+        boolean            execution_ok;
+        boolean            topology_ok;
+        boolean            measurement_valid;
+        boolean            threshold_configured;
+        boolean            threshold_ok;
+        boolean            overall_pass;
+        string<64>         failure_class;
+        unsigned long      workers_expected;
+        unsigned long      workers_reported;
+        unsigned long long dropped_events;
+        unsigned long long underflow_anomalies;
+        unsigned long long probe_sent;
+        unsigned long long probe_received;
+        unsigned long long probe_failed_workers;
+        unsigned long long incumbent_guid_violations;
+        StateReportSeq     states;
+        MetricReportSeq    metrics;
+        NodeReportSeq      nodes;
+    };
+};
