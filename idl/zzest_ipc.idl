@@ -81,6 +81,7 @@ module zzest_ipc {
         RoleKind           role;
         unsigned long      timeout_ms;
         unsigned long      expected_peers;
+        unsigned long      expected_ready_peers;
         boolean            mutate;
         boolean            delete_entities;
         boolean            wait_for_departure;

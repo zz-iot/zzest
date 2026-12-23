@@ -294,6 +294,63 @@ test "A10/A12/A14 offline GUID reconciliation catches unexpected peers, readines
     defer res_noprobe.deinit();
     try std.testing.expect(!res_noprobe.overall_pass);
     try std.testing.expectEqual(reconcile.FailureClass.probe_failed, res_noprobe.failure_class);
+
+    // 6) Between-state peer loss (occurrence_epoch=0 after state 1) must NOT be
+    //    reordered before state 1 and must fail state 2.
+    const w_evs_between = [_]node_plan.EventEntry{
+        w_evs_good[0],
+        w_evs_good[1],
+        w_evs_good[2],
+        .{ .event_id = 4, .state_id = 0, .occurrence_epoch = 0, .entity_id = w_eid, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 320, .peer_guid = og, .peer_guid_known = true },
+        w_evs_good[3],
+        w_evs_good[4],
+        w_evs_good[5],
+        w_evs_good[6],
+    };
+    var ws_between = ws_good;
+    ws_between[0].events = &w_evs_between;
+    var na_between = na_good;
+    na_between[0].workers = &ws_between;
+    var res_between = try reconcile.reconcileRun(alloc, &plan, &na_between, false);
+    defer res_between.deinit();
+    try std.testing.expect(!res_between.overall_pass);
+    try std.testing.expect(!res_between.topology_ok);
+    try std.testing.expect(res_between.states[0].ok);
+    try std.testing.expect(!res_between.states[1].ok);
+
+    // 7) Transient foreign peer that matches and unmatches within the same state
+    //    must still be rejected as unexpected_peer.
+    const foreign_guid: [16]u8 = @splat(0xEE);
+    const w_evs_transient = [_]node_plan.EventEntry{
+        w_evs_good[0],
+        w_evs_good[1],
+        w_evs_good[2],
+        .{ .event_id = 4, .state_id = 2, .occurrence_epoch = 2, .entity_id = w_eid, .generation = 1, .kind = .EVT_MATCHED, .local_monotonic_ns = 340, .peer_guid = foreign_guid, .peer_guid_known = true },
+        .{ .event_id = 5, .state_id = 2, .occurrence_epoch = 2, .entity_id = w_eid, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 350, .peer_guid = foreign_guid, .peer_guid_known = true },
+        .{ .event_id = 6, .state_id = 3, .occurrence_epoch = 3, .entity_id = w_eid, .generation = 1, .kind = .EVT_MATCHED, .local_monotonic_ns = 400, .peer_guid = jg, .peer_guid_known = true },
+        .{ .event_id = 7, .state_id = 3, .occurrence_epoch = 3, .entity_id = w_eid, .generation = 1, .kind = .EVT_RELIABLE_READY, .local_monotonic_ns = 500, .peer_guid = jg, .peer_guid_known = true },
+        .{ .event_id = 8, .state_id = 5, .occurrence_epoch = 5, .entity_id = w_eid, .generation = 1, .kind = .EVT_RELIABLE_NOT_READY, .local_monotonic_ns = 600, .peer_guid = jg, .peer_guid_known = true },
+        .{ .event_id = 9, .state_id = 5, .occurrence_epoch = 5, .entity_id = w_eid, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 700, .peer_guid = jg, .peer_guid_known = true },
+    };
+    var ws_transient = ws_good;
+    ws_transient[0].events = &w_evs_transient;
+    var na_transient = na_good;
+    na_transient[0].workers = &ws_transient;
+    var res_transient = try reconcile.reconcileRun(alloc, &plan, &na_transient, false);
+    defer res_transient.deinit();
+    try std.testing.expect(!res_transient.overall_pass);
+    try std.testing.expectEqual(reconcile.FailureClass.unexpected_peer, res_transient.failure_class);
+
+    // 8) A14: Per-worker probe_failed flag must fail even when aggregate totals > 0.
+    var ws_pfail = ws_good;
+    ws_pfail[0].probe_failed = true;
+    var na_pfail = na_good;
+    na_pfail[0].workers = &ws_pfail;
+    var res_pfail = try reconcile.reconcileRun(alloc, &plan, &na_pfail, true);
+    defer res_pfail.deinit();
+    try std.testing.expect(!res_pfail.overall_pass);
+    try std.testing.expectEqual(reconcile.FailureClass.probe_failed, res_pfail.failure_class);
+    try std.testing.expectEqual(@as(u64, 1), res_pfail.probe_failed_workers);
 }
 
 test "A05/A13/A14 live multi-state discovery join/departure with real candidate workers and Probe" {

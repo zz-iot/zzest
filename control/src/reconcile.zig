@@ -51,6 +51,7 @@ pub const ReconcileResult = struct {
     total_underflow_anomalies: u64,
     total_probe_sent: u64,
     total_probe_received: u64,
+    probe_failed_workers: u64,
     incumbent_guid_violations: u64,
     states: []const StateSummary,
 
@@ -63,7 +64,7 @@ pub const ReconcileResult = struct {
         errdefer out.deinit();
         const w = &out.writer;
         try w.print(
-            "overall_pass={}\nexecution_ok={}\ntopology_ok={}\nmeasurement_valid={}\nfailure_class={s}\nworkers={d}/{d}\ndropped_events={d}\nunderflow_anomalies={d}\nprobe_sent={d}\nprobe_received={d}\nincumbent_guid_violations={d}\n",
+            "overall_pass={}\nexecution_ok={}\ntopology_ok={}\nmeasurement_valid={}\nfailure_class={s}\nworkers={d}/{d}\ndropped_events={d}\nunderflow_anomalies={d}\nprobe_sent={d}\nprobe_received={d}\nprobe_failed_workers={d}\nincumbent_guid_violations={d}\n",
             .{
                 self.overall_pass,
                 self.execution_ok,
@@ -76,6 +77,7 @@ pub const ReconcileResult = struct {
                 self.total_underflow_anomalies,
                 self.total_probe_sent,
                 self.total_probe_received,
+                self.probe_failed_workers,
                 self.incumbent_guid_violations,
             },
         );
@@ -114,6 +116,9 @@ const EntityState = struct {
 
 const IndexedEvent = struct {
     entity_idx: usize,
+    effective_epoch: u64,
+    in_state: bool,
+    worker_order: usize,
     ev: node_plan.EventEntry,
 };
 
@@ -133,6 +138,7 @@ pub fn reconcileRun(
     var total_underflow: u64 = 0;
     var total_probe_sent: u64 = 0;
     var total_probe_received: u64 = 0;
+    var probe_failed_workers: u64 = 0;
     var clock_anomaly = false;
 
     for (artifacts) |*na| {
@@ -142,6 +148,7 @@ pub fn reconcileRun(
             total_underflow +|= wa.underflow_anomalies;
             total_probe_sent +|= wa.probe_sent;
             total_probe_received +|= wa.probe_received;
+            if (wa.probe_failed) probe_failed_workers += 1;
 
             // Verify monotonic timestamps within each worker.
             var prev_ts: u64 = 0;
@@ -211,18 +218,40 @@ pub fn reconcileRun(
             }
         }
 
-        for (wa.events) |ev| {
+        // Preserve each worker's recorded causal order so between-state events
+        // (occurrence_epoch == 0 after CMD_END_STATE) are applied at the exact
+        // boundary after the preceding state rather than before state 1.
+        var last_epoch: u64 = 0;
+        for (wa.events, 0..) |ev, order| {
+            const eff_epoch: u64 = if (ev.occurrence_epoch > 0) blk: {
+                last_epoch = ev.occurrence_epoch;
+                break :blk ev.occurrence_epoch;
+            } else last_epoch + 1;
             if (entity_idx_by_id.get(ev.entity_id)) |eidx| {
-                try all_events.append(a, .{ .entity_idx = eidx, .ev = ev });
+                try all_events.append(a, .{
+                    .entity_idx = eidx,
+                    .effective_epoch = eff_epoch,
+                    .in_state = ev.occurrence_epoch > 0,
+                    .worker_order = order,
+                    .ev = ev,
+                });
             }
         }
     }
 
-    // Sort events deterministically by (occurrence_epoch, event_id).
+    // Sort events deterministically by (effective_epoch, in_state, worker_order, event_id).
+    // Boundary events (in_state=false) for epoch E run immediately after epoch E-1 and
+    // before epoch E's in-state events.
     std.mem.sort(IndexedEvent, all_events.items, {}, struct {
         fn lessThan(_: void, x: IndexedEvent, y: IndexedEvent) bool {
-            if (x.ev.occurrence_epoch != y.ev.occurrence_epoch) {
-                return x.ev.occurrence_epoch < y.ev.occurrence_epoch;
+            if (x.effective_epoch != y.effective_epoch) {
+                return x.effective_epoch < y.effective_epoch;
+            }
+            if (x.in_state != y.in_state) {
+                return !x.in_state;
+            }
+            if (x.worker_order != y.worker_order) {
+                return x.worker_order < y.worker_order;
             }
             return x.ev.event_id < y.ev.event_id;
         }
@@ -231,12 +260,6 @@ pub fn reconcileRun(
     // Evaluate each state in plan order.
     var summaries = try a.alloc(StateSummary, plan.states.len);
     var ev_cursor: usize = 0;
-
-    // Skip epoch-0 pre-state events if any (apply creations/deletions if present).
-    while (ev_cursor < all_events.items.len and all_events.items[ev_cursor].ev.occurrence_epoch == 0) : (ev_cursor += 1) {
-        const ie = all_events.items[ev_cursor];
-        applyEventSimple(&entities.items[ie.entity_idx], ie.ev, a) catch {};
-    }
 
     var all_states_ok = true;
     var any_unexpected = false;
@@ -263,11 +286,29 @@ pub fn reconcileRun(
             }
         }
 
-        // Replay all events belonging to this occurrence epoch, detecting
-        // regressions on expected peers before END_STATE (A10).
+        // Apply any between-state boundary events that occurred after state `epoch - 1`
+        // and before state `epoch` (e.g. a peer lost between states).
+        while (ev_cursor < all_events.items.len and
+            all_events.items[ev_cursor].effective_epoch == epoch and
+            !all_events.items[ev_cursor].in_state) : (ev_cursor += 1)
+        {
+            const ie = all_events.items[ev_cursor];
+            applyEventSimple(&entities.items[ie.entity_idx], ie.ev, a) catch {};
+        }
+
+        // Track every unexpected/foreign peer GUID observed on each entity during
+        // this state (including transient matches that unmatch before END_STATE).
+        var unexpected_seen = try a.alloc(std.AutoHashMapUnmanaged([16]u8, void), entities.items.len);
+        for (unexpected_seen) |*m| m.* = .empty;
+
+        // Replay all in-state events belonging to this occurrence epoch, detecting
+        // regressions on expected peers and transient foreign peers before END_STATE (A10).
         var regressions: u64 = 0;
         var unknown_guid_events: u64 = 0;
-        while (ev_cursor < all_events.items.len and all_events.items[ev_cursor].ev.occurrence_epoch == epoch) : (ev_cursor += 1) {
+        while (ev_cursor < all_events.items.len and
+            all_events.items[ev_cursor].effective_epoch == epoch and
+            all_events.items[ev_cursor].in_state) : (ev_cursor += 1)
+        {
             const ie = all_events.items[ev_cursor];
             const ent = &entities.items[ie.entity_idx];
             switch (ie.ev.kind) {
@@ -282,6 +323,9 @@ pub fn reconcileRun(
                         unknown_guid_events += 1;
                     } else {
                         try ent.matched.put(a, ie.ev.peer_guid, {});
+                        if (!expected_peers[ie.entity_idx].contains(ie.ev.peer_guid)) {
+                            try unexpected_seen[ie.entity_idx].put(a, ie.ev.peer_guid, {});
+                        }
                     }
                 },
                 .EVT_UNMATCHED => {
@@ -353,16 +397,19 @@ pub fn reconcileRun(
             expected_pair_count = st.expected_pairs;
         }
 
-        // Check for unexpected/foreign peer GUIDs at every alive entity (A10).
+        // Check for unexpected/foreign peer GUIDs at every entity (both transient
+        // matches recorded during the state and any still matched at END_STATE, A10).
         var unexpected_peers: u64 = unknown_guid_events;
         for (entities.items, 0..) |ent, ei| {
-            if (!ent.alive) continue;
-            var it = ent.matched.keyIterator();
-            while (it.next()) |peer_guid| {
-                if (!expected_peers[ei].contains(peer_guid.*)) {
-                    unexpected_peers += 1;
+            if (ent.alive) {
+                var it = ent.matched.keyIterator();
+                while (it.next()) |peer_guid| {
+                    if (!expected_peers[ei].contains(peer_guid.*)) {
+                        try unexpected_seen[ei].put(a, peer_guid.*, {});
+                    }
                 }
             }
+            unexpected_peers += unexpected_seen[ei].count();
         }
 
         // Check that any role deleted in this state has no surviving alive entities.
@@ -399,7 +446,23 @@ pub fn reconcileRun(
         };
     }
 
-    const probe_ok = !require_probe or (total_probe_sent > 0 and total_probe_received > 0);
+    var probe_ok = !require_probe or (probe_failed_workers == 0 and total_probe_sent > 0 and total_probe_received > 0);
+    if (require_probe and probe_ok and plan.states.len > 0) {
+        // Verify every worker with active expected pairs in the final state
+        // individually succeeded in sending (writers) or receiving (readers).
+        const final_st = plan.states[plan.states.len - 1];
+        for (plan.processes) |pp| {
+            const wa = workers_by_pid.get(pp.process_id) orelse continue;
+            var has_writer_edge = false;
+            var has_reader_edge = false;
+            for (final_st.edges) |edge| {
+                if (edge.writer_role_index == pp.role_index) has_writer_edge = true;
+                if (edge.reader_role_index == pp.role_index) has_reader_edge = true;
+            }
+            if (has_writer_edge and wa.probe_sent == 0) probe_ok = false;
+            if (has_reader_edge and wa.probe_received == 0) probe_ok = false;
+        }
+    }
     const topology_ok = all_states_ok and (incumbent_guid_violations == 0) and probe_ok;
     const measurement_valid = (total_dropped == 0 and total_underflow == 0 and !clock_anomaly);
     const overall_pass = execution_ok and topology_ok and measurement_valid;
@@ -436,6 +499,7 @@ pub fn reconcileRun(
         .total_underflow_anomalies = total_underflow,
         .total_probe_sent = total_probe_sent,
         .total_probe_received = total_probe_received,
+        .probe_failed_workers = probe_failed_workers,
         .incumbent_guid_violations = incumbent_guid_violations,
         .states = summaries,
     };

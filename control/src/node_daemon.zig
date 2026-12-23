@@ -44,7 +44,10 @@ const ManagedWorker = struct {
     conn: ?platform.ipc.Conn = null,
     hello: ?ipc.Hello = null,
     report: ?*ipc.WorkerReport = null,
-    last_resource: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    probe_failed: bool = false,
+    resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    peak_rss_bytes: ?u64 = null,
 
     fn closeConn(self: *ManagedWorker) void {
         if (self.conn) |*c| {
@@ -86,7 +89,9 @@ const ActiveRun = struct {
     ipc_server: ?platform.ipc.Server = null,
     workers: []ManagedWorker = &.{},
     next_ipc_cmd_id: u64 = 1,
-    agent_resource_sample: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    agent_resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    agent_resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    agent_peak_rss_bytes: ?u64 = null,
     total_dropped_events: u64 = 0,
 
     // Staged post-measurement artifact.
@@ -197,7 +202,7 @@ pub fn serve(io: std.Io, alloc: std.mem.Allocator, cfg: ServeConfig) !void {
             handled_any = true;
             if (!std.mem.eql(u8, &chunk.header.node_incarnation.value, &node_inc)) continue;
             if (active) |*run| {
-                handleIncomingPlanChunk(alloc, run, &chunk);
+                handleIncomingPlanChunk(io, alloc, &ep, run, &chunk);
             }
         }
 
@@ -231,23 +236,88 @@ pub fn serve(io: std.Io, alloc: std.mem.Allocator, cfg: ServeConfig) !void {
     }
 }
 
-fn handleIncomingPlanChunk(alloc: std.mem.Allocator, run: *ActiveRun, chunk: *const ctrl.ArtifactChunk) void {
-    if (run.plan_installed or run.parsed_plan != null) return;
+fn handleIncomingPlanChunk(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ep: *mgmt.NodeEndpoint,
+    run: *ActiveRun,
+    chunk: *const ctrl.ArtifactChunk,
+) void {
     if (!std.mem.eql(u8, &chunk.run_id.value, &run.run_id)) return;
     if (!std.mem.eql(u8, &chunk.header.controller_incarnation.value, &run.controller_incarnation)) return;
 
+    const write_deadline = std.math.add(u64, common.clock.monotonicNs(io), 2 * std.time.ns_per_s) catch std.math.maxInt(u64);
+
+    // Idempotent re-acknowledgement if plan was already received and decoded.
+    if (run.parsed_plan != null) {
+        const ack_ev = ctrl.ControlEvent{
+            .run_id = chunk.run_id,
+            .node_incarnation = chunk.header.node_incarnation,
+            .process_id = chunk.header.process_id,
+            .header = chunk.header,
+            .kind = .EVT_ACK_APPLIED,
+            .ref_command_id = chunk.transfer_id,
+            .worker_state = run.target.lifecycle,
+            .local_monotonic_ns = common.clock.monotonicNs(io),
+            .artifact_bytes = chunk.total_bytes,
+            .detail = codec.makeBoundedStr(128, "plan_received") catch .{},
+        };
+        ep.writeEvent(io, ack_ev, write_deadline) catch {};
+        return;
+    }
+
     if (run.plan_rx == null) {
-        const rx = xfer.ArtifactReceiver.init(alloc, chunk, 64 * 1024 * 1024) catch return;
+        const rx = xfer.ArtifactReceiver.init(alloc, chunk, 64 * 1024 * 1024) catch |err| {
+            sendPlanChunkAck(ep, io, chunk, .EVT_ACK_FAILED, run.target.lifecycle, 0, @errorName(err), write_deadline);
+            return;
+        };
         run.plan_rx = rx;
     }
 
     const rx = &(run.plan_rx.?);
-    _ = rx.onChunk(chunk) catch return;
+    const ack_offset = rx.onChunk(chunk) catch |err| {
+        sendPlanChunkAck(ep, io, chunk, .EVT_ACK_FAILED, run.target.lifecycle, 0, @errorName(err), write_deadline);
+        return;
+    };
     if (rx.isComplete()) {
-        const verified = rx.verifyComplete() catch return;
-        const decoded = node_plan.NodePlan.decode(alloc, verified) catch return;
+        const verified = rx.verifyComplete() catch |err| {
+            sendPlanChunkAck(ep, io, chunk, .EVT_ACK_FAILED, run.target.lifecycle, ack_offset, @errorName(err), write_deadline);
+            return;
+        };
+        const decoded = node_plan.NodePlan.decode(alloc, verified) catch |err| {
+            sendPlanChunkAck(ep, io, chunk, .EVT_ACK_FAILED, run.target.lifecycle, ack_offset, @errorName(err), write_deadline);
+            return;
+        };
         run.parsed_plan = decoded;
+        sendPlanChunkAck(ep, io, chunk, .EVT_ACK_APPLIED, run.target.lifecycle, verified.len, "plan_received", write_deadline);
+    } else {
+        sendPlanChunkAck(ep, io, chunk, .EVT_ACK_RECEIVED, run.target.lifecycle, ack_offset, "plan_chunk", write_deadline);
     }
+}
+
+fn sendPlanChunkAck(
+    ep: *mgmt.NodeEndpoint,
+    io: std.Io,
+    chunk: *const ctrl.ArtifactChunk,
+    kind: ctrl.ControlEventKind,
+    state: ctrl.WorkerLifecycleState,
+    ack_offset: u64,
+    detail: []const u8,
+    deadline_ns: u64,
+) void {
+    const ev = ctrl.ControlEvent{
+        .run_id = chunk.run_id,
+        .node_incarnation = chunk.header.node_incarnation,
+        .process_id = chunk.header.process_id,
+        .header = chunk.header,
+        .kind = kind,
+        .ref_command_id = chunk.transfer_id,
+        .worker_state = state,
+        .local_monotonic_ns = common.clock.monotonicNs(io),
+        .artifact_bytes = ack_offset,
+        .detail = codec.makeBoundedStr(128, detail) catch .{},
+    };
+    ep.writeEvent(io, ev, deadline_ns) catch {};
 }
 
 fn handleIncomingCommand(
@@ -441,7 +511,11 @@ fn handleIncomingCommand(
             };
             const d = run.target.handleCommand(cmd, now_ns);
             if (cmd.kind == .CMD_CANCEL) {
-                run.teardownWorkers(io, alloc);
+                // Only tear down workers when the cancel was accepted (not rejected
+                // as a stale run / wrong controller / bad payload hash).
+                if (d.event_kind == .EVT_ACK_APPLIED) {
+                    run.teardownWorkers(io, alloc);
+                }
                 try sendEvent(ep, io, cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
                 return false;
             }
@@ -455,14 +529,34 @@ fn handleIncomingCommand(
 
             var exec_ok = true;
             var fail_detail: []const u8 = "ok";
+            var preempted = false;
+            var released = false;
 
             if (cfg.dry_run) {
                 if (cmd.kind == .CMD_APPLY) run.states_executed += 1;
             } else {
-                executeWorkerPhase(io, alloc, frame_buf, cfg, node_inc, run, cmd) catch |err| {
+                executeWorkerPhase(io, alloc, ep, frame_buf, cfg, node_inc, worker_sha, run, cmd, &preempted, &released) catch |err| {
                     exec_ok = false;
                     fail_detail = @errorName(err);
                 };
+            }
+
+            if (released) {
+                run.deinit(io, alloc);
+                active.* = null;
+                try publishNodeStatus(ep, io, node_inc, cfg, worker_sha, .NODE_AVAILABLE, @splat(0));
+                return cfg.once;
+            }
+            if (preempted) {
+                // Reservation expired or CMD_CANCEL already preempted the in-flight
+                // command and sent its terminal event; do not call finishCommand.
+                if (common.clock.monotonicNs(io) >= run.reservation_deadline_ns) {
+                    run.deinit(io, alloc);
+                    active.* = null;
+                    try publishNodeStatus(ep, io, node_inc, cfg, worker_sha, .NODE_AVAILABLE, @splat(0));
+                    return cfg.once;
+                }
+                return false;
             }
 
             const post_deadline = std.math.add(u64, common.clock.monotonicNs(io), 5 * std.time.ns_per_s) catch std.math.maxInt(u64);
@@ -507,14 +601,117 @@ fn handleIncomingCommand(
     }
 }
 
+fn pollMgmtWhileBusy(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ep: *mgmt.NodeEndpoint,
+    node_inc: [16]u8,
+    run: *ActiveRun,
+    preempted: *bool,
+    released: *bool,
+) !void {
+    const now_ns = common.clock.monotonicNs(io);
+    if (now_ns >= run.reservation_deadline_ns) {
+        run.teardownWorkers(io, alloc);
+        preempted.* = true;
+        return error.LeaseExpired;
+    }
+
+    var mg_cmd: ctrl.ControlCommand = .{};
+    while (try ep.takeCommand(&mg_cmd)) {
+        if (!std.mem.eql(u8, &mg_cmd.header.node_incarnation.value, &node_inc)) continue;
+        const write_deadline = std.math.add(u64, common.clock.monotonicNs(io), 2 * std.time.ns_per_s) catch std.math.maxInt(u64);
+        if (mg_cmd.kind == .CMD_RELEASE) {
+            if (!isOwner(run, &mg_cmd)) {
+                try sendEvent(ep, io, &mg_cmd, .EVT_ACK_REJECTED, run.target.lifecycle, "stale_owner", write_deadline);
+                continue;
+            }
+            run.teardownWorkers(io, alloc);
+            try sendEvent(ep, io, &mg_cmd, .EVT_ACK_APPLIED, .STATE_EXITED, "released", write_deadline);
+            released.* = true;
+            preempted.* = true;
+            return error.Cancelled;
+        }
+        const d = run.target.handleCommand(&mg_cmd, common.clock.monotonicNs(io));
+        if (mg_cmd.kind == .CMD_CANCEL) {
+            if (d.event_kind == .EVT_ACK_APPLIED) {
+                run.teardownWorkers(io, alloc);
+                try sendEvent(ep, io, &mg_cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
+                preempted.* = true;
+                return error.Cancelled;
+            }
+            try sendEvent(ep, io, &mg_cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
+            continue;
+        }
+        try sendEvent(ep, io, &mg_cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
+    }
+}
+
+fn recvWorkerInterruptible(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ep: *mgmt.NodeEndpoint,
+    node_inc: [16]u8,
+    run: *ActiveRun,
+    conn: *platform.ipc.Conn,
+    frame_buf: []u8,
+    expected_type: common.frame.MessageKind,
+    comptime T: type,
+    out: *T,
+    deadline_ns: u64,
+    preempted: *bool,
+    released: *bool,
+) !void {
+    while (true) {
+        try pollMgmtWhileBusy(io, alloc, ep, node_inc, run, preempted, released);
+        const rem = common.clock.remainingMs(io, deadline_ns);
+        if (rem <= 0) return error.Timeout;
+        const slice_ms: i32 = @min(rem, 50);
+        if (try conn.waitReadable(io, slice_ms)) {
+            try ipc_codec.recvInto(conn, io, frame_buf, expected_type, T, out, common.clock.remainingMs(io, deadline_ns));
+            return;
+        }
+    }
+}
+
+fn sampleResourcesInto(io: std.Io, run: *ActiveRun, is_start: bool) void {
+    const sample_ts = common.clock.monotonicNs(io);
+    const agent_s = platform.resource.sampleSelf(io, sample_ts);
+    if (is_start) {
+        run.agent_resource_start = agent_s;
+    }
+    run.agent_resource_end = agent_s;
+    if (agent_s.peak_rss_bytes orelse agent_s.rss_bytes) |rss| {
+        run.agent_peak_rss_bytes = if (run.agent_peak_rss_bytes) |prev| @max(prev, rss) else rss;
+    }
+    for (run.workers) |*w| {
+        if (w.child) |*ch| {
+            if (ch.osPid()) |pid| {
+                const ws = platform.resource.samplePid(io, pid, sample_ts);
+                if (is_start) {
+                    w.resource_start = ws;
+                }
+                w.resource_end = ws;
+                if (ws.peak_rss_bytes orelse ws.rss_bytes) |rss| {
+                    w.peak_rss_bytes = if (w.peak_rss_bytes) |prev| @max(prev, rss) else rss;
+                }
+            }
+        }
+    }
+}
+
 fn executeWorkerPhase(
     io: std.Io,
     alloc: std.mem.Allocator,
+    ep: *mgmt.NodeEndpoint,
     frame_buf: []u8,
     cfg: ServeConfig,
     node_inc: [16]u8,
+    _: [32]u8,
     run: *ActiveRun,
     cmd: *const ctrl.ControlCommand,
+    preempted: *bool,
+    released: *bool,
 ) !void {
     const np = if (run.parsed_plan) |*p| p else return error.PlanNotInstalled;
     const timeout_ms: i32 = @intCast(@min(@max(cmd.deadline_ms, 5_000), 300_000));
@@ -522,7 +719,9 @@ fn executeWorkerPhase(
 
     switch (cmd.kind) {
         .CMD_LAUNCH => {
-            try launchLocalWorkers(io, alloc, frame_buf, cfg, node_inc, run, np, deadline_ns);
+            try launchLocalWorkers(io, alloc, ep, frame_buf, cfg, node_inc, run, np, deadline_ns, preempted, released);
+            // Capture baseline CPU/RSS samples at run start (before state 1).
+            sampleResourcesInto(io, run, true);
         },
         .CMD_PREPARE, .CMD_ARM, .CMD_APPLY, .CMD_END_STATE => {
             const st = findState(np, cmd.header.state_id, cmd.header.occurrence_epoch) orelse return error.UnknownState;
@@ -556,6 +755,7 @@ fn executeWorkerPhase(
                     .role = if (w.plan_proc.role == .writer) .ROLE_WRITER else .ROLE_READER,
                     .timeout_ms = st.timeout_ms,
                     .expected_peers = act.expected_peers,
+                    .expected_ready_peers = act.expected_ready_peers,
                     .mutate = act.mutate,
                     .delete_entities = act.delete_entities,
                     .wait_for_departure = act.wait_for_departure,
@@ -572,7 +772,7 @@ fn executeWorkerPhase(
 
             for (run.workers) |*w| {
                 var ack: ipc.CommandAck = .{};
-                try ipc_codec.recvInto(&w.conn.?, io, frame_buf, .command_ack, ipc.CommandAck, &ack, common.clock.remainingMs(io, deadline_ns));
+                try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &w.conn.?, frame_buf, .command_ack, ipc.CommandAck, &ack, deadline_ns, preempted, released);
                 if (ack.status != .ACK_APPLIED) return error.WorkerCommandRejected;
             }
 
@@ -580,24 +780,20 @@ fn executeWorkerPhase(
                 var all_ok = true;
                 for (run.workers) |*w| {
                     var comp: ipc.StateComplete = .{};
-                    try ipc_codec.recvInto(&w.conn.?, io, frame_buf, .state_complete, ipc.StateComplete, &comp, common.clock.remainingMs(io, deadline_ns));
+                    try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &w.conn.?, frame_buf, .state_complete, ipc.StateComplete, &comp, deadline_ns, preempted, released);
                     if (!comp.ok) all_ok = false;
                 }
-                // Sample node-agent and candidate worker CPU/RSS separately (spec §9).
-                const sample_ts = common.clock.monotonicNs(io);
-                run.agent_resource_sample = platform.resource.sampleSelf(io, sample_ts);
-                for (run.workers) |*w| {
-                    if (w.child) |*ch| {
-                        if (ch.osPid()) |pid| {
-                            w.last_resource = platform.resource.samplePid(io, pid, sample_ts);
-                        }
-                    }
-                }
+                // Update intermediate resource samples after APPLY.
+                sampleResourcesInto(io, run, false);
                 run.states_executed += 1;
                 if (!all_ok) return error.StateCompletionTimeout;
             }
         },
         .CMD_FINALIZE => {
+            // Capture end-of-run CPU/RSS samples AFTER the final state (including
+            // any final duration/recovery window) and BEFORE tearing down workers.
+            sampleResourcesInto(io, run, false);
+
             // Spec A14: run post-measurement Probe exchange strictly after END_STATE
             // and before FINALIZE teardown when enabled.
             if (np.enable_probe) {
@@ -628,7 +824,10 @@ fn executeWorkerPhase(
                     for (run.workers) |*w| {
                         if (w.plan_proc.role != target_role) continue;
                         var ack: ipc.CommandAck = .{};
-                        try ipc_codec.recvInto(&w.conn.?, io, frame_buf, .command_ack, ipc.CommandAck, &ack, common.clock.remainingMs(io, deadline_ns));
+                        try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &w.conn.?, frame_buf, .command_ack, ipc.CommandAck, &ack, deadline_ns, preempted, released);
+                        if (ack.status != .ACK_APPLIED) {
+                            w.probe_failed = true;
+                        }
                     }
                 }
             }
@@ -661,7 +860,7 @@ fn executeWorkerPhase(
                 const rep = try alloc.create(ipc.WorkerReport);
                 errdefer alloc.destroy(rep);
                 rep.* = .{};
-                try ipc_codec.recvInto(&w.conn.?, io, frame_buf, .worker_report, ipc.WorkerReport, rep, common.clock.remainingMs(io, deadline_ns));
+                try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &w.conn.?, frame_buf, .worker_report, ipc.WorkerReport, rep, deadline_ns, preempted, released);
                 run.total_dropped_events +|= rep.dropped_events;
                 w.report = rep;
                 w.closeConn();
@@ -680,12 +879,15 @@ fn executeWorkerPhase(
 fn launchLocalWorkers(
     io: std.Io,
     alloc: std.mem.Allocator,
+    ep: *mgmt.NodeEndpoint,
     frame_buf: []u8,
     cfg: ServeConfig,
     node_inc: [16]u8,
     run: *ActiveRun,
     np: *const node_plan.NodePlan,
     deadline_ns: u64,
+    preempted: *bool,
+    released: *bool,
 ) !void {
     if (run.workers.len > 0) return;
 
@@ -760,13 +962,21 @@ fn launchLocalWorkers(
     // Accept all worker connections and bind by declared process_id (spec §7.3).
     var connected: usize = 0;
     while (connected < run.workers.len) : (connected += 1) {
-        const rem = common.clock.remainingMs(io, deadline_ns);
-        if (rem <= 0) return error.WorkerLaunchTimeout;
-        var conn = try run.ipc_server.?.accept(io, rem);
+        var conn: platform.ipc.Conn = undefined;
+        while (true) {
+            try pollMgmtWhileBusy(io, alloc, ep, node_inc, run, preempted, released);
+            const rem = common.clock.remainingMs(io, deadline_ns);
+            if (rem <= 0) return error.WorkerLaunchTimeout;
+            conn = run.ipc_server.?.accept(io, @min(rem, 50)) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => return err,
+            };
+            break;
+        }
         errdefer conn.close();
 
         var hello: ipc.Hello = .{};
-        try ipc_codec.recvInto(&conn, io, frame_buf, .hello, ipc.Hello, &hello, common.clock.remainingMs(io, deadline_ns));
+        try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &conn, frame_buf, .hello, ipc.Hello, &hello, deadline_ns, preempted, released);
         if (hello.header.protocol_major != common.frame.PROTOCOL_MAJOR) return error.ProtocolVersionMismatch;
         if (!common.guid.eql(hello.header.run_id.value, run.run_id)) return error.RunIdMismatch;
         if (!common.guid.eql(hello.run_token.value, run_token)) return error.TokenMismatch;
@@ -825,10 +1035,19 @@ fn stageLiveNodeArtifact(
     var os_buf: [64]u8 = undefined;
     const os_arch = std.fmt.bufPrint(&os_buf, "{s}-{s}", .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) }) catch "unknown";
 
-    // Final self resource sample for node-agent overhead (spec §9).
-    if (run.agent_resource_sample.timestamp_ns == 0) {
-        run.agent_resource_sample = platform.resource.sampleSelf(io, common.clock.monotonicNs(io));
+    // Final self resource sample for node-agent overhead (spec §9) if not yet captured.
+    if (run.agent_resource_end.timestamp_ns == 0) {
+        run.agent_resource_end = platform.resource.sampleSelf(io, common.clock.monotonicNs(io));
     }
+
+    const agent_cpu_delta: ?u64 = if (run.agent_resource_start.cpu_time_ns != null and run.agent_resource_end.cpu_time_ns != null)
+        run.agent_resource_end.cpu_time_ns.? -| run.agent_resource_start.cpu_time_ns.?
+    else
+        run.agent_resource_end.cpu_time_ns;
+    const agent_wall_delta: ?u64 = if (run.agent_resource_start.timestamp_ns > 0 and run.agent_resource_end.timestamp_ns >= run.agent_resource_start.timestamp_ns)
+        run.agent_resource_end.timestamp_ns - run.agent_resource_start.timestamp_ns
+    else
+        null;
 
     const w_arts = try a.alloc(node_plan.WorkerArtifact, run.workers.len);
     for (run.workers, 0..) |*w, i| {
@@ -858,6 +1077,14 @@ fn stageLiveNodeArtifact(
                 .peer_guid_known = ev.peer_guid_known,
             };
         }
+        const w_cpu_delta: ?u64 = if (w.resource_start.cpu_time_ns != null and w.resource_end.cpu_time_ns != null)
+            w.resource_end.cpu_time_ns.? -| w.resource_start.cpu_time_ns.?
+        else
+            w.resource_end.cpu_time_ns;
+        const w_wall_delta: ?u64 = if (w.resource_start.timestamp_ns > 0 and w.resource_end.timestamp_ns >= w.resource_start.timestamp_ns)
+            w.resource_end.timestamp_ns - w.resource_start.timestamp_ns
+        else
+            null;
         w_arts[i] = .{
             .process_id = w.plan_proc.process_id,
             .role_index = w.plan_proc.role_index,
@@ -869,9 +1096,11 @@ fn stageLiveNodeArtifact(
             .underflow_anomalies = rep.underflow_anomalies,
             .probe_sent = rep.probe_sent,
             .probe_received = rep.probe_received,
-            .worker_cpu_ns = w.last_resource.cpu_time_ns,
-            .worker_rss_bytes = w.last_resource.rss_bytes,
-            .worker_peak_rss_bytes = w.last_resource.peak_rss_bytes,
+            .probe_failed = w.probe_failed,
+            .worker_cpu_ns = w_cpu_delta,
+            .worker_wall_ns = w_wall_delta,
+            .worker_rss_bytes = w.resource_end.rss_bytes,
+            .worker_peak_rss_bytes = w.peak_rss_bytes orelse w.resource_end.peak_rss_bytes,
             .entities = ents,
             .events = evs,
         };
@@ -888,10 +1117,11 @@ fn stageLiveNodeArtifact(
         .plan_hash = run.plan_hash,
         .candidate_domain_id = run.candidate_domain_id,
         .states_executed = run.states_executed,
-        .node_agent_cpu_ns = run.agent_resource_sample.cpu_time_ns,
-        .node_agent_rss_bytes = run.agent_resource_sample.rss_bytes,
-        .node_agent_peak_rss_bytes = run.agent_resource_sample.peak_rss_bytes,
-        .peak_rss_semantics = run.agent_resource_sample.peak_rss_semantics,
+        .node_agent_cpu_ns = agent_cpu_delta,
+        .node_agent_wall_ns = agent_wall_delta,
+        .node_agent_rss_bytes = run.agent_resource_end.rss_bytes,
+        .node_agent_peak_rss_bytes = run.agent_peak_rss_bytes orelse run.agent_resource_end.peak_rss_bytes,
+        .peak_rss_semantics = run.agent_resource_end.peak_rss_semantics,
         .workers = w_arts,
     };
 
