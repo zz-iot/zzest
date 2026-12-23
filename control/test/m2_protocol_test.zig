@@ -62,7 +62,7 @@ test "zzest_control CDR1-LE roundtrip, trailing-byte, and enum validation" {
         .availability = .NODE_AVAILABLE,
         .node_label = try codec.makeBoundedStr(64, "population"),
         .os_arch = try codec.makeBoundedStr(64, "linux-x86_64"),
-        .worker_version = try codec.makeBoundedStr(128, "zzdds-v0.4.1"),
+        .worker_version = try codec.makeBoundedStr(128, "zzdds-v0.4.2"),
         .worker_binary_sha256 = .{ .value = PLAN_HASH },
         .capabilities_mask = 0x7,
         .local_monotonic_ns = 123_456_789,

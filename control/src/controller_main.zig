@@ -1,4 +1,4 @@
-//! `zzest` controller CLI (build root #1, pinned to stable zzdds v0.4.1-zig.0.17.1).
+//! `zzest` controller CLI (build root #1, pinned to stable zzdds v0.4.2-zig.0.17.1).
 
 const std = @import("std");
 const zzdds = @import("zzdds");
@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const subcmd = args.next() orelse "--version";
     if (std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "version")) {
-        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m2 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
+        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m3 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
             control_options.control_zzdds_pin,
             control_options.control_zidl_pin,
             common.frame.PROTOCOL_MAJOR,
@@ -46,6 +46,7 @@ pub fn main(init: std.process.Init) !u8 {
         var candidate_domain: u32 = common.fixture.DEFAULT_DOMAIN_ID;
         var artifact_dir: ?[]const u8 = null;
         var dry_run = false;
+        var enable_probe = false;
         var rep_override: ?u32 = null;
         var node_bindings: std.ArrayList(controller_run.NodeBinding) = .empty;
         defer node_bindings.deinit(alloc);
@@ -63,6 +64,8 @@ pub fn main(init: std.process.Init) !u8 {
                 artifact_dir = args.next() orelse return error.MissingArgument;
             } else if (std.mem.eql(u8, arg, "--dry-run")) {
                 dry_run = true;
+            } else if (std.mem.eql(u8, arg, "--probe")) {
+                enable_probe = true;
             } else if (std.mem.eql(u8, arg, "--node")) {
                 const kv = args.next() orelse return error.MissingArgument;
                 const eq = std.mem.indexOfScalar(u8, kv, '=') orelse {
@@ -124,13 +127,28 @@ pub fn main(init: std.process.Init) !u8 {
             .node_bindings = node_bindings.items,
             .artifact_dir = artifact_dir,
             .dry_run = dry_run,
+            .enable_probe = enable_probe,
         });
         const run_hex = common.guid.formatHex(res.run_id);
-        const line = try std.fmt.allocPrint(alloc, "DRY-RUN OK (management plane only): {s} run_id={s} states={d} artifacts={d} cmds={d} events={d} chunks={d}\n", .{
+        const prefix = if (dry_run)
+            "DRY-RUN OK (management plane only)"
+        else if (res.ok)
+            "RUN OK"
+        else
+            "RUN FAILED";
+        const line = try std.fmt.allocPrint(alloc, "{s}: {s} run_id={s} reps={d} states={d} artifacts={d} exec_ok={} topo_ok={} meas_valid={} fail={s} probe={d}/{d} cmds={d} events={d} chunks={d}\n", .{
+            prefix,
             plan.name,
             run_hex,
+            res.repetitions_completed,
             res.states_completed,
             res.artifacts_collected,
+            res.execution_ok,
+            res.topology_ok,
+            res.measurement_valid,
+            @tagName(res.failure_class),
+            res.total_probe_sent,
+            res.total_probe_received,
             res.stats.commands_sent,
             res.stats.events_received,
             res.stats.chunks_received,

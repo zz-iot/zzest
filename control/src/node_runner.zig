@@ -369,8 +369,10 @@ fn broadcastPhase(io: std.Io, frame_buf: []u8, workers: *[2]WorkerHandle, args: 
             .role = roleToIdl(wh.spec.role),
             .timeout_ms = args.state.timeout_ms,
             .expected_peers = action.expected_peers,
+            .expected_ready_peers = action.expected_peers,
             .mutate = action.mutate,
             .delete_entities = action.delete_entities,
+            .wait_for_departure = (action.expected_peers == 0 and !action.delete_entities),
         };
         const rem = common.clock.remainingMs(io, phase_deadline_ns);
         if (rem <= 0) return error.Timeout;

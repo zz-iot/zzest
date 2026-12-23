@@ -89,6 +89,7 @@ pub const ControllerEndpoint = struct {
     dpf: DDS.DomainParticipantFactory,
     dp: DDS.DomainParticipant,
     cmd_writer: ctrl_gen.ControlCommandDataWriter,
+    chunk_writer: ctrl_gen.ArtifactChunkDataWriter,
     status_reader: ctrl_gen.NodeStatusDataReader,
     event_reader: ctrl_gen.ControlEventDataReader,
     chunk_reader: ctrl_gen.ArtifactChunkDataReader,
@@ -131,10 +132,12 @@ pub const ControllerEndpoint = struct {
         }
 
         const dw_cmd = pub_ent.create_datawriter(t_cmd, writerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
+        const dw_chunk = pub_ent.create_datawriter(t_chunk, writerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
         const dr_status = sub_ent.create_datareader(td_status, readerQos(.TRANSIENT_LOCAL_DURABILITY_QOS, 1, 64), null, 0);
         const dr_evt = sub_ent.create_datareader(td_evt, readerQos(.VOLATILE_DURABILITY_QOS, 32, 2048), null, 0);
         const dr_chunk = sub_ent.create_datareader(td_chunk, readerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
-        if (dw_cmd.ptr == zzdds.dcps.NIL_PTR or dr_status.ptr == zzdds.dcps.NIL_PTR or
+        if (dw_cmd.ptr == zzdds.dcps.NIL_PTR or dw_chunk.ptr == zzdds.dcps.NIL_PTR or
+            dr_status.ptr == zzdds.dcps.NIL_PTR or
             dr_evt.ptr == zzdds.dcps.NIL_PTR or dr_chunk.ptr == zzdds.dcps.NIL_PTR)
         {
             return error.CreateEndpointFailed;
@@ -145,6 +148,7 @@ pub const ControllerEndpoint = struct {
             .dpf = dpf,
             .dp = dp,
             .cmd_writer = ctrl_gen.ControlCommandDataWriter.init(dw_cmd, alloc),
+            .chunk_writer = ctrl_gen.ArtifactChunkDataWriter.init(dw_chunk, alloc),
             .status_reader = ctrl_gen.NodeStatusDataReader.init(dr_status, alloc),
             .event_reader = ctrl_gen.ControlEventDataReader.init(dr_evt, alloc),
             .chunk_reader = ctrl_gen.ArtifactChunkDataReader.init(dr_chunk, alloc),
@@ -160,6 +164,11 @@ pub const ControllerEndpoint = struct {
     pub fn writeCommand(self: *ControllerEndpoint, io: std.Io, cmd: ctrl.ControlCommand, deadline_ns: u64) !void {
         try writeWithDeadline(io, self.cmd_writer, cmd, deadline_ns, &self.stats.write_retries);
         self.stats.commands_sent += 1;
+    }
+
+    pub fn writeChunk(self: *ControllerEndpoint, io: std.Io, chunk: ctrl.ArtifactChunk, deadline_ns: u64) !void {
+        try writeWithDeadline(io, self.chunk_writer, chunk, deadline_ns, &self.stats.write_retries);
+        self.stats.chunks_sent += 1;
     }
 
     pub fn takeNodeStatus(self: *ControllerEndpoint, out: *ctrl.NodeStatus) !bool {
@@ -217,6 +226,8 @@ pub const ControllerEndpoint = struct {
             out.* = .{};
             if (!try self.chunk_reader.take_next_sample(out, &info)) return false;
             if (!info.valid_data) continue;
+            // Ignore controller-originated NodePlan chunks (artifact_kind == 2).
+            if (out.artifact_kind == 2) continue;
             self.stats.chunks_received += 1;
             return true;
         }
@@ -227,12 +238,16 @@ pub const ControllerEndpoint = struct {
         var cmd_pub: DDS.PublicationMatchedStatus = .{};
         var evt_sub: DDS.SubscriptionMatchedStatus = .{};
         var chk_sub: DDS.SubscriptionMatchedStatus = .{};
+        var chk_pub: DDS.PublicationMatchedStatus = .{};
         if (self.cmd_writer.dataWriter().get_publication_matched_status(&cmd_pub) != DDS.RETCODE_OK) return false;
         if (self.event_reader.dataReader().get_subscription_matched_status(&evt_sub) != DDS.RETCODE_OK) return false;
         if (self.chunk_reader.dataReader().get_subscription_matched_status(&chk_sub) != DDS.RETCODE_OK) return false;
+        if (self.chunk_writer.dataWriter().get_publication_matched_status(&chk_pub) != DDS.RETCODE_OK) return false;
+        // Controller's own chunk_writer and chunk_reader match each other (+1).
         return cmd_pub.current_count >= min_nodes and
             evt_sub.current_count >= min_nodes and
-            chk_sub.current_count >= min_nodes;
+            chk_sub.current_count >= min_nodes + 1 and
+            chk_pub.current_count >= min_nodes + 1;
     }
 };
 
@@ -245,6 +260,7 @@ pub const NodeEndpoint = struct {
     event_writer: ctrl_gen.ControlEventDataWriter,
     chunk_writer: ctrl_gen.ArtifactChunkDataWriter,
     cmd_reader: ctrl_gen.ControlCommandDataReader,
+    chunk_reader: ctrl_gen.ArtifactChunkDataReader,
     stats: Stats = .{},
 
     pub fn init(alloc: std.mem.Allocator, mgmt_domain_id: u32) !NodeEndpoint {
@@ -277,14 +293,17 @@ pub const NodeEndpoint = struct {
         }
 
         const td_cmd = dp.lookup_topicdescription(codec.TOPIC_COMMAND);
-        if (td_cmd.ptr == zzdds.dcps.NIL_PTR) return error.LookupTopicDescriptionFailed;
+        const td_chunk = dp.lookup_topicdescription(codec.TOPIC_ARTIFACT_CHUNK);
+        if (td_cmd.ptr == zzdds.dcps.NIL_PTR or td_chunk.ptr == zzdds.dcps.NIL_PTR) return error.LookupTopicDescriptionFailed;
 
         const dw_status = pub_ent.create_datawriter(t_status, writerQos(.TRANSIENT_LOCAL_DURABILITY_QOS, 1, 64), null, 0);
         const dw_evt = pub_ent.create_datawriter(t_evt, writerQos(.VOLATILE_DURABILITY_QOS, 32, 2048), null, 0);
         const dw_chunk = pub_ent.create_datawriter(t_chunk, writerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
         const dr_cmd = sub_ent.create_datareader(td_cmd, readerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
+        const dr_chunk = sub_ent.create_datareader(td_chunk, readerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
         if (dw_status.ptr == zzdds.dcps.NIL_PTR or dw_evt.ptr == zzdds.dcps.NIL_PTR or
-            dw_chunk.ptr == zzdds.dcps.NIL_PTR or dr_cmd.ptr == zzdds.dcps.NIL_PTR)
+            dw_chunk.ptr == zzdds.dcps.NIL_PTR or dr_cmd.ptr == zzdds.dcps.NIL_PTR or
+            dr_chunk.ptr == zzdds.dcps.NIL_PTR)
         {
             return error.CreateEndpointFailed;
         }
@@ -297,6 +316,7 @@ pub const NodeEndpoint = struct {
             .event_writer = ctrl_gen.ControlEventDataWriter.init(dw_evt, alloc),
             .chunk_writer = ctrl_gen.ArtifactChunkDataWriter.init(dw_chunk, alloc),
             .cmd_reader = ctrl_gen.ControlCommandDataReader.init(dr_cmd, alloc),
+            .chunk_reader = ctrl_gen.ArtifactChunkDataReader.init(dr_chunk, alloc),
         };
     }
 
@@ -319,6 +339,19 @@ pub const NodeEndpoint = struct {
     pub fn writeChunk(self: *NodeEndpoint, io: std.Io, chunk: ctrl.ArtifactChunk, deadline_ns: u64) !void {
         try writeWithDeadline(io, self.chunk_writer, chunk, deadline_ns, &self.stats.write_retries);
         self.stats.chunks_sent += 1;
+    }
+
+    pub fn takeChunk(self: *NodeEndpoint, out: *ctrl.ArtifactChunk) !bool {
+        while (true) {
+            var info: DDS.SampleInfo = .{};
+            out.* = .{};
+            if (!try self.chunk_reader.take_next_sample(out, &info)) return false;
+            if (!info.valid_data) continue;
+            // Only accept controller-originated NodePlan chunks (artifact_kind == 2).
+            if (out.artifact_kind != 2) continue;
+            self.stats.chunks_received += 1;
+            return true;
+        }
     }
 
     pub fn takeCommand(self: *NodeEndpoint, out: *ctrl.ControlCommand) !bool {

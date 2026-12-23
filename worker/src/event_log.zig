@@ -13,7 +13,7 @@ const common = @import("zzest_common");
 const codec = @import("ipc_codec.zig");
 const ipc = codec.types;
 
-pub const CAPACITY: usize = 256;
+pub const CAPACITY: usize = 512;
 
 comptime {
     const wire_cap = @typeInfo(@FieldType(ipc.EventRecordSeq, "buf")).array.len;
@@ -38,6 +38,7 @@ pub const CapturedEvent = struct {
 pub const EventLog = struct {
     mu: zzdds.util.mutex.Mutex = .{},
     slots: [CAPACITY]CapturedEvent = undefined,
+    max_slots: usize = CAPACITY,
     len: usize = 0,
     next_event_id: u64 = 1,
     dropped_events: u64 = 0,
@@ -50,6 +51,7 @@ pub const EventLog = struct {
     // Mutated only under `mu`; mirrored as atomics for lock-free state polling.
     matched_count: std.atomic.Value(u32) = .init(0),
     ready_count: std.atomic.Value(u32) = .init(0),
+    saw_any_ready: std.atomic.Value(bool) = .init(false),
     saw_not_ready: std.atomic.Value(bool) = .init(false),
     saw_unmatched: std.atomic.Value(bool) = .init(false),
 
@@ -71,6 +73,16 @@ pub const EventLog = struct {
         self.saw_unmatched.store(false, .release);
     }
 
+    /// Constrains retained event slots to fit within `budget_bytes` (spec §4.4, A12).
+    /// Any events beyond `max_slots` increment `dropped_events` explicitly.
+    pub fn setBudgetBytes(self: *EventLog, budget_bytes: u64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const slot_bytes: u64 = @sizeOf(CapturedEvent);
+        const allowed = budget_bytes / slot_bytes;
+        self.max_slots = @intCast(@min(allowed, @as(u64, CAPACITY)));
+    }
+
     /// Captures an event under `mu`, sampling the monotonic clock inside the
     /// critical section so slot order and timestamps are strictly monotonic.
     pub fn record(
@@ -89,7 +101,23 @@ pub const EventLog = struct {
         const eid = self.next_event_id;
         self.next_event_id += 1;
 
-        if (self.len >= CAPACITY) {
+        // Spec §8: if peer GUID lookup missed (e.g. on EVT_UNMATCHED after
+        // the matched handle was already removed), recover the cached GUID
+        // from an earlier event for the same (entity_id, peer_handle).
+        var resolved_guid = peer_guid;
+        if (resolved_guid == null and peer_handle != 0) {
+            var idx = self.len;
+            while (idx > 0) {
+                idx -= 1;
+                const prev = self.slots[idx];
+                if (prev.entity_id == entity_id and prev.peer_handle == peer_handle and prev.peer_guid_known) {
+                    resolved_guid = prev.peer_guid;
+                    break;
+                }
+            }
+        }
+
+        if (self.len >= self.max_slots) {
             self.dropped_events += 1;
         } else {
             self.slots[self.len] = .{
@@ -101,8 +129,8 @@ pub const EventLog = struct {
                 .kind = kind,
                 .local_monotonic_ns = ts_ns,
                 .peer_handle = peer_handle,
-                .peer_guid = peer_guid orelse common.guid.NIL,
-                .peer_guid_known = peer_guid != null,
+                .peer_guid = resolved_guid orelse common.guid.NIL,
+                .peer_guid_known = resolved_guid != null,
             };
             self.len += 1;
         }
@@ -124,6 +152,7 @@ pub const EventLog = struct {
             .EVT_RELIABLE_READY => {
                 const cur = self.ready_count.load(.monotonic);
                 self.ready_count.store(cur +| 1, .release);
+                self.saw_any_ready.store(true, .release);
             },
             .EVT_RELIABLE_NOT_READY => {
                 const cur = self.ready_count.load(.monotonic);
@@ -149,6 +178,15 @@ pub const EventLog = struct {
     /// Runs `lookupFn` strictly OUTSIDE `self.mu` to avoid AB-BA lock inversion
     /// with candidate DDS internal mutexes.
     pub fn resolvePendingHandles(self: *EventLog, ctx: anytype, comptime lookupFn: fn (@TypeOf(ctx), DDS.InstanceHandle_t) ?common.guid.Guid) void {
+        self.resolvePendingHandlesForEntity(null, ctx, lookupFn);
+    }
+
+    pub fn resolvePendingHandlesForEntity(
+        self: *EventLog,
+        filter_entity_id: ?u32,
+        ctx: anytype,
+        comptime lookupFn: fn (@TypeOf(ctx), DDS.InstanceHandle_t) ?common.guid.Guid,
+    ) void {
         var pending: [CAPACITY]PendingSlot = undefined;
         var pending_len: usize = 0;
 
@@ -156,6 +194,9 @@ pub const EventLog = struct {
             self.mu.lock();
             defer self.mu.unlock();
             for (self.slots[0..self.len], 0..) |ev, i| {
+                if (filter_entity_id) |eid| {
+                    if (ev.entity_id != eid) continue;
+                }
                 if (!ev.peer_guid_known and ev.peer_handle != 0) {
                     pending[pending_len] = .{ .index = i, .handle = ev.peer_handle };
                     pending_len += 1;
@@ -211,7 +252,36 @@ pub const EventLog = struct {
         defer self.mu.unlock();
         return self.dropped_events +| self.underflow_anomalies;
     }
+
+    pub fn underflowCount(self: *EventLog) u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.underflow_anomalies;
+    }
 };
+
+test "EventLog setBudgetBytes enforces tiny budget and caches peer GUIDs across unmatch" {
+    const io = std.testing.io;
+    var log = EventLog{};
+    defer log.deinit();
+
+    // Budget for 2 events only (A12).
+    log.setBudgetBytes(@sizeOf(CapturedEvent) * 2);
+    log.setStateBoundary(1, 1);
+    const peer_g = common.guid.Guid{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    log.record(io, 101, 1, .EVT_MATCHED, 42, peer_g);
+    // Unmatch arrives with null GUID -> should recover cached peer_g for (101, 42).
+    log.record(io, 101, 1, .EVT_UNMATCHED, 42, null);
+    // 3rd event overflows tiny budget.
+    log.record(io, 101, 1, .EVT_ENTITY_DELETED, 0, null);
+
+    var seq = ipc.EventRecordSeq{};
+    const dropped = log.exportInto(&seq);
+    try std.testing.expectEqual(@as(usize, 2), seq.len);
+    try std.testing.expectEqual(@as(u64, 1), dropped);
+    try std.testing.expect(seq.slice()[1].peer_guid_known);
+    try std.testing.expect(common.guid.eql(peer_g, seq.slice()[1].peer_guid.value));
+}
 
 test "EventLog bounds capacity and accounts for dropped events without overwriting" {
     const io = std.testing.io;
