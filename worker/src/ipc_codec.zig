@@ -119,7 +119,7 @@ test "worker ipc_codec golden CDR1-LE roundtrip, enum checks, and trailing-byte 
     const cmd = ipc.Command{
         .header = .{
             .protocol_major = 1,
-            .protocol_minor = 0,
+            .protocol_minor = 1,
             .controller_incarnation = .{ .value = @splat(0x11) },
             .run_id = .{ .value = @splat(0x22) },
             .node_incarnation = .{ .value = @splat(0x33) },

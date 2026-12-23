@@ -21,6 +21,7 @@ const mgmt = @import("mgmt_dds.zig");
 const node_daemon = @import("node_daemon.zig");
 const node_plan = @import("node_plan.zig");
 const reconcile = @import("reconcile.zig");
+const run_report = @import("run_report.zig");
 const planner = @import("planner.zig");
 const bundle = @import("bundle.zig");
 const ctrl = codec.types;
@@ -85,6 +86,7 @@ pub fn executeOverDds(
         return error.ManagementCandidateDomainCollision;
     }
     if (plan.repetitions == 0) return error.InvalidRepetitions;
+    if (plan.states.len > run_report.MAX_REPORT_STATES) return error.ReportStateLimitExceeded;
 
     var last_res: RunResult = undefined;
     var reps_done: u32 = 0;
@@ -451,6 +453,29 @@ fn executeSingleRepetition(
             const r_txt = try recon.formatSummary(alloc);
             defer alloc.free(r_txt);
             _ = try w.writeArtifact(io, "reconciliation.txt", r_txt);
+
+            const rep = try run_report.buildRunReport(alloc, plan, decoded_artifacts.items, &recon, .{
+                .run_id = run_id,
+                .candidate_domain_id = opts.candidate_domain_id,
+                .repetitions = plan.repetitions,
+                .probe_enabled = opts.enable_probe,
+                .dry_run = opts.dry_run,
+            });
+            defer alloc.destroy(rep);
+
+            const cdr_bytes = try run_report.encodeCdr1(alloc, rep);
+            defer alloc.free(cdr_bytes);
+            _ = try w.writeArtifact(io, "report.cdr1", cdr_bytes);
+
+            // Do not assert bundle completion before publishComplete succeeds;
+            // offline `zzest report` derives completion from the COMPLETE marker.
+            const json_bytes = try run_report.formatJson(alloc, rep, null);
+            defer alloc.free(json_bytes);
+            _ = try w.writeArtifact(io, "report.json", json_bytes);
+
+            const txt_bytes = try run_report.formatText(alloc, rep, null);
+            defer alloc.free(txt_bytes);
+            _ = try w.writeArtifact(io, "report.txt", txt_bytes);
         }
     }
 

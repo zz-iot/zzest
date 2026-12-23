@@ -102,6 +102,22 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // Generate canonical run report CDR1 record from idl/zzest_report.idl (spec §10).
+    const gen_report = b.addRunArtifact(zidl_exe);
+    gen_report.addArgs(&.{ "-b", "zig", "--single-file", "--no-typeobject-support", "-o" });
+    const report_gen_dir = gen_report.addOutputDirectoryArg("zzest-report-generated");
+    gen_report.addFileArg(idl_dep.path("zzest_report.idl"));
+
+    const report_gen_mod = b.createModule(.{
+        .root_source_file = report_gen_dir.path(b, "zzest_report.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
+            .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
+        },
+    });
+
     const build_opts = b.addOptions();
     build_opts.addOption([]const u8, "control_zzdds_pin", "v0.4.2-zig.0.17.1");
     build_opts.addOption([]const u8, "control_zidl_pin", "v0.6.2-zig.0.17.1");
@@ -119,6 +135,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "zzest_control_gen", .module = ctrl_gen_mod },
         .{ .name = "zzest_resources_gen", .module = resources_gen_mod },
         .{ .name = "zzest_scenario_gen", .module = scenario_gen_mod },
+        .{ .name = "zzest_report_gen", .module = report_gen_mod },
         .{ .name = "control_options", .module = build_opts_mod },
     };
 
@@ -216,12 +233,25 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, M2 protocol/management, and M3 discovery tests");
+    const m4_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m4_report_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
+    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, M2 protocol/management, M3 discovery, and M4 report tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
     test_step.dependOn(&b.addRunArtifact(m2_tests).step);
     test_step.dependOn(&b.addRunArtifact(m2_mgmt_tests).step);
     test_step.dependOn(&b.addRunArtifact(m3_tests).step);
+    test_step.dependOn(&b.addRunArtifact(m4_tests).step);
 
     const m0_tests_llvm = b.addTest(.{
         .name = "zzest-control-m0-tests",
@@ -293,6 +323,20 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const m4_tests_llvm = b.addTest(.{
+        .name = "zzest-control-m4-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m4_report_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
     const emit_llvm_step = b.step("emit-tests-llvm", "Install LLVM-compiled test binaries for coverage");
     emit_llvm_step.dependOn(&b.addInstallArtifact(m0_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
@@ -307,6 +351,9 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(m3_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+    emit_llvm_step.dependOn(&b.addInstallArtifact(m4_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
 }

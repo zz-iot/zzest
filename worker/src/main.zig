@@ -9,6 +9,7 @@
 //! preallocated log, and reports results on `FINALIZE`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zzdds = @import("zzdds");
 const DDS = @import("zzdds_generated").DDS;
 const ZZDDS = @import("zzdds_ext_generated").zzdds;
@@ -284,6 +285,7 @@ pub fn main(init: std.process.Init) !u8 {
 
         const cmd = try codec.recvCommand(&conn, io, frame_buf, rem_hard);
         if (cmd.header.protocol_major != common.frame.PROTOCOL_MAJOR or
+            cmd.header.protocol_minor != common.frame.PROTOCOL_MINOR or
             !common.guid.eql(cmd.header.run_id.value, args.run_id) or
             cmd.header.process_id != args.process_id)
         {
@@ -441,6 +443,7 @@ pub fn main(init: std.process.Init) !u8 {
                 rep.* = .{
                     .header = cmd.header,
                     .candidate_version = try codec.makeBoundedStr(128, worker_options.candidate_label),
+                    .worker_build_mode = try codec.makeBoundedStr(32, @tagName(builtin.mode)),
                     .clock_source = try codec.makeBoundedStr(64, clock_info.source),
                     .clock_resolution_ns = clock_info.resolution_ns,
                     .wall_start_unix_ns = wall_start_ns,

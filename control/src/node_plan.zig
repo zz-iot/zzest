@@ -20,7 +20,8 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
-const FORMAT_VERSION: u16 = 1;
+const PLAN_FORMAT_VERSION: u16 = 1;
+const ARTIFACT_FORMAT_VERSION: u16 = 2;
 
 pub const CompletionMode = enum(u8) {
     expected_graph_ready = 1,
@@ -225,7 +226,7 @@ pub const NodePlan = struct {
         errdefer buf.deinit(alloc);
 
         try buf.appendSlice(alloc, &PLAN_MAGIC);
-        try writeInt(&buf, alloc, u16, FORMAT_VERSION);
+        try writeInt(&buf, alloc, u16, PLAN_FORMAT_VERSION);
         try buf.appendSlice(alloc, &self.plan_hash);
         try writeInt(&buf, alloc, u32, self.candidate_domain_id);
         try writeInt(&buf, alloc, u64, self.event_buffer_bytes_per_worker);
@@ -274,7 +275,7 @@ pub const NodePlan = struct {
         const magic = try r.readBytes(4);
         if (!std.mem.eql(u8, magic, &PLAN_MAGIC)) return error.InvalidPlanMagic;
         const ver = try r.readInt(u16);
-        if (ver != FORMAT_VERSION) return error.UnsupportedPlanVersion;
+        if (ver != PLAN_FORMAT_VERSION) return error.UnsupportedPlanVersion;
 
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         errdefer arena.deinit();
@@ -377,6 +378,7 @@ pub const WorkerArtifact = struct {
     process_id: u32,
     role_index: u32,
     candidate_version: []const u8,
+    worker_build_mode: []const u8 = "unknown",
     clock_source: []const u8,
     clock_resolution_ns: u64,
     wall_start_unix_ns: i64,
@@ -420,7 +422,7 @@ pub const NodeArtifact = struct {
         errdefer buf.deinit(alloc);
 
         try buf.appendSlice(alloc, &ARTIFACT_MAGIC);
-        try writeInt(&buf, alloc, u16, FORMAT_VERSION);
+        try writeInt(&buf, alloc, u16, ARTIFACT_FORMAT_VERSION);
         try writeStr(&buf, alloc, self.node_label);
         try buf.appendSlice(alloc, &self.node_incarnation);
         try writeStr(&buf, alloc, self.os_arch);
@@ -441,6 +443,7 @@ pub const NodeArtifact = struct {
             try writeInt(&buf, alloc, u32, w.process_id);
             try writeInt(&buf, alloc, u32, w.role_index);
             try writeStr(&buf, alloc, w.candidate_version);
+            try writeStr(&buf, alloc, w.worker_build_mode);
             try writeStr(&buf, alloc, w.clock_source);
             try writeInt(&buf, alloc, u64, w.clock_resolution_ns);
             try writeInt(&buf, alloc, i64, w.wall_start_unix_ns);
@@ -486,7 +489,7 @@ pub const NodeArtifact = struct {
         const magic = try r.readBytes(4);
         if (!std.mem.eql(u8, magic, &ARTIFACT_MAGIC)) return error.InvalidArtifactMagic;
         const ver = try r.readInt(u16);
-        if (ver != FORMAT_VERSION) return error.UnsupportedArtifactVersion;
+        if (ver != 1 and ver != ARTIFACT_FORMAT_VERSION) return error.UnsupportedArtifactVersion;
 
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         errdefer arena.deinit();
@@ -518,6 +521,10 @@ pub const NodeArtifact = struct {
             w.process_id = try r.readInt(u32);
             w.role_index = try r.readInt(u32);
             w.candidate_version = try a.dupe(u8, try r.readStr(128));
+            w.worker_build_mode = if (ver >= 2)
+                try a.dupe(u8, try r.readStr(32))
+            else
+                "unknown";
             w.clock_source = try a.dupe(u8, try r.readStr(64));
             w.clock_resolution_ns = try r.readInt(u64);
             w.wall_start_unix_ns = try r.readInt(i64);

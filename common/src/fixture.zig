@@ -142,8 +142,8 @@ pub fn planHash(domain_id: u32) [32]u8 {
 pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
     // CDR1 little-endian encapsulation header (0x0001)
     0x00, 0x01, 0x00, 0x00,
-    // MessageHeader: protocol_major=1, protocol_minor=0
-    0x01, 0x00, 0x00, 0x00,
+    // MessageHeader: protocol_major=1, protocol_minor=1
+    0x01, 0x00, 0x01, 0x00,
     // controller_incarnation = 0x11 * 16
     0x11, 0x11, 0x11, 0x11,
     0x11, 0x11, 0x11, 0x11,
