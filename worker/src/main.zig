@@ -285,6 +285,7 @@ pub fn main(init: std.process.Init) !u8 {
 
         const cmd = try codec.recvCommand(&conn, io, frame_buf, rem_hard);
         if (cmd.header.protocol_major != common.frame.PROTOCOL_MAJOR or
+            cmd.header.protocol_minor != common.frame.PROTOCOL_MINOR or
             !common.guid.eql(cmd.header.run_id.value, args.run_id) or
             cmd.header.process_id != args.process_id)
         {

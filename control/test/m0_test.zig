@@ -12,7 +12,7 @@ test "CDR1-LE wire encode/decode roundtrip and golden encapsulation header" {
     const cmd = ipc.Command{
         .header = .{
             .protocol_major = 1,
-            .protocol_minor = 0,
+            .protocol_minor = 1,
             .controller_incarnation = .{ .value = @splat(0x11) },
             .run_id = .{ .value = @splat(0x22) },
             .node_incarnation = .{ .value = @splat(0x33) },
