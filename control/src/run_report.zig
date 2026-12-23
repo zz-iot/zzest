@@ -17,7 +17,9 @@ const reconcile = @import("reconcile.zig");
 
 pub const types = @import("zzest_report_gen").zzest_report;
 pub const SCHEMA_VERSION: u32 = 1;
-pub const MAX_REPORT_CDR_BYTES: usize = 512 * 1024;
+pub const MAX_REPORT_STATES: usize = 1024;
+pub const MAX_REPORT_NODES: usize = 64;
+pub const MAX_REPORT_CDR_BYTES: usize = 1024 * 1024;
 
 const Cdr1Writer = zidl_cdr.Writer(.{ .version = .xcdr1, .order = .little, .output = .fixed });
 const Cdr1Reader = zidl_cdr.Reader(.{ .version = .xcdr1, .order = .little });
@@ -96,10 +98,10 @@ pub fn buildRunReport(
         .incumbent_guid_violations = recon.incumbent_guid_violations,
     };
 
-    // 1. Per-state reconciliation summaries.
+    // 1. Per-state reconciliation summaries (never silently truncate).
+    if (recon.states.len > MAX_REPORT_STATES) return error.ReportStateLimitExceeded;
     for (recon.states) |st| {
-        if (rep.states.len >= 64) break;
-        rep.states.append(.{
+        try rep.states.append(.{
             .state_id = st.state_id,
             .state_name = makeStr(128, st.state_name),
             .expected_pairs = st.expected_pairs,
@@ -110,7 +112,7 @@ pub fn buildRunReport(
             .regressions = st.regressions,
             .departures_incomplete = st.departures_incomplete,
             .ok = st.ok,
-        }) catch break;
+        });
     }
 
     // 2. Same-process local monotonic discovery timing distributions (spec §9).
@@ -129,37 +131,39 @@ pub fn buildRunReport(
 
     for (artifacts) |*na| {
         for (na.workers) |*wa| {
-            // Per-entity creation timestamp and last-match timestamp (within creation epoch)
-            // plus per-entity last reliable-not-ready timestamp for departure observation.
-            var created_ts = std.AutoHashMapUnmanaged(u32, u64){};
-            var created_epoch = std.AutoHashMapUnmanaged(u32, u64){};
-            var max_match_delta = std.AutoHashMapUnmanaged(u32, u64){};
+            // Key by (entity_id, generation) so a create/delete/create sequence
+            // reusing entity_id with a new generation records each generation's
+            // discovery completion delay separately.
+            var created_ts = std.AutoHashMapUnmanaged(u64, u64){};
+            var created_epoch = std.AutoHashMapUnmanaged(u64, u64){};
+            var max_match_delta = std.AutoHashMapUnmanaged(u64, u64){};
             var not_ready_ts = std.AutoHashMapUnmanaged(u64, u64){};
 
             for (wa.events) |ev| {
+                const eg_key = entityGenKey(ev.entity_id, ev.generation);
                 switch (ev.kind) {
                     .EVT_ENTITY_CREATED => {
-                        try created_ts.put(a, ev.entity_id, ev.local_monotonic_ns);
-                        try created_epoch.put(a, ev.entity_id, ev.occurrence_epoch);
+                        try created_ts.put(a, eg_key, ev.local_monotonic_ns);
+                        try created_epoch.put(a, eg_key, ev.occurrence_epoch);
                     },
                     .EVT_MATCHED => {
                         // Only record discovery-latency observations for entities
                         // created in this epoch (persistent incumbents do not
                         // produce fake discovery latencies on state transitions).
-                        if (created_ts.get(ev.entity_id)) |cts| {
-                            if (created_epoch.get(ev.entity_id)) |ce| {
+                        if (created_ts.get(eg_key)) |cts| {
+                            if (created_epoch.get(eg_key)) |ce| {
                                 if (ev.occurrence_epoch == ce and ev.local_monotonic_ns >= cts) {
                                     const dt = ev.local_monotonic_ns - cts;
                                     h_match.recordUnsigned(dt);
-                                    const prev = max_match_delta.get(ev.entity_id) orelse 0;
-                                    if (dt >= prev) try max_match_delta.put(a, ev.entity_id, dt);
+                                    const prev = max_match_delta.get(eg_key) orelse 0;
+                                    if (dt >= prev) try max_match_delta.put(a, eg_key, dt);
                                 }
                             }
                         }
                     },
                     .EVT_RELIABLE_READY => {
-                        if (created_ts.get(ev.entity_id)) |cts| {
-                            if (created_epoch.get(ev.entity_id)) |ce| {
+                        if (created_ts.get(eg_key)) |cts| {
+                            if (created_epoch.get(eg_key)) |ce| {
                                 if (ev.occurrence_epoch == ce and ev.local_monotonic_ns >= cts) {
                                     h_ready.recordUnsigned(ev.local_monotonic_ns - cts);
                                 }
@@ -215,16 +219,33 @@ pub fn buildRunReport(
     }
 
     // 3. Per-node resource summaries (node-agent and workers kept strictly separate).
+    if (artifacts.len > MAX_REPORT_NODES) return error.ReportNodeLimitExceeded;
     for (artifacts) |*na| {
-        if (rep.nodes.len >= 32) break;
         var has_w_cpu = false;
         var w_cpu_sum: u64 = 0;
         var has_w_wall = false;
         var w_wall_max: u64 = 0;
         var has_w_peak = false;
         var w_peak_sum: u64 = 0;
+        var w_build_mode: []const u8 = "unknown";
+        var plan_node_label: []const u8 = na.node_label;
 
-        for (na.workers) |*w| {
+        if (na.workers.len > 0) {
+            const first_pid = na.workers[0].process_id;
+            for (plan.processes) |pp| {
+                if (pp.process_id == first_pid) {
+                    plan_node_label = pp.node;
+                    break;
+                }
+            }
+        }
+
+        for (na.workers, 0..) |*w, wi| {
+            if (wi == 0) {
+                w_build_mode = w.worker_build_mode;
+            } else if (!std.mem.eql(u8, w_build_mode, w.worker_build_mode)) {
+                w_build_mode = "mixed";
+            }
             if (w.worker_cpu_ns) |c| {
                 has_w_cpu = true;
                 w_cpu_sum +|= c;
@@ -239,10 +260,12 @@ pub fn buildRunReport(
             }
         }
 
-        rep.nodes.append(.{
+        try rep.nodes.append(.{
+            .plan_node_label = makeStr(64, plan_node_label),
             .node_label = makeStr(64, na.node_label),
             .os_arch = makeStr(64, na.os_arch),
             .worker_version = makeStr(128, na.worker_version),
+            .worker_build_mode = makeStr(32, w_build_mode),
             .worker_binary_sha256 = .{ .value = na.worker_binary_sha256 },
             .worker_count = @intCast(na.workers.len),
             .has_agent_cpu = na.node_agent_cpu_ns != null,
@@ -260,7 +283,7 @@ pub fn buildRunReport(
             .workers_wall_ns = w_wall_max,
             .has_workers_peak_rss = has_w_peak,
             .workers_peak_rss_bytes = w_peak_sum,
-        }) catch break;
+        });
     }
 
     return rep;
@@ -353,7 +376,9 @@ pub fn loadBundleReport(io: std.Io, alloc: std.mem.Allocator, bundle_dir: []cons
 
 /// Formats `RunReport` as canonical JSON with all 64-bit integer counts,
 /// timestamps, durations, and byte sizes serialized as decimal strings (spec §10).
-pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_complete: bool) ![]u8 {
+/// Pass `is_complete = null` when saving inside a bundle prior to publishing
+/// the final `COMPLETE` marker so partial bundles never falsely claim completion.
+pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_complete: ?bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
@@ -363,7 +388,11 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
 
     try w.writeAll("{\n");
     try w.print("  \"schema_version\": {d},\n", .{report.schema_version});
-    try w.print("  \"bundle_complete\": {},\n", .{is_complete});
+    if (is_complete) |done| {
+        try w.print("  \"bundle_complete\": {},\n", .{done});
+    } else {
+        try w.writeAll("  \"bundle_complete\": null,\n");
+    }
     try w.print("  \"run_id\": \"{s}\",\n", .{run_hex});
     try w.print("  \"plan_hash\": \"{s}\",\n", .{plan_hex});
     try w.writeAll("  \"scenario_name\": ");
@@ -493,6 +522,9 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
         if (i > 0) try w.writeAll(",\n");
         const wsha = std.fmt.bytesToHex(n.worker_binary_sha256.value, .lower);
         try w.writeAll("    {\n");
+        try w.writeAll("      \"plan_node_label\": ");
+        try writeJsonStr(w, n.plan_node_label.slice());
+        try w.writeAll(",\n");
         try w.writeAll("      \"node_label\": ");
         try writeJsonStr(w, n.node_label.slice());
         try w.writeAll(",\n");
@@ -501,6 +533,9 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
         try w.writeAll(",\n");
         try w.writeAll("      \"worker_version\": ");
         try writeJsonStr(w, n.worker_version.slice());
+        try w.writeAll(",\n");
+        try w.writeAll("      \"worker_build_mode\": ");
+        try writeJsonStr(w, n.worker_build_mode.slice());
         try w.writeAll(",\n");
         try w.print("      \"worker_binary_sha256\": \"{s}\",\n", .{wsha});
         try w.print("      \"worker_count\": {d},\n", .{n.worker_count});
@@ -522,7 +557,7 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
 }
 
 /// Formats `RunReport` as a human-readable text report (`report.txt`).
-pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_complete: bool) ![]u8 {
+pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_complete: ?bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
@@ -532,7 +567,11 @@ pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
 
     try w.print("zzest Run Report ({s})\n", .{report.scenario_name.slice()});
     try w.writeAll("========================================================================\n");
-    try w.print("bundle_status:          {s}\n", .{if (is_complete) "COMPLETE" else "PARTIAL (missing COMPLETE marker)"});
+    const status_str: []const u8 = if (is_complete) |done|
+        (if (done) "COMPLETE" else "PARTIAL (missing COMPLETE marker)")
+    else
+        "PENDING (check COMPLETE marker)";
+    try w.print("bundle_status:          {s}\n", .{status_str});
     try w.print("schema_version:         {d} (histogram={s} v{d}, subdivisions={d})\n", .{
         report.schema_version,
         report.histogram_scheme.slice(),
@@ -633,11 +672,13 @@ pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
     try w.writeAll("\nNodes & Resource Overhead (node-agent vs candidate workers separated):\n");
     for (report.nodes.slice()) |n| {
         const wsha = std.fmt.bytesToHex(n.worker_binary_sha256.value, .lower);
-        try w.print("  {s} ({s}): workers={d} candidate={s} sha256={s}\n", .{
+        try w.print("  {s} -> {s} ({s}): workers={d} candidate={s} ({s}) sha256={s}\n", .{
+            n.plan_node_label.slice(),
             n.node_label.slice(),
             n.os_arch.slice(),
             n.worker_count,
             n.worker_version.slice(),
+            n.worker_build_mode.slice(),
             wsha[0..16],
         });
         try w.writeAll("    node-agent: ");
@@ -672,6 +713,10 @@ pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
     }
 
     return out.toOwnedSlice();
+}
+
+fn entityGenKey(entity_id: u32, generation: u32) u64 {
+    return (@as(u64, entity_id) << 32) | @as(u64, generation);
 }
 
 fn pairHashKey(entity_id: u32, peer_guid: [16]u8) u64 {

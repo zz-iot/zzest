@@ -9,6 +9,7 @@
 //! preallocated log, and reports results on `FINALIZE`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zzdds = @import("zzdds");
 const DDS = @import("zzdds_generated").DDS;
 const ZZDDS = @import("zzdds_ext_generated").zzdds;
@@ -441,6 +442,7 @@ pub fn main(init: std.process.Init) !u8 {
                 rep.* = .{
                     .header = cmd.header,
                     .candidate_version = try codec.makeBoundedStr(128, worker_options.candidate_label),
+                    .worker_build_mode = try codec.makeBoundedStr(32, @tagName(builtin.mode)),
                     .clock_source = try codec.makeBoundedStr(64, clock_info.source),
                     .clock_resolution_ns = clock_info.resolution_ns,
                     .wall_start_unix_ns = wall_start_ns,

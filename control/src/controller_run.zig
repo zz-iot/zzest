@@ -86,6 +86,7 @@ pub fn executeOverDds(
         return error.ManagementCandidateDomainCollision;
     }
     if (plan.repetitions == 0) return error.InvalidRepetitions;
+    if (plan.states.len > run_report.MAX_REPORT_STATES) return error.ReportStateLimitExceeded;
 
     var last_res: RunResult = undefined;
     var reps_done: u32 = 0;
@@ -466,11 +467,13 @@ fn executeSingleRepetition(
             defer alloc.free(cdr_bytes);
             _ = try w.writeArtifact(io, "report.cdr1", cdr_bytes);
 
-            const json_bytes = try run_report.formatJson(alloc, rep, true);
+            // Do not assert bundle completion before publishComplete succeeds;
+            // offline `zzest report` derives completion from the COMPLETE marker.
+            const json_bytes = try run_report.formatJson(alloc, rep, null);
             defer alloc.free(json_bytes);
             _ = try w.writeArtifact(io, "report.json", json_bytes);
 
-            const txt_bytes = try run_report.formatText(alloc, rep, true);
+            const txt_bytes = try run_report.formatText(alloc, rep, null);
             defer alloc.free(txt_bytes);
             _ = try w.writeArtifact(io, "report.txt", txt_bytes);
         }

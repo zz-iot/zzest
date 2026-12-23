@@ -65,9 +65,11 @@ module zzest_report {
 
     @final
     struct NodeReport {
+        string<64>         plan_node_label;
         string<64>         node_label;
         string<64>         os_arch;
         string<128>        worker_version;
+        string<32>         worker_build_mode;
         Hash32             worker_binary_sha256;
         unsigned long      worker_count;
         boolean            has_agent_cpu;
@@ -87,9 +89,9 @@ module zzest_report {
         unsigned long long workers_peak_rss_bytes;
     };
 
-    typedef sequence<StateReport, 64>  StateReportSeq;
-    typedef sequence<MetricReport, 32> MetricReportSeq;
-    typedef sequence<NodeReport, 32>   NodeReportSeq;
+    typedef sequence<StateReport, 1024> StateReportSeq;
+    typedef sequence<MetricReport, 32>  MetricReportSeq;
+    typedef sequence<NodeReport, 64>    NodeReportSeq;
 
     @final
     struct RunReport {
