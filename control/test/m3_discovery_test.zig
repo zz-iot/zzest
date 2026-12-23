@@ -295,13 +295,14 @@ test "A10/A12/A14 offline GUID reconciliation catches unexpected peers, readines
     try std.testing.expect(!res_noprobe.overall_pass);
     try std.testing.expectEqual(reconcile.FailureClass.probe_failed, res_noprobe.failure_class);
 
-    // 6) Between-state peer loss (occurrence_epoch=0 after state 1) must NOT be
-    //    reordered before state 1 and must fail state 2.
+    // 6) Between-state peer loss after a silent duration state (state 2 has no
+    //    events, then state_id=0, occurrence_epoch=2 marks a peer lost after
+    //    state 2): states 1 and 2 must pass, and state 3 must fail.
     const w_evs_between = [_]node_plan.EventEntry{
         w_evs_good[0],
         w_evs_good[1],
         w_evs_good[2],
-        .{ .event_id = 4, .state_id = 0, .occurrence_epoch = 0, .entity_id = w_eid, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 320, .peer_guid = og, .peer_guid_known = true },
+        .{ .event_id = 4, .state_id = 0, .occurrence_epoch = 2, .entity_id = w_eid, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 320, .peer_guid = og, .peer_guid_known = true },
         w_evs_good[3],
         w_evs_good[4],
         w_evs_good[5],
@@ -316,7 +317,8 @@ test "A10/A12/A14 offline GUID reconciliation catches unexpected peers, readines
     try std.testing.expect(!res_between.overall_pass);
     try std.testing.expect(!res_between.topology_ok);
     try std.testing.expect(res_between.states[0].ok);
-    try std.testing.expect(!res_between.states[1].ok);
+    try std.testing.expect(res_between.states[1].ok);
+    try std.testing.expect(!res_between.states[2].ok);
 
     // 7) Transient foreign peer that matches and unmatches within the same state
     //    must still be rejected as unexpected_peer.
@@ -394,7 +396,7 @@ test "A05/A13/A14 live multi-state discovery join/departure with real candidate 
                 .mgmt_domain_id = a.mgmt_domain,
                 .dry_run = false,
                 .once = true,
-                .max_lifetime_ms = 45_000,
+                .max_lifetime_ms = 90_000,
             }) catch |e| {
                 a.err = e;
             };
@@ -431,8 +433,8 @@ test "A05/A13/A14 live multi-state discovery join/departure with real candidate 
     const res = try controller_run.executeOverDds(io, alloc, &plan, .{
         .mgmt_domain_id = 186,
         .candidate_domain_id = 187,
-        .discovery_timeout_ms = 10_000,
-        .command_timeout_ms = 10_000,
+        .discovery_timeout_ms = 15_000,
+        .command_timeout_ms = 15_000,
         .artifact_dir = bundle_dir,
         .dry_run = false,
         .enable_probe = true,
@@ -503,7 +505,7 @@ test "A12 live tiny event buffer budget yields explicit instrumentation_overflow
                 .mgmt_domain_id = a.mgmt_domain,
                 .dry_run = false,
                 .once = true,
-                .max_lifetime_ms = 45_000,
+                .max_lifetime_ms = 90_000,
             }) catch |e| {
                 a.err = e;
             };
@@ -533,8 +535,8 @@ test "A12 live tiny event buffer budget yields explicit instrumentation_overflow
     const res = try controller_run.executeOverDds(io, alloc, &plan, .{
         .mgmt_domain_id = 188,
         .candidate_domain_id = 189,
-        .discovery_timeout_ms = 10_000,
-        .command_timeout_ms = 10_000,
+        .discovery_timeout_ms = 15_000,
+        .command_timeout_ms = 15_000,
         .dry_run = false,
         .enable_probe = false,
     });

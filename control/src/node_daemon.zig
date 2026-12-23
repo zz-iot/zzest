@@ -668,7 +668,11 @@ fn recvWorkerInterruptible(
         if (rem <= 0) return error.Timeout;
         const slice_ms: i32 = @min(rem, 50);
         if (try conn.waitReadable(io, slice_ms)) {
-            try ipc_codec.recvInto(conn, io, frame_buf, expected_type, T, out, common.clock.remainingMs(io, deadline_ns));
+            // Once the first byte of a local IPC frame arrives, bound the
+            // remaining frame read to 2s so a stalled partial frame cannot
+            // block CMD_CANCEL or lease-expiry handling for minutes.
+            const frame_rem: i32 = @min(common.clock.remainingMs(io, deadline_ns), 2_000);
+            try ipc_codec.recvInto(conn, io, frame_buf, expected_type, T, out, frame_rem);
             return;
         }
     }
