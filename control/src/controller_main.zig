@@ -8,6 +8,8 @@ const node_runner = @import("node_runner.zig");
 const controller_run = @import("controller_run.zig");
 const mgmt_dds = @import("mgmt_dds.zig");
 const report = @import("report.zig");
+const run_report = @import("run_report.zig");
+const compare = @import("compare.zig");
 const codec = @import("ipc_codec.zig");
 const planner = @import("planner.zig");
 const ipc = codec.types;
@@ -29,7 +31,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const subcmd = args.next() orelse "--version";
     if (std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "version")) {
-        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m3 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
+        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m4 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
             control_options.control_zzdds_pin,
             control_options.control_zidl_pin,
             common.frame.PROTOCOL_MAJOR,
@@ -253,6 +255,128 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, subcmd, "report")) {
+        var bundle_dir: ?[]const u8 = null;
+        var json_mode = false;
+        var out_path: ?[]const u8 = null;
+
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) {
+                json_mode = true;
+            } else if (std.mem.eql(u8, arg, "--text")) {
+                json_mode = false;
+            } else if (std.mem.eql(u8, arg, "--out")) {
+                out_path = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                std.debug.print("zzest report: unknown flag '{s}'\n", .{arg});
+                return 2;
+            } else if (bundle_dir == null) {
+                bundle_dir = arg;
+            } else {
+                std.debug.print("zzest report: unexpected argument '{s}'\n", .{arg});
+                return 2;
+            }
+        }
+
+        const dir = bundle_dir orelse {
+            std.debug.print("usage: zzest report <bundle-dir> [--text | --json] [--out <path>]\n", .{});
+            return 2;
+        };
+
+        var loaded = run_report.loadBundleReport(io, alloc, dir) catch |err| {
+            std.debug.print("zzest report: failed to load '{s}/report.cdr1': {s}\n", .{ dir, @errorName(err) });
+            return 1;
+        };
+        defer loaded.deinit();
+
+        const rendered = if (json_mode)
+            try run_report.formatJson(alloc, loaded.report, loaded.is_complete)
+        else
+            try run_report.formatText(alloc, loaded.report, loaded.is_complete);
+        defer alloc.free(rendered);
+
+        if (out_path) |p| {
+            try writeFileBytes(io, p, rendered);
+        } else {
+            try writeStdout(io, rendered);
+        }
+        return if (loaded.is_complete and loaded.report.overall_pass) 0 else 1;
+    }
+
+    if (std.mem.eql(u8, subcmd, "compare")) {
+        var base_dir: ?[]const u8 = null;
+        var cand_dir: ?[]const u8 = null;
+        var json_mode = false;
+        var strict_compat = false;
+        var out_path: ?[]const u8 = null;
+
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) {
+                json_mode = true;
+            } else if (std.mem.eql(u8, arg, "--text")) {
+                json_mode = false;
+            } else if (std.mem.eql(u8, arg, "--strict-compat")) {
+                strict_compat = true;
+            } else if (std.mem.eql(u8, arg, "--out")) {
+                out_path = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                std.debug.print("zzest compare: unknown flag '{s}'\n", .{arg});
+                return 2;
+            } else if (base_dir == null) {
+                base_dir = arg;
+            } else if (cand_dir == null) {
+                cand_dir = arg;
+            } else {
+                std.debug.print("zzest compare: unexpected argument '{s}'\n", .{arg});
+                return 2;
+            }
+        }
+
+        const bdir = base_dir orelse {
+            std.debug.print("usage: zzest compare <baseline-bundle> <candidate-bundle> [--text | --json] [--strict-compat] [--out <path>]\n", .{});
+            return 2;
+        };
+        const cdir = cand_dir orelse {
+            std.debug.print("usage: zzest compare <baseline-bundle> <candidate-bundle> [--text | --json] [--strict-compat] [--out <path>]\n", .{});
+            return 2;
+        };
+
+        var base_loaded = run_report.loadBundleReport(io, alloc, bdir) catch |err| {
+            std.debug.print("zzest compare: failed to load baseline '{s}/report.cdr1': {s}\n", .{ bdir, @errorName(err) });
+            return 1;
+        };
+        defer base_loaded.deinit();
+
+        var cand_loaded = run_report.loadBundleReport(io, alloc, cdir) catch |err| {
+            std.debug.print("zzest compare: failed to load candidate '{s}/report.cdr1': {s}\n", .{ cdir, @errorName(err) });
+            return 1;
+        };
+        defer cand_loaded.deinit();
+
+        var cmp = try compare.compareReports(
+            alloc,
+            base_loaded.report,
+            base_loaded.is_complete,
+            cand_loaded.report,
+            cand_loaded.is_complete,
+        );
+        defer cmp.deinit();
+
+        const rendered = if (json_mode)
+            try cmp.formatJson(alloc)
+        else
+            try cmp.formatText(alloc);
+        defer alloc.free(rendered);
+
+        if (out_path) |p| {
+            try writeFileBytes(io, p, rendered);
+        } else {
+            try writeStdout(io, rendered);
+        }
+        if (strict_compat and !cmp.compatible) return 1;
+        return 0;
+    }
+
     if (std.mem.eql(u8, subcmd, "m0-run")) {
         var worker_bin: ?[]const u8 = null;
         var domain_id: u32 = common.fixture.DEFAULT_DOMAIN_ID;
@@ -341,7 +465,7 @@ pub fn main(init: std.process.Init) !u8 {
         return if (audit.overallPass()) 0 else 1;
     }
 
-    std.debug.print("zzest: unknown command '{s}' (try --version, validate, plan, run, or m0-run)\n", .{subcmd});
+    std.debug.print("zzest: unknown command '{s}' (try --version, validate, plan, run, report, compare, or m0-run)\n", .{subcmd});
     return 2;
 }
 
