@@ -981,7 +981,8 @@ fn launchLocalWorkers(
 
         var hello: ipc.Hello = .{};
         try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &conn, frame_buf, .hello, ipc.Hello, &hello, deadline_ns, preempted, released);
-        if (hello.header.protocol_major != common.frame.PROTOCOL_MAJOR) return error.ProtocolVersionMismatch;
+        if (hello.header.protocol_major != common.frame.PROTOCOL_MAJOR or
+            hello.header.protocol_minor != common.frame.PROTOCOL_MINOR) return error.ProtocolVersionMismatch;
         if (!common.guid.eql(hello.header.run_id.value, run.run_id)) return error.RunIdMismatch;
         if (!common.guid.eql(hello.run_token.value, run_token)) return error.TokenMismatch;
         if (!std.mem.eql(u8, &hello.plan_hash.value, &np.plan_hash)) return error.PlanHashMismatch;

@@ -12,7 +12,7 @@ const clock = @import("clock.zig");
 
 pub const MAGIC: [4]u8 = .{ 'Z', 'Z', 'S', 'T' };
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
 pub const HEADER_LEN: usize = 12;
 pub const MAX_PAYLOAD_LEN: u32 = 65_536;
 
