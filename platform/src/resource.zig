@@ -122,18 +122,7 @@ pub fn sampleSelf(io: std.Io, now_ns: u64) ProcessSample {
         return sampleWindowsHandle(win.GetCurrentProcess(), now_ns);
     }
     if (comptime is_macos) {
-        var out = sampleMacosPid(std.c.getpid(), now_ns);
-        var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
-        if (std.c.getrusage(std.c.rusage.SELF, &ru) == 0) {
-            if (ru.maxrss > 0) {
-                out.peak_rss_bytes = @intCast(ru.maxrss);
-                out.peak_rss_semantics = "macos_rusage_maxrss_bytes";
-            }
-            if (out.cpu_time_ns == null) {
-                out.cpu_time_ns = rusageTimevalsToNs(ru.utime.sec, ru.utime.usec, ru.stime.sec, ru.stime.usec);
-            }
-        }
-        return out;
+        return sampleMacosPid(std.c.getpid(), now_ns);
     }
     return .{ .timestamp_ns = now_ns };
 }
@@ -141,7 +130,7 @@ pub fn sampleSelf(io: std.Io, now_ns: u64) ProcessSample {
 /// Samples a process by OS PID:
 /// - Linux: `/proc/<pid>/stat` and `/proc/<pid>/status` (`linux_vmhwm_bytes`)
 /// - Windows: `OpenProcess` + `GetProcessTimes` + `K32GetProcessMemoryInfo` (`windows_peak_working_set_bytes`)
-/// - macOS: `proc_pidinfo(PROC_PIDTASKINFO)` + `mach_timebase_info` (current RSS and CPU time)
+/// - macOS: `proc_pidinfo(PROC_PIDTASKINFO)` (`macos_sampled_resident_bytes`)
 /// On other platforms, returns explicit unavailable (`null`) metrics.
 pub fn samplePid(io: std.Io, os_pid: i64, now_ns: u64) ProcessSample {
     if (os_pid <= 0) return .{ .timestamp_ns = now_ns };
@@ -172,29 +161,6 @@ pub fn samplePid(io: std.Io, os_pid: i64, now_ns: u64) ProcessSample {
 pub fn windowsFiletimePairToNs(kernel_100ns: u64, user_100ns: u64) ?u64 {
     const total_100ns = std.math.add(u64, kernel_100ns, user_100ns) catch return null;
     return std.math.mul(u64, total_100ns, 100) catch null;
-}
-
-/// Converts Mach absolute time ticks into nanoseconds using `mach_timebase_info` ratio.
-pub fn machTicksToNs(ticks: u64, numer: u32, denom: u32) ?u64 {
-    if (denom == 0) return null;
-    const scaled: u128 = (@as(u128, ticks) * @as(u128, numer)) / @as(u128, denom);
-    if (scaled > std.math.maxInt(u64)) return null;
-    return @intCast(scaled);
-}
-
-fn rusageTimevalsToNs(u_sec: i64, u_usec: i64, s_sec: i64, s_usec: i64) ?u64 {
-    if (u_sec < 0 or u_usec < 0 or s_sec < 0 or s_usec < 0) return null;
-    const u_ns = std.math.add(
-        u64,
-        std.math.mul(u64, @intCast(u_sec), std.time.ns_per_s) catch return null,
-        std.math.mul(u64, @intCast(u_usec), std.time.ns_per_us) catch return null,
-    ) catch return null;
-    const s_ns = std.math.add(
-        u64,
-        std.math.mul(u64, @intCast(s_sec), std.time.ns_per_s) catch return null,
-        std.math.mul(u64, @intCast(s_usec), std.time.ns_per_us) catch return null,
-    ) catch return null;
-    return std.math.add(u64, u_ns, s_ns) catch null;
 }
 
 fn sampleWindowsHandle(h: if (is_windows) win.HANDLE else void, now_ns: u64) ProcessSample {
@@ -237,13 +203,15 @@ fn sampleMacosPid(pid: c_int, now_ns: u64) ProcessSample {
     );
     if (rc != @sizeOf(darwin.ProcTaskInfo)) return out;
 
+    // `proc_taskinfo.pti_total_user` and `pti_total_system` are already in nanoseconds
+    // (XNU converts Mach absolute time via `absolutetime_to_nanoseconds` in `fill_taskinfo`).
+    out.cpu_time_ns = std.math.add(u64, info.pti_total_user, info.pti_total_system) catch null;
     out.rss_bytes = info.pti_resident_size;
-    var tb: std.c.mach_timebase_info_data = .{ .numer = 0, .denom = 0 };
-    if (std.c.mach_timebase_info(&tb) == 0) {
-        if (std.math.add(u64, info.pti_total_user, info.pti_total_system)) |total_ticks| {
-            out.cpu_time_ns = machTicksToNs(total_ticks, tb.numer, tb.denom);
-        } else |_| {}
-    }
+    // `proc_taskinfo` reports current resident bytes, not an OS-tracked lifetime peak.
+    // Label both self and child samples consistently as `macos_sampled_resident_bytes`
+    // so phase-boundary maxima in reports are never mislabeled as `getrusage` `maxrss`.
+    out.peak_rss_bytes = info.pti_resident_size;
+    out.peak_rss_semantics = "macos_sampled_resident_bytes";
     return out;
 }
 
@@ -365,26 +333,23 @@ test "cpuUtilizationPercent computes utilization and returns null when unavailab
     try std.testing.expectEqual(@as(?f64, null), cpuUtilizationPercent(b, a));
 }
 
-test "windowsFiletimePairToNs and machTicksToNs handle conversions and overflow" {
+test "windowsFiletimePairToNs handles conversions and overflow" {
     // 10_000_000 * 100ns = 1 second; kernel 250ms + user 750ms = 1_000_000_000 ns
     try std.testing.expectEqual(@as(?u64, 1_000_000_000), windowsFiletimePairToNs(2_500_000, 7_500_000));
     try std.testing.expectEqual(@as(?u64, null), windowsFiletimePairToNs(std.math.maxInt(u64), 1));
     try std.testing.expectEqual(@as(?u64, null), windowsFiletimePairToNs(std.math.maxInt(u64) / 10, 0));
-
-    // x86_64 macOS 1:1 timebase
-    try std.testing.expectEqual(@as(?u64, 123_456), machTicksToNs(123_456, 1, 1));
-    // Apple Silicon 125:3 timebase (24 MHz -> ns): 24_000 ticks * 125 / 3 = 1_000_000 ns
-    try std.testing.expectEqual(@as(?u64, 1_000_000), machTicksToNs(24_000, 125, 3));
-    try std.testing.expectEqual(@as(?u64, null), machTicksToNs(100, 1, 0));
-    try std.testing.expectEqual(@as(?u64, null), machTicksToNs(std.math.maxInt(u64), 2, 1));
-
-    // rusage timeval helper
-    try std.testing.expectEqual(@as(?u64, 1_500_000_000), rusageTimevalsToNs(1, 250_000, 0, 250_000));
-    try std.testing.expectEqual(@as(?u64, null), rusageTimevalsToNs(-1, 0, 0, 0));
 }
 
 test "sampleSelf returns valid metrics on Linux, Windows, and macOS" {
     const io = std.testing.io;
+    // Burn a small amount of CPU on macOS so getrusage and proc_pidinfo both have non-zero time.
+    if (comptime is_macos) {
+        var acc: u64 = 0;
+        for (0..2_000_000) |i| {
+            acc = acc +% @as(u64, i) *% 2654435761;
+        }
+        std.mem.doNotOptimizeAway(&acc);
+    }
     const s = sampleSelf(io, 1_000_000);
     switch (builtin.os.tag) {
         .linux => {
@@ -403,7 +368,17 @@ test "sampleSelf returns valid metrics on Linux, Windows, and macOS" {
             try std.testing.expect(s.cpu_time_ns != null);
             try std.testing.expect(s.rss_bytes != null and s.rss_bytes.? > 0);
             try std.testing.expect(s.peak_rss_bytes != null and s.peak_rss_bytes.? > 0);
-            try std.testing.expectEqualStrings("macos_rusage_maxrss_bytes", s.peak_rss_semantics);
+            try std.testing.expectEqualStrings("macos_sampled_resident_bytes", s.peak_rss_semantics);
+
+            // Cross-check proc_pidinfo CPU nanoseconds against getrusage(SELF) to guard against unit-scaling bugs.
+            var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.getrusage(std.c.rusage.SELF, &ru));
+            const rusage_ns: u64 = @as(u64, @intCast(ru.utime.sec)) * std.time.ns_per_s +
+                @as(u64, @intCast(ru.utime.usec)) * std.time.ns_per_us +
+                @as(u64, @intCast(ru.stime.sec)) * std.time.ns_per_s +
+                @as(u64, @intCast(ru.stime.usec)) * std.time.ns_per_us;
+            try std.testing.expect(s.cpu_time_ns.? <= rusage_ns * 4 + 50 * std.time.ns_per_ms);
+            try std.testing.expect(s.cpu_time_ns.? * 4 + 50 * std.time.ns_per_ms >= rusage_ns);
         },
         else => {
             try std.testing.expectEqual(@as(?u64, null), s.cpu_time_ns);
@@ -444,6 +419,8 @@ test "samplePid samples a live ManagedChild on Linux, Windows, and macOS" {
         .macos => {
             try std.testing.expect(s.cpu_time_ns != null);
             try std.testing.expect(s.rss_bytes != null and s.rss_bytes.? > 0);
+            try std.testing.expect(s.peak_rss_bytes != null and s.peak_rss_bytes.? > 0);
+            try std.testing.expectEqualStrings("macos_sampled_resident_bytes", s.peak_rss_semantics);
         },
         else => {},
     }
