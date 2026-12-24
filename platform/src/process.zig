@@ -68,6 +68,7 @@ const win = if (is_windows) struct {
     extern "kernel32" fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn TerminateJobObject(hJob: HANDLE, uExitCode: UINT) callconv(.winapi) BOOL;
     extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: DWORD) callconv(.winapi) DWORD;
+    extern "kernel32" fn GetProcessId(Process: HANDLE) callconv(.winapi) DWORD;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
 } else struct {};
 
@@ -130,9 +131,14 @@ pub const ManagedChild = struct {
         }
     }
 
-    /// Returns the OS process identifier on POSIX (or null on Windows / exited).
+    /// Returns the OS process identifier (PID on POSIX and Windows, or null if exited).
     pub fn osPid(self: *const ManagedChild) ?i64 {
-        if (comptime is_windows) return null;
+        if (comptime is_windows) {
+            if (self.reaped) return null;
+            const h = self.child.id orelse return null;
+            const pid = win.GetProcessId(h);
+            return if (pid > 0) @intCast(pid) else null;
+        }
         if (self.pgid > 0) return @intCast(self.pgid);
         return null;
     }
