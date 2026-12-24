@@ -227,8 +227,9 @@ pub fn serve(io: std.Io, alloc: std.mem.Allocator, cfg: ServeConfig) !void {
         }
 
         if (!handled_any) {
+            const poll_ms: u64 = if (active == null) 25 else 10;
             const sleep_dur = std.Io.Clock.Duration{
-                .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms },
+                .raw = .{ .nanoseconds = poll_ms * std.time.ns_per_ms },
                 .clock = .awake,
             };
             sleep_dur.sleep(io) catch {};
