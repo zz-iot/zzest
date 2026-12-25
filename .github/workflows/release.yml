@@ -1,0 +1,381 @@
+name: Release
+
+# CONVENTION: before merging any PR that touches this file, run this workflow
+# once from the PR's branch with `dry_run: true` (Actions -> Release -> Run
+# workflow -> pick the branch) and confirm `prepare`, `test`, and all `package`
+# legs go green. `publish` is skipped on a dry run, so nothing is tagged or
+# released.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version prefix (semver, e.g. 0.1.0)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run — run tests and package verification but skip version bump, tag, and release'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  # ── Validate inputs and compute the full version tag ──────────────────────
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      zig_version: ${{ steps.ver.outputs.zig_version }}
+      full_version: ${{ steps.ver.outputs.full_version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate version input and compute tag
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: version must be X.Y.Z semver (got '${INPUT_VERSION}')"
+            exit 1
+          fi
+          ZIG_VER=$(grep 'minimum_zig_version' control/build.zig.zon | sed 's/.*"\(.*\)".*/\1/')
+          for f in common/build.zig.zon platform/build.zig.zon idl/build.zig.zon control/build.zig.zon worker/build.zig.zon; do
+            V=$(grep 'minimum_zig_version' "$f" | sed 's/.*"\(.*\)".*/\1/')
+            if [ "$V" != "$ZIG_VER" ]; then
+              echo "ERROR: $f has minimum_zig_version=${V}, expected ${ZIG_VER}"
+              exit 1
+            fi
+          done
+          FULL_VERSION="${INPUT_VERSION}-zig.${ZIG_VER}"
+          TAG="v${FULL_VERSION}"
+          echo "zig_version=${ZIG_VER}"       >> "$GITHUB_OUTPUT"
+          echo "full_version=${FULL_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}"                   >> "$GITHUB_OUTPUT"
+          echo "Tag will be: ${TAG}"
+
+      - name: Install Zig
+        uses: zz-iot/setup-zig@v1
+        with:
+          version: ${{ steps.ver.outputs.zig_version }}
+
+      - name: Verify Zig version matches minimum_zig_version
+        run: |
+          ACTUAL=$(zig version)
+          EXPECTED="${{ steps.ver.outputs.zig_version }}"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "ERROR: runner Zig is ${ACTUAL}, build.zig.zon requires ${EXPECTED}"
+            exit 1
+          fi
+          echo "Zig version verified: ${ACTUAL}"
+
+      - name: Check tag does not already exist
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+            echo "ERROR: tag ${TAG} already exists on origin"
+            exit 1
+          fi
+
+  # ── Full test suite across release platforms ──────────────────────────────
+  test:
+    name: Test (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            full_verify: true
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            full_verify: false
+          - name: macOS ARM64
+            os: macos-latest
+            full_verify: false
+          - name: Windows x86_64
+            os: windows-latest
+            full_verify: false
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: zz-iot/setup-zig@v1
+        with:
+          version: ${{ needs.prepare.outputs.zig_version }}
+
+      - name: Run full verification (Linux x86_64)
+        if: matrix.full_verify
+        run: |
+          ./scripts/verify_m0.sh
+          ./control/zig-out/bin/zzest validate scenarios/discovery-join.toml
+          ./control/zig-out/bin/zzest plan scenarios/discovery-join.toml --set role.writers.count=32
+
+      - name: Run package tests and smoke checks
+        if: ${{ !matrix.full_verify }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          (cd common && zig build test)
+          (cd platform && zig build test)
+          (cd worker && zig build test && zig build)
+          (cd control && zig build test && zig build)
+          python3 scripts/verify_stats_a11.py
+          ./control/zig-out/bin/zzest${EXT} validate scenarios/discovery-join.toml
+          ./control/zig-out/bin/zzest${EXT} plan scenarios/discovery-join.toml --set role.writers.count=32
+          ./control/zig-out/bin/zzest${EXT} m0-run \
+            --worker "./worker/zig-out/bin/zzest-worker${EXT}" \
+            --domain 79
+
+  # ── Build and verify portable ReleaseSafe archives ────────────────────────
+  package:
+    name: Package (${{ matrix.name }})
+    needs: [prepare, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-linux-gnu
+            archive: tar.gz
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-linux-gnu
+            archive: tar.gz
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-macos
+            archive: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-windows-gnu
+            archive: zip
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: zz-iot/setup-zig@v1
+        with:
+          version: ${{ needs.prepare.outputs.zig_version }}
+
+      - name: Stamp release version into manifests
+        shell: bash
+        env:
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+        run: |
+          set -euo pipefail
+          for f in common/build.zig.zon platform/build.zig.zon idl/build.zig.zon control/build.zig.zon worker/build.zig.zon; do
+            sed -i.bak 's/\.version = "[^"]*"/.version = "'"${FULL_VERSION}"'"/' "$f"
+            rm -f "${f}.bak"
+          done
+
+      - name: Build portable ReleaseSafe binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd control && zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dcpu=baseline)
+          (cd worker  && zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dcpu=baseline)
+
+      - name: Assemble archive
+        shell: bash
+        env:
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          PLATFORM_NAME: ${{ matrix.name }}
+          ARCHIVE_EXT: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          DIR="zzest-${FULL_VERSION}-${PLATFORM_NAME}"
+          rm -rf "$DIR" "${DIR}.tar.gz" "${DIR}.zip"
+          mkdir -p "${DIR}/bin" "${DIR}/scenarios"
+          cp "control/zig-out/bin/zzest${EXT}" "${DIR}/bin/"
+          cp "control/zig-out/bin/zzest-node${EXT}" "${DIR}/bin/"
+          cp "worker/zig-out/bin/zzest-worker${EXT}" "${DIR}/bin/"
+          cp scenarios/*.toml "${DIR}/scenarios/"
+          cp LICENSE README.md "${DIR}/"
+
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            python3 -c '
+          import pathlib, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(f"{root}.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(root.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.as_posix())
+          ' "$DIR"
+          else
+            tar -czf "${DIR}.tar.gz" "$DIR"
+          fi
+
+      - name: Verify relocated archive
+        shell: bash
+        env:
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          PLATFORM_NAME: ${{ matrix.name }}
+          ARCHIVE_EXT: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          DIR="zzest-${FULL_VERSION}-${PLATFORM_NAME}"
+          BUNDLE="${DIR}.${ARCHIVE_EXT}"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$BUNDLE" "$TMPDIR"
+          else
+            tar -xzf "$BUNDLE" -C "$TMPDIR"
+          fi
+
+          VER_OUT="$("${TMPDIR}/${DIR}/bin/zzest${EXT}" --version)"
+          echo "$VER_OUT"
+          echo "$VER_OUT" | grep -F "zzest ${FULL_VERSION} "
+
+          NODE_OUT="$("${TMPDIR}/${DIR}/bin/zzest-node${EXT}" --version)"
+          echo "$NODE_OUT"
+          echo "$NODE_OUT" | grep -F "zzest-node ${FULL_VERSION} "
+
+          "${TMPDIR}/${DIR}/bin/zzest${EXT}" validate "${TMPDIR}/${DIR}/scenarios/discovery-join.toml"
+          "${TMPDIR}/${DIR}/bin/zzest${EXT}" m0-run \
+            --worker "${TMPDIR}/${DIR}/bin/zzest-worker${EXT}" \
+            --domain 81
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: zzest-bundle-${{ matrix.name }}
+          path: |
+            zzest-*.tar.gz
+            zzest-*.zip
+          retention-days: 7
+
+  # ── Version bump, tag, and GitHub release ─────────────────────────────────
+  publish:
+    name: Publish
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download release bundles
+        uses: actions/download-artifact@v8
+        with:
+          pattern: zzest-bundle-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Record source commit
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Bump version in manifests
+        env:
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+        run: |
+          set -euo pipefail
+          for f in common/build.zig.zon platform/build.zig.zon idl/build.zig.zon control/build.zig.zon worker/build.zig.zon; do
+            sed -i 's/\.version = "[^"]*"/.version = "'"${FULL_VERSION}"'"/' "$f"
+          done
+
+      - name: Commit and push version bump
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add common/build.zig.zon platform/build.zig.zon idl/build.zig.zon control/build.zig.zon worker/build.zig.zon
+          git diff --cached --quiet || git commit -m "release: ${TAG}"
+          git push
+
+      - name: Create and push tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          git tag "${TAG}"
+          git push origin "${TAG}"
+
+      - name: Generate changelog
+        id: changelog
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 "${SOURCE_SHA}" 2>/dev/null || echo "")
+          if [ -n "$PREV_TAG" ]; then
+            BODY=$(git log "${PREV_TAG}..${SOURCE_SHA}" --pretty=format:"- %s" --no-merges)
+            BODY="${BODY}
+
+          **Full commit log:** https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${TAG}"
+          else
+            BODY=$(git log "${SOURCE_SHA}" --pretty=format:"- %s" --no-merges)
+          fi
+          {
+            echo "log<<CHANGELOG_EOF"
+            echo "$BODY"
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ZIG_VERSION: ${{ needs.prepare.outputs.zig_version }}
+          CHANGELOG: ${{ steps.changelog.outputs.log }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## Changelog
+          ${CHANGELOG}
+
+          ## Zig compatibility
+          Built with and requires Zig \`${ZIG_VERSION}\`.
+
+          ## Prebuilt archives
+          Portable \`ReleaseSafe\` (\`-Dcpu=baseline\`) archives for Linux (x86_64, aarch64), macOS (aarch64), and Windows (x86_64), each containing \`bin/zzest\`, \`bin/zzest-node\`, \`bin/zzest-worker\`, sample \`scenarios/\`, \`LICENSE\`, and \`README.md\`.
+
+          ## Checksums
+          \`SHA256SUMS.txt\` lists SHA-256 digests for all release assets.
+          EOF
+          gh release create "${TAG}" \
+            --title "${TAG}" \
+            --notes-file release-notes.md \
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt
+
+      - name: Bump to post-release dev version
+        env:
+          FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+        run: |
+          set -euo pipefail
+          for f in common/build.zig.zon platform/build.zig.zon idl/build.zig.zon control/build.zig.zon worker/build.zig.zon; do
+            sed -i 's/\.version = "[^"]*"/.version = "'"${FULL_VERSION}-dev"'"/' "$f"
+          done
+          git add common/build.zig.zon platform/build.zig.zon idl/build.zig.zon control/build.zig.zon worker/build.zig.zon
+          git commit -m "chore: begin post-${{ needs.prepare.outputs.tag }} development"
+          git push
