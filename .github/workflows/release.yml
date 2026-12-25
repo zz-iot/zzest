@@ -292,6 +292,10 @@ jobs:
           sha256sum *.tar.gz *.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Record source commit
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Bump version in manifests
         env:
           FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
@@ -322,15 +326,16 @@ jobs:
         id: changelog
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD~1 2>/dev/null || echo "")
+          PREV_TAG=$(git describe --tags --abbrev=0 "${SOURCE_SHA}" 2>/dev/null || echo "")
           if [ -n "$PREV_TAG" ]; then
-            BODY=$(git log "${PREV_TAG}..HEAD~1" --pretty=format:"- %s" --no-merges)
+            BODY=$(git log "${PREV_TAG}..${SOURCE_SHA}" --pretty=format:"- %s" --no-merges)
             BODY="${BODY}
 
           **Full commit log:** https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${TAG}"
           else
-            BODY=$(git log HEAD~1 --pretty=format:"- %s" --no-merges)
+            BODY=$(git log "${SOURCE_SHA}" --pretty=format:"- %s" --no-merges)
           fi
           {
             echo "log<<CHANGELOG_EOF"

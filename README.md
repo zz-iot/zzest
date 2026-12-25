@@ -35,9 +35,9 @@ See [docs/zzest-v1-spec.md](docs/zzest-v1-spec.md) for the v1 specification.
 ./control/zig-out/bin/zzest validate scenarios/discovery-join.toml
 ./control/zig-out/bin/zzest plan scenarios/discovery-join.toml --set role.writers.count=16
 
-# Render a saved run report (text or json) or compare baseline vs candidate reports
-./control/zig-out/bin/zzest report ./run-out/report.zzrep --format text
-./control/zig-out/bin/zzest compare ./base/report.zzrep ./cand/report.zzrep --strict-compat
+# Render a saved run report (--text or --json) or compare baseline vs candidate bundles
+./control/zig-out/bin/zzest report ./run-out --text
+./control/zig-out/bin/zzest compare ./base ./cand --strict-compat
 ```
 
 ## Portable & Cross-Host Builds
@@ -59,11 +59,14 @@ When deploying binaries across heterogeneous hosts (for example, older x86_64 ma
 Start `zzest-node serve` on each participating host, then launch the scenario from the controller:
 
 ```bash
-# On each node host:
+# On host-a:
 ./zzest-node serve --label host-a --worker ./zzest-worker
+
+# On host-b:
+./zzest-node serve --label host-b --worker ./zzest-worker
 
 # On the controller host:
 ./zzest run scenarios/discovery-join.toml \
-  --targets host-a,host-b \
-  --out ./run-out
+  --node population=host-a --node arrival=host-b \
+  --artifact-dir ./run-out
 ```
