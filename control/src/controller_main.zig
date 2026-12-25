@@ -31,7 +31,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     const subcmd = args.next() orelse "--version";
     if (std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "version")) {
-        const line = try std.fmt.allocPrint(alloc, "zzest 0.1.0-m4 (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
+        const line = try std.fmt.allocPrint(alloc, "zzest {s} (stable zzdds={s}, zidl={s}, ipc=v{d}.{d})\n", .{
+            control_options.zzest_version,
             control_options.control_zzdds_pin,
             control_options.control_zidl_pin,
             common.frame.PROTOCOL_MAJOR,
