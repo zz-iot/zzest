@@ -1,4 +1,4 @@
-//! `zzest` controller CLI (build root #1, pinned to stable zzdds v0.4.2-zig.0.17.1).
+//! `zzest` controller CLI (build root #1, pinned to stable zzdds v0.4.3-zig.0.17.1).
 
 const std = @import("std");
 const zzdds = @import("zzdds");
