@@ -121,8 +121,8 @@ pub fn build(b: *std.Build) void {
 
     const build_opts = b.addOptions();
     build_opts.addOption([]const u8, "zzest_version", manifest.version);
-    build_opts.addOption([]const u8, "control_zzdds_pin", "v0.4.2-zig.0.17.1");
-    build_opts.addOption([]const u8, "control_zidl_pin", "v0.6.2-zig.0.17.1");
+    build_opts.addOption([]const u8, "control_zzdds_pin", "v0.4.3-zig.0.17.1");
+    build_opts.addOption([]const u8, "control_zidl_pin", "v0.6.4-zig.0.17.1");
     const build_opts_mod = build_opts.createModule();
 
     const shared_imports = &[_]std.Build.Module.Import{

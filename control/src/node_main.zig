@@ -1,4 +1,4 @@
-//! `zzest-node` binary (build root #1, pinned to stable zzdds v0.4.2-zig.0.17.1).
+//! `zzest-node` binary (build root #1, pinned to stable zzdds v0.4.3-zig.0.17.1).
 //!
 //! In M0, exposes node identity/version and local M0 execution; M2 adds the
 //! stable DDS management transport (`zzest.control.v1` topics).
