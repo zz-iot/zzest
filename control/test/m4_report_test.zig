@@ -300,7 +300,7 @@ test "M4 compareReports flags incompatible schema, plan, instrumentation, build 
     try std.testing.expectEqual(@as(usize, 0), c_ok.warnings.len);
 
     // Introduce multiple incompatibilities and a PARTIAL bundle warning.
-    cand.schema_version = 2;
+    cand.schema_version = 99;
     cand.histogram_subdivisions = 128;
     cand.event_buffer_bytes_per_worker = 4096;
     cand.probe_enabled = false;

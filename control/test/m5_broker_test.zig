@@ -307,3 +307,50 @@ test "M5: NodeArtifact v3 service resource roundtrip, report formatting, and com
     defer cmp.deinit();
     try testing.expect(!cmp.compatible);
 }
+
+test "M5: backward-compatible RunReportV1 CDR1 decode and TOML escaping" {
+    const alloc = testing.allocator;
+
+    // Encode a v1 RunReportV1 CDR1-LE blob and confirm decodeCdr1 upgrades it cleanly to v2.
+    var v1 = run_report.types.RunReportV1{
+        .schema_version = run_report.SCHEMA_VERSION_V1,
+        .histogram_scheme_version = 1,
+        .histogram_subdivisions = 256,
+        .candidate_domain_id = 77,
+        .repetitions = 1,
+        .execution_ok = true,
+        .topology_ok = true,
+        .measurement_valid = true,
+        .overall_pass = true,
+    };
+    @memcpy(v1.scenario_name.buf[0..10], "legacy-run");
+    v1.scenario_name.len = 10;
+    try v1.nodes.append(.{
+        .worker_count = 4,
+        .has_agent_cpu = true,
+        .agent_cpu_ns = 1234,
+    });
+
+    const v1_bytes = try run_report.encodeCdr1V1(alloc, &v1);
+    defer alloc.free(v1_bytes);
+
+    const upgraded = try run_report.decodeCdr1(alloc, v1_bytes);
+    defer alloc.destroy(upgraded);
+    try testing.expectEqual(run_report.SCHEMA_VERSION, upgraded.schema_version);
+    try testing.expectEqualStrings("legacy-run", upgraded.scenario_name.slice());
+    try testing.expectEqualStrings("spdp", upgraded.discovery_mode.slice());
+    try testing.expectEqual(@as(usize, 1), upgraded.nodes.len);
+    try testing.expectEqual(@as(u32, 0), upgraded.nodes.slice()[0].service_count);
+    try testing.expectEqual(@as(u64, 1234), upgraded.nodes.slice()[0].agent_cpu_ns);
+
+    // TOML escaping of special characters in domain_tag.
+    const toml_out = try lib.node_daemon.formatBrokerConfigToml(
+        alloc,
+        "tcp://127.0.0.1:7500",
+        42,
+        "tag\"with\\slash\nline\t",
+        64,
+    );
+    defer alloc.free(toml_out);
+    try testing.expect(std.mem.indexOf(u8, toml_out, "domain_tag = \"tag\\\"with\\\\slash\\nline\\t\"") != null);
+}

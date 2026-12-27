@@ -49,9 +49,23 @@ const ManagedService = struct {
     resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     peak_rss_bytes: ?u64 = null,
 
+    fn drainStderr(self: *ManagedService, io: std.Io) void {
+        if (self.child) |*ch| {
+            if (ch.child.stderr) |stderr_file| {
+                var sink: [512]u8 = undefined;
+                while (readStderrNonBlocking(io, stderr_file, &sink) > 0) {}
+            }
+        }
+    }
+
     fn terminateAndCleanup(self: *ManagedService, io: std.Io, alloc: std.mem.Allocator) void {
         if (self.child) |*ch| {
+            self.drainStderr(io);
             _ = ch.terminateBounded(io, 1_500, 1_000);
+            if (ch.child.stderr) |stderr_file| {
+                stderr_file.close(io);
+                ch.child.stderr = null;
+            }
             self.child = null;
         }
         if (self.config_path) |path| {
@@ -552,6 +566,7 @@ fn handleIncomingCommand(
                 // as a stale run / wrong controller / bad payload hash).
                 if (d.event_kind == .EVT_ACK_APPLIED) {
                     run.teardownWorkers(io, alloc);
+                    run.teardownServices(io, alloc);
                 }
                 try sendEvent(ep, io, cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
                 return false;
@@ -650,6 +665,7 @@ fn pollMgmtWhileBusy(
     const now_ns = common.clock.monotonicNs(io);
     if (now_ns >= run.reservation_deadline_ns) {
         run.teardownWorkers(io, alloc);
+        run.teardownServices(io, alloc);
         preempted.* = true;
         return error.LeaseExpired;
     }
@@ -664,6 +680,7 @@ fn pollMgmtWhileBusy(
                 continue;
             }
             run.teardownWorkers(io, alloc);
+            run.teardownServices(io, alloc);
             try sendEvent(ep, io, &mg_cmd, .EVT_ACK_APPLIED, .STATE_EXITED, "released", write_deadline);
             released.* = true;
             preempted.* = true;
@@ -673,6 +690,7 @@ fn pollMgmtWhileBusy(
         if (mg_cmd.kind == .CMD_CANCEL) {
             if (d.event_kind == .EVT_ACK_APPLIED) {
                 run.teardownWorkers(io, alloc);
+                run.teardownServices(io, alloc);
                 try sendEvent(ep, io, &mg_cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
                 preempted.* = true;
                 return error.Cancelled;
@@ -726,6 +744,7 @@ fn sampleResourcesInto(io: std.Io, run: *ActiveRun, is_start: bool) void {
         run.agent_peak_rss_bytes = if (run.agent_peak_rss_bytes) |prev| @max(prev, rss) else rss;
     }
     for (run.services) |*s| {
+        s.drainStderr(io);
         if (s.child) |*ch| {
             if (ch.osPid()) |pid| {
                 const ss = platform.resource.samplePid(io, pid, sample_ts);
@@ -774,7 +793,7 @@ fn executeWorkerPhase(
 
     switch (cmd.kind) {
         .CMD_LAUNCH => {
-            try launchLocalServices(io, alloc, cfg, run, np, deadline_ns);
+            try launchLocalServices(io, alloc, cfg, node_inc, run, np, deadline_ns);
             try launchLocalWorkers(io, alloc, ep, frame_buf, cfg, node_inc, run, np, deadline_ns, preempted, released);
             // Capture baseline CPU/RSS samples at run start (before state 1).
             sampleResourcesInto(io, run, true);
@@ -957,6 +976,7 @@ fn launchLocalServices(
     io: std.Io,
     alloc: std.mem.Allocator,
     cfg: ServeConfig,
+    node_inc: [16]u8,
     run: *ActiveRun,
     np: *const node_plan.NodePlan,
     deadline_ns: u64,
@@ -971,23 +991,24 @@ fn launchLocalServices(
     errdefer run.teardownServices(io, alloc);
 
     const run_id_hex = common.guid.formatHex(run.run_id);
+    const node_hex = common.guid.formatHex(node_inc);
     for (run.services, 0..) |*s, idx| {
-        const cfg_path = try std.fmt.allocPrint(alloc, "{s}zzest_broker_{s}_{d}.toml", .{
+        var nonce: [4]u8 = undefined;
+        io.random(&nonce);
+        const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+        const cfg_path = try std.fmt.allocPrint(alloc, "{s}zzest_broker_{s}_{s}_{s}_{d}.toml", .{
             if (comptime builtin.os.tag == .windows) "" else "/tmp/",
             run_id_hex[0..12],
+            node_hex[0..8],
+            nonce_hex,
             idx,
         });
         s.config_path = cfg_path;
 
-        const toml_text = try std.fmt.allocPrint(alloc, "listen = \"{s}\"\ndomain_id = {d}\ndomain_tag = \"{s}\"\nmax_clients = {d}\n", .{
-            s.plan_svc.listen,
-            np.candidate_domain_id,
-            s.plan_svc.domain_tag,
-            s.plan_svc.max_clients,
-        });
+        const toml_text = try formatBrokerConfigToml(alloc, s.plan_svc.listen, np.candidate_domain_id, s.plan_svc.domain_tag, s.plan_svc.max_clients);
         defer alloc.free(toml_text);
 
-        const f = try std.Io.Dir.cwd().createFile(io, cfg_path, .{ .truncate = true });
+        const f = try std.Io.Dir.cwd().createFile(io, cfg_path, .{ .exclusive = true });
         defer f.close(io);
         try f.writeStreamingAll(io, toml_text);
 
@@ -1005,6 +1026,41 @@ fn launchLocalServices(
         );
         try waitBrokerReady(io, &s.child.?, s.plan_svc.listen, ready_deadline);
     }
+}
+
+/// Formats a `zzdds-broker` TOML config file with properly escaped basic strings.
+pub fn formatBrokerConfigToml(
+    alloc: std.mem.Allocator,
+    listen: []const u8,
+    domain_id: u32,
+    domain_tag: []const u8,
+    max_clients: u32,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("listen = ");
+    try writeTomlEscapedString(w, listen);
+    try w.print("\ndomain_id = {d}\ndomain_tag = ", .{domain_id});
+    try writeTomlEscapedString(w, domain_tag);
+    try w.print("\nmax_clients = {d}\n", .{max_clients});
+    return out.toOwnedSlice();
+}
+
+fn writeTomlEscapedString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{@as(u16, ch)}),
+            else => try w.writeByte(ch),
+        }
+    }
+    try w.writeByte('"');
 }
 
 fn waitBrokerReady(

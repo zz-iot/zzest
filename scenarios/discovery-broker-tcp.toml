@@ -1,3 +1,6 @@
+# Same-host loopback example: `listen` uses 127.0.0.1 so `population` and `arrival`
+# run on the same host. For multi-host runs, replace 127.0.0.1 with the broker host's
+# reachable LAN IP address.
 schema_version = 1
 name = "discovery-broker-tcp"
 resource_files = ["discovery-broker-resources.toml"]

@@ -557,10 +557,13 @@ fn planDecoded(
 
     // Services (e.g. managed zzdds_broker)
     const raw_services = elements(s.services);
+    if (raw_services.len > 64) {
+        return failScenario(diag, scenario_input.source_name, decoded, error.BudgetExceeded, &.{"services"});
+    }
     const services = try a.alloc(ServicePlan, raw_services.len);
     for (raw_services, services, 0..) |svc, *out_svc, i| {
         const svk = try segment(a, decoded, &.{"services"}, svc.name, i);
-        if (!resources.isValidSimpleName(svc.name)) {
+        if (!resources.isValidSimpleName(svc.name) or svc.name.len > 64) {
             return failScenario(diag, scenario_input.source_name, decoded, error.InvalidName, &.{ "services", svk });
         }
         for (services[0..i]) |prev| {

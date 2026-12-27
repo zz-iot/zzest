@@ -16,7 +16,8 @@ const node_plan = @import("node_plan.zig");
 const reconcile = @import("reconcile.zig");
 
 pub const types = @import("zzest_report_gen").zzest_report;
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION_V1: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MAX_REPORT_STATES: usize = 1024;
 pub const MAX_REPORT_NODES: usize = 64;
 pub const MAX_REPORT_CDR_BYTES: usize = 1024 * 1024;
@@ -342,19 +343,111 @@ pub fn encodeCdr1(alloc: std.mem.Allocator, report: *const types.RunReport) ![]u
     return alloc.dupe(u8, w.bytes());
 }
 
+/// Encodes a legacy v1 `RunReportV1` as CDR1-LE bytes (used by backward-compatibility tests).
+pub fn encodeCdr1V1(alloc: std.mem.Allocator, report: *const types.RunReportV1) ![]u8 {
+    const buf = try alloc.alloc(u8, MAX_REPORT_CDR_BYTES);
+    defer alloc.free(buf);
+    var w = Cdr1Writer.initFixed(buf, .xcdr1, .little);
+    try w.writeEncapHeader();
+    try types.RunReportV1.serialize(&w, report.*);
+    return alloc.dupe(u8, w.bytes());
+}
+
 /// Decodes and validates a canonical `RunReport` from CDR1-LE bytes.
+/// Supports both v2 (`SCHEMA_VERSION`) and v1 (`SCHEMA_VERSION_V1`, upgraded in-place).
 pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport {
-    if (bytes.len == 0 or bytes.len > MAX_REPORT_CDR_BYTES) return error.InvalidReportSize;
+    if (bytes.len < 8 or bytes.len > MAX_REPORT_CDR_BYTES) return error.InvalidReportSize;
     const out = try alloc.create(types.RunReport);
     errdefer alloc.destroy(out);
     out.* = .{};
+
+    const raw_ver = std.mem.readInt(u32, bytes[4..8], .little);
     var r = try Cdr1Reader.init(bytes);
     var empty: [0]u8 = .{};
     var fba = std.heap.FixedBufferAllocator.init(&empty);
-    try types.RunReport.deserializeValidated(out, &r, fba.allocator());
-    if (r.pos != bytes.len) return error.TrailingBytes;
-    if (out.schema_version != SCHEMA_VERSION) return error.UnsupportedReportSchema;
-    return out;
+
+    if (raw_ver == SCHEMA_VERSION) {
+        try types.RunReport.deserializeValidated(out, &r, fba.allocator());
+        if (r.pos != bytes.len) return error.TrailingBytes;
+        if (out.schema_version != SCHEMA_VERSION) return error.UnsupportedReportSchema;
+        return out;
+    }
+    if (raw_ver == SCHEMA_VERSION_V1) {
+        const v1 = try alloc.create(types.RunReportV1);
+        defer alloc.destroy(v1);
+        v1.* = .{};
+        try types.RunReportV1.deserializeValidated(v1, &r, fba.allocator());
+        if (r.pos != bytes.len) return error.TrailingBytes;
+        if (v1.schema_version != SCHEMA_VERSION_V1) return error.UnsupportedReportSchema;
+        upgradeV1ToV2(out, v1);
+        return out;
+    }
+    return error.UnsupportedReportSchema;
+}
+
+fn upgradeV1ToV2(out: *types.RunReport, v1: *const types.RunReportV1) void {
+    out.* = .{
+        .schema_version = SCHEMA_VERSION,
+        .histogram_scheme = v1.histogram_scheme,
+        .histogram_scheme_version = v1.histogram_scheme_version,
+        .histogram_subdivisions = v1.histogram_subdivisions,
+        .run_id = v1.run_id,
+        .plan_hash = v1.plan_hash,
+        .scenario_name = v1.scenario_name,
+        .control_zzdds_pin = v1.control_zzdds_pin,
+        .control_zidl_pin = v1.control_zidl_pin,
+        .build_mode = v1.build_mode,
+        .discovery_mode = makeStr(32, "spdp"),
+        .event_buffer_bytes_per_worker = v1.event_buffer_bytes_per_worker,
+        .probe_enabled = v1.probe_enabled,
+        .dry_run = v1.dry_run,
+        .repetitions = v1.repetitions,
+        .candidate_domain_id = v1.candidate_domain_id,
+        .execution_ok = v1.execution_ok,
+        .topology_ok = v1.topology_ok,
+        .measurement_valid = v1.measurement_valid,
+        .threshold_configured = v1.threshold_configured,
+        .threshold_ok = v1.threshold_ok,
+        .overall_pass = v1.overall_pass,
+        .failure_class = v1.failure_class,
+        .workers_expected = v1.workers_expected,
+        .workers_reported = v1.workers_reported,
+        .dropped_events = v1.dropped_events,
+        .underflow_anomalies = v1.underflow_anomalies,
+        .probe_sent = v1.probe_sent,
+        .probe_received = v1.probe_received,
+        .probe_failed_workers = v1.probe_failed_workers,
+        .incumbent_guid_violations = v1.incumbent_guid_violations,
+        .states = v1.states,
+        .metrics = v1.metrics,
+    };
+    for (v1.nodes.slice()) |n| {
+        out.nodes.append(.{
+            .plan_node_label = n.plan_node_label,
+            .node_label = n.node_label,
+            .os_arch = n.os_arch,
+            .worker_version = n.worker_version,
+            .worker_build_mode = n.worker_build_mode,
+            .worker_binary_sha256 = n.worker_binary_sha256,
+            .worker_count = n.worker_count,
+            .has_agent_cpu = n.has_agent_cpu,
+            .agent_cpu_ns = n.agent_cpu_ns,
+            .has_agent_wall = n.has_agent_wall,
+            .agent_wall_ns = n.agent_wall_ns,
+            .has_agent_rss = n.has_agent_rss,
+            .agent_rss_bytes = n.agent_rss_bytes,
+            .has_agent_peak_rss = n.has_agent_peak_rss,
+            .agent_peak_rss_bytes = n.agent_peak_rss_bytes,
+            .peak_rss_semantics = n.peak_rss_semantics,
+            .has_workers_cpu = n.has_workers_cpu,
+            .workers_cpu_ns = n.workers_cpu_ns,
+            .has_workers_wall = n.has_workers_wall,
+            .workers_wall_ns = n.workers_wall_ns,
+            .has_workers_peak_rss = n.has_workers_peak_rss,
+            .workers_peak_rss_bytes = n.workers_peak_rss_bytes,
+            .service_count = 0,
+        }) catch {};
+    }
 }
 
 /// Loads `report.cdr1` and completeness state (`COMPLETE` marker) from a run bundle.
