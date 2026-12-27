@@ -1,0 +1,90 @@
+schema_version = 1
+
+[qos_library.Discovery.qos_profile.ReliableVolatile.datawriter_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+
+[qos_library.Discovery.qos_profile.ReliableVolatile.datareader_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+
+[qos_library.Discovery.qos_profile.ReliableVolatile.datawriter_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+
+[qos_library.Discovery.qos_profile.ReliableVolatile.datareader_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+
+[domain_library.Discovery.domain.Test]
+domain_id = 42
+
+[domain_library.Discovery.domain.Test.register_type.Probe]
+type_ref = "zzest_types::Probe"
+
+[domain_library.Discovery.domain.Test.topic.Announcement]
+register_type_ref = "Probe"
+
+# ── Broker-only applications (DISCOVERY_BROKER) ──
+[application_library.Broker.application.Writer.domain_participant.main]
+domain_ref = "Discovery::Test"
+
+[application_library.Broker.application.Writer.domain_participant.main.discovery]
+kind = "DISCOVERY_BROKER"
+
+[application_library.Broker.application.Writer.domain_participant.main.discovery.broker]
+addresses = ["service://broker-main"]
+startup = "BROKER_REQUIRE_READY"
+
+[application_library.Broker.application.Writer.domain_participant.main.publisher.pub.data_writer.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Broker.application.Writer.domain_participant.main.publisher.pub.data_writer.endpoint.datawriter_qos]
+base_name = "Discovery::ReliableVolatile"
+
+[application_library.Broker.application.Reader.domain_participant.main]
+domain_ref = "Discovery::Test"
+
+[application_library.Broker.application.Reader.domain_participant.main.discovery]
+kind = "DISCOVERY_BROKER"
+
+[application_library.Broker.application.Reader.domain_participant.main.discovery.broker]
+addresses = ["service://broker-main"]
+startup = "BROKER_REQUIRE_READY"
+
+[application_library.Broker.application.Reader.domain_participant.main.subscriber.sub.data_reader.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Broker.application.Reader.domain_participant.main.subscriber.sub.data_reader.endpoint.datareader_qos]
+base_name = "Discovery::ReliableVolatile"
+
+# ── Hybrid applications (SPDP + Broker enabled) ──
+[application_library.Hybrid.application.Writer.domain_participant.main]
+domain_ref = "Discovery::Test"
+
+[application_library.Hybrid.application.Writer.domain_participant.main.discovery]
+kind = "DISCOVERY_SPDP"
+
+[application_library.Hybrid.application.Writer.domain_participant.main.discovery.broker]
+enabled = true
+addresses = ["service://broker-main"]
+startup = "BROKER_REQUIRE_READY"
+
+[application_library.Hybrid.application.Writer.domain_participant.main.publisher.pub.data_writer.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Hybrid.application.Writer.domain_participant.main.publisher.pub.data_writer.endpoint.datawriter_qos]
+base_name = "Discovery::ReliableVolatile"
+
+[application_library.Hybrid.application.Reader.domain_participant.main]
+domain_ref = "Discovery::Test"
+
+[application_library.Hybrid.application.Reader.domain_participant.main.discovery]
+kind = "DISCOVERY_SPDP"
+
+[application_library.Hybrid.application.Reader.domain_participant.main.discovery.broker]
+enabled = true
+addresses = ["service://broker-main"]
+startup = "BROKER_REQUIRE_READY"
+
+[application_library.Hybrid.application.Reader.domain_participant.main.subscriber.sub.data_reader.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Hybrid.application.Reader.domain_participant.main.subscriber.sub.data_reader.endpoint.datareader_qos]
+base_name = "Discovery::ReliableVolatile"

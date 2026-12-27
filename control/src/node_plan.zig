@@ -12,6 +12,7 @@
 const std = @import("std");
 const common = @import("zzest_common");
 const planner = @import("planner.zig");
+const resources = @import("resources.zig");
 const ipc_codec = @import("ipc_codec.zig");
 const ipc = ipc_codec.types;
 
@@ -20,8 +21,20 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
-const PLAN_FORMAT_VERSION: u16 = 1;
-const ARTIFACT_FORMAT_VERSION: u16 = 2;
+const PLAN_FORMAT_VERSION: u16 = 2;
+const ARTIFACT_FORMAT_VERSION: u16 = 3;
+
+pub const ServiceKind = enum(u8) {
+    zzdds_broker = 1,
+};
+
+pub const NodeServicePlan = struct {
+    name: []const u8,
+    kind: ServiceKind,
+    listen: []const u8,
+    domain_tag: []const u8,
+    max_clients: u32,
+};
 
 pub const CompletionMode = enum(u8) {
     expected_graph_ready = 1,
@@ -45,6 +58,7 @@ pub const NodeProcessPlan = struct {
     transient_local: bool,
     history_depth: u32,
     topic_name: []const u8,
+    discovery: resources.ParticipantDiscovery = .{},
 };
 
 pub const NodeProcessAction = struct {
@@ -74,6 +88,7 @@ pub const NodePlan = struct {
     max_artifact_bytes_per_worker: u64,
     run_timeout_ms: u64,
     enable_probe: bool,
+    services: []const NodeServicePlan = &.{},
     processes: []const NodeProcessPlan,
     states: []const NodeStatePlan,
 
@@ -93,6 +108,18 @@ pub const NodePlan = struct {
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         errdefer arena.deinit();
         const a = arena.allocator();
+
+        var services: std.ArrayList(NodeServicePlan) = .empty;
+        for (plan.services) |svc| {
+            if (!std.mem.eql(u8, svc.node, plan_label)) continue;
+            try services.append(a, .{
+                .name = try a.dupe(u8, svc.name),
+                .kind = .zzdds_broker,
+                .listen = try a.dupe(u8, svc.listen),
+                .domain_tag = try a.dupe(u8, svc.domain_tag),
+                .max_clients = svc.max_clients,
+            });
+        }
 
         var procs: std.ArrayList(NodeProcessPlan) = .empty;
         for (plan.processes) |pp| {
@@ -134,6 +161,20 @@ pub const NodePlan = struct {
                 .transient_local = first.qos.durability == .TRANSIENT_LOCAL_DURABILITY_QOS,
                 .history_depth = @intCast(@max(first.qos.history_depth, 1)),
                 .topic_name = try a.dupe(u8, first.topic_name),
+                .discovery = .{
+                    .kind = pp.discovery.kind,
+                    .peer_discovery_enabled = pp.discovery.peer_discovery_enabled,
+                    .multicast_enabled = pp.discovery.multicast_enabled,
+                    .broker_enabled = pp.discovery.broker_enabled,
+                    .broker_address = try a.dupe(u8, pp.discovery.broker_address),
+                    .broker_view = pp.discovery.broker_view,
+                    .broker_startup = pp.discovery.broker_startup,
+                    .lease_duration_ms = pp.discovery.lease_duration_ms,
+                    .announcement_period_ms = pp.discovery.announcement_period_ms,
+                    .initial_burst_extra_count = pp.discovery.initial_burst_extra_count,
+                    .initial_burst_period_ms = pp.discovery.initial_burst_period_ms,
+                    .domain_tag = try a.dupe(u8, pp.discovery.domain_tag),
+                },
             });
         }
 
@@ -216,6 +257,7 @@ pub const NodePlan = struct {
             .max_artifact_bytes_per_worker = plan.limits.max_artifact_bytes_per_worker,
             .run_timeout_ms = @max(plan.run_timeout_ns / std.time.ns_per_ms, 5_000),
             .enable_probe = enable_probe,
+            .services = try services.toOwnedSlice(a),
             .processes = try procs.toOwnedSlice(a),
             .states = try states.toOwnedSlice(a),
         };
@@ -246,6 +288,27 @@ pub const NodePlan = struct {
             try buf.append(alloc, @intFromBool(p.transient_local));
             try writeInt(&buf, alloc, u32, p.history_depth);
             try writeStr(&buf, alloc, p.topic_name);
+            try buf.append(alloc, @intCast(@backingInt(p.discovery.kind)));
+            try writeOptBool(&buf, alloc, p.discovery.peer_discovery_enabled);
+            try writeOptBool(&buf, alloc, p.discovery.multicast_enabled);
+            try writeOptBool(&buf, alloc, p.discovery.broker_enabled);
+            try writeStr(&buf, alloc, p.discovery.broker_address);
+            try buf.append(alloc, @intCast(@backingInt(p.discovery.broker_view)));
+            try buf.append(alloc, @intCast(@backingInt(p.discovery.broker_startup)));
+            try writeInt(&buf, alloc, u32, p.discovery.lease_duration_ms);
+            try writeInt(&buf, alloc, u32, p.discovery.announcement_period_ms);
+            try writeOptU32(&buf, alloc, p.discovery.initial_burst_extra_count);
+            try writeInt(&buf, alloc, u32, p.discovery.initial_burst_period_ms);
+            try writeStr(&buf, alloc, p.discovery.domain_tag);
+        }
+
+        try writeInt(&buf, alloc, u32, @intCast(self.services.len));
+        for (self.services) |svc| {
+            try writeStr(&buf, alloc, svc.name);
+            try buf.append(alloc, @backingInt(svc.kind));
+            try writeStr(&buf, alloc, svc.listen);
+            try writeStr(&buf, alloc, svc.domain_tag);
+            try writeInt(&buf, alloc, u32, svc.max_clients);
         }
 
         try writeInt(&buf, alloc, u32, @intCast(self.states.len));
@@ -275,7 +338,7 @@ pub const NodePlan = struct {
         const magic = try r.readBytes(4);
         if (!std.mem.eql(u8, magic, &PLAN_MAGIC)) return error.InvalidPlanMagic;
         const ver = try r.readInt(u16);
-        if (ver != PLAN_FORMAT_VERSION) return error.UnsupportedPlanVersion;
+        if (ver != 1 and ver != PLAN_FORMAT_VERSION) return error.UnsupportedPlanVersion;
 
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         errdefer arena.deinit();
@@ -307,7 +370,70 @@ pub const NodePlan = struct {
             p.transient_local = try r.readBool();
             p.history_depth = try r.readInt(u32);
             p.topic_name = try a.dupe(u8, try r.readStr(128));
+            if (ver >= 2) {
+                const dk_raw = try r.readByte();
+                const dk: resources.schema.DiscoveryKind = switch (dk_raw) {
+                    0 => .DISCOVERY_SPDP,
+                    1 => .DISCOVERY_BROKER,
+                    else => return error.InvalidDiscoveryConfig,
+                };
+                const peer_disc = try r.readOptBool();
+                const mcast = try r.readOptBool();
+                const broker_en = try r.readOptBool();
+                const broker_addr = try a.dupe(u8, try r.readStr(256));
+                const bv_raw = try r.readByte();
+                const bv: resources.schema.BrokerViewPolicy = switch (bv_raw) {
+                    0 => .BROKER_VIEW_ALL,
+                    1 => .BROKER_VIEW_TOPIC_CANDIDATES,
+                    2 => .BROKER_VIEW_TOPIC_PARTITION_CANDIDATES,
+                    else => return error.InvalidDiscoveryConfig,
+                };
+                const bs_raw = try r.readByte();
+                const bs: resources.schema.BrokerStartupPolicy = switch (bs_raw) {
+                    0 => .BROKER_ALLOW_DEGRADED,
+                    1 => .BROKER_REQUIRE_READY,
+                    else => return error.InvalidDiscoveryConfig,
+                };
+                const lease_ms = try r.readInt(u32);
+                const ann_ms = try r.readInt(u32);
+                const burst_cnt = try r.readOptU32();
+                const burst_ms = try r.readInt(u32);
+                const tag = try a.dupe(u8, try r.readStr(128));
+                p.discovery = .{
+                    .kind = dk,
+                    .peer_discovery_enabled = peer_disc,
+                    .multicast_enabled = mcast,
+                    .broker_enabled = broker_en,
+                    .broker_address = broker_addr,
+                    .broker_view = bv,
+                    .broker_startup = bs,
+                    .lease_duration_ms = lease_ms,
+                    .announcement_period_ms = ann_ms,
+                    .initial_burst_extra_count = burst_cnt,
+                    .initial_burst_period_ms = burst_ms,
+                    .domain_tag = tag,
+                };
+            } else {
+                p.discovery = .{};
+            }
         }
+
+        const services: []NodeServicePlan = if (ver >= 2) blk: {
+            const svc_count = try r.readInt(u32);
+            if (svc_count > 64) return error.TooManyServices;
+            const svcs = try a.alloc(NodeServicePlan, svc_count);
+            for (svcs) |*svc| {
+                svc.name = try a.dupe(u8, try r.readStr(64));
+                svc.kind = switch (try r.readByte()) {
+                    1 => .zzdds_broker,
+                    else => return error.InvalidServiceKind,
+                };
+                svc.listen = try a.dupe(u8, try r.readStr(256));
+                svc.domain_tag = try a.dupe(u8, try r.readStr(128));
+                svc.max_clients = try r.readInt(u32);
+            }
+            break :blk svcs;
+        } else &.{};
 
         const state_count = try r.readInt(u32);
         if (state_count > 1024) return error.TooManyStates;
@@ -347,6 +473,7 @@ pub const NodePlan = struct {
             .max_artifact_bytes_per_worker = max_artifact_bytes_per_worker,
             .run_timeout_ms = run_timeout_ms,
             .enable_probe = enable_probe,
+            .services = services,
             .processes = procs,
             .states = states,
         };
@@ -411,6 +538,10 @@ pub const NodeArtifact = struct {
     node_agent_rss_bytes: ?u64 = null,
     node_agent_peak_rss_bytes: ?u64 = null,
     peak_rss_semantics: []const u8 = "unavailable",
+    service_count: u32 = 0,
+    services_cpu_ns: ?u64 = null,
+    services_wall_ns: ?u64 = null,
+    services_peak_rss_bytes: ?u64 = null,
     workers: []const WorkerArtifact,
 
     pub fn deinit(self: *NodeArtifact) void {
@@ -437,6 +568,10 @@ pub const NodeArtifact = struct {
         try writeOptU64(&buf, alloc, self.node_agent_rss_bytes);
         try writeOptU64(&buf, alloc, self.node_agent_peak_rss_bytes);
         try writeStr(&buf, alloc, self.peak_rss_semantics);
+        try writeInt(&buf, alloc, u32, self.service_count);
+        try writeOptU64(&buf, alloc, self.services_cpu_ns);
+        try writeOptU64(&buf, alloc, self.services_wall_ns);
+        try writeOptU64(&buf, alloc, self.services_peak_rss_bytes);
 
         try writeInt(&buf, alloc, u32, @intCast(self.workers.len));
         for (self.workers) |w| {
@@ -489,7 +624,7 @@ pub const NodeArtifact = struct {
         const magic = try r.readBytes(4);
         if (!std.mem.eql(u8, magic, &ARTIFACT_MAGIC)) return error.InvalidArtifactMagic;
         const ver = try r.readInt(u16);
-        if (ver != 1 and ver != ARTIFACT_FORMAT_VERSION) return error.UnsupportedArtifactVersion;
+        if (ver < 1 or ver > ARTIFACT_FORMAT_VERSION) return error.UnsupportedArtifactVersion;
 
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         errdefer arena.deinit();
@@ -513,6 +648,10 @@ pub const NodeArtifact = struct {
         const node_agent_rss_bytes = try r.readOptU64();
         const node_agent_peak_rss_bytes = try r.readOptU64();
         const peak_rss_semantics = try a.dupe(u8, try r.readStr(64));
+        const service_count: u32 = if (ver >= 3) try r.readInt(u32) else 0;
+        const services_cpu_ns: ?u64 = if (ver >= 3) try r.readOptU64() else null;
+        const services_wall_ns: ?u64 = if (ver >= 3) try r.readOptU64() else null;
+        const services_peak_rss_bytes: ?u64 = if (ver >= 3) try r.readOptU64() else null;
 
         const worker_count = try r.readInt(u32);
         if (worker_count > 4096) return error.TooManyWorkers;
@@ -598,6 +737,10 @@ pub const NodeArtifact = struct {
             .node_agent_rss_bytes = node_agent_rss_bytes,
             .node_agent_peak_rss_bytes = node_agent_peak_rss_bytes,
             .peak_rss_semantics = peak_rss_semantics,
+            .service_count = service_count,
+            .services_cpu_ns = services_cpu_ns,
+            .services_wall_ns = services_wall_ns,
+            .services_peak_rss_bytes = services_peak_rss_bytes,
             .workers = workers,
         };
     }
@@ -619,6 +762,24 @@ fn writeOptU64(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, v: ?u64) !void
     if (v) |val| {
         try buf.append(alloc, 1);
         try writeInt(buf, alloc, u64, val);
+    } else {
+        try buf.append(alloc, 0);
+    }
+}
+
+fn writeOptU32(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, v: ?u32) !void {
+    if (v) |val| {
+        try buf.append(alloc, 1);
+        try writeInt(buf, alloc, u32, val);
+    } else {
+        try buf.append(alloc, 0);
+    }
+}
+
+fn writeOptBool(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, v: ?bool) !void {
+    if (v) |val| {
+        try buf.append(alloc, 1);
+        try buf.append(alloc, @intFromBool(val));
     } else {
         try buf.append(alloc, 0);
     }
@@ -662,6 +823,20 @@ const Reader = struct {
     fn readOptU64(self: *Reader) !?u64 {
         if (try self.readBool()) {
             return try self.readInt(u64);
+        }
+        return null;
+    }
+
+    fn readOptU32(self: *Reader) !?u32 {
+        if (try self.readBool()) {
+            return try self.readInt(u32);
+        }
+        return null;
+    }
+
+    fn readOptBool(self: *Reader) !?bool {
+        if (try self.readBool()) {
+            return try self.readBool();
         }
         return null;
     }

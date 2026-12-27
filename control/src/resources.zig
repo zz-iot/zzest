@@ -9,7 +9,7 @@ const std = @import("std");
 const zzdds = @import("zzdds");
 const rt = @import("zidl_bindings");
 const generic = rt.authoring;
-const schema = @import("zzest_resources_gen");
+pub const schema = @import("zzest_resources_gen");
 const toml = zzdds.toml;
 const QP = zzdds.qos_profiles;
 
@@ -105,9 +105,44 @@ pub const Subscriber = struct {
     readers: []const Endpoint,
 };
 
+pub const ParticipantDiscovery = struct {
+    kind: schema.DiscoveryKind = .DISCOVERY_SPDP,
+    peer_discovery_enabled: ?bool = null,
+    multicast_enabled: ?bool = null,
+    broker_enabled: ?bool = null,
+    broker_address: []const u8 = "",
+    broker_view: schema.BrokerViewPolicy = .BROKER_VIEW_ALL,
+    broker_startup: schema.BrokerStartupPolicy = .BROKER_ALLOW_DEGRADED,
+    lease_duration_ms: u32 = 0,
+    announcement_period_ms: u32 = 0,
+    initial_burst_extra_count: ?u32 = null,
+    initial_burst_period_ms: u32 = 0,
+    domain_tag: []const u8 = "",
+
+    pub fn eql(a: ParticipantDiscovery, b: ParticipantDiscovery) bool {
+        return a.kind == b.kind and
+            a.peer_discovery_enabled == b.peer_discovery_enabled and
+            a.multicast_enabled == b.multicast_enabled and
+            a.broker_enabled == b.broker_enabled and
+            std.mem.eql(u8, a.broker_address, b.broker_address) and
+            a.broker_view == b.broker_view and
+            a.broker_startup == b.broker_startup and
+            a.lease_duration_ms == b.lease_duration_ms and
+            a.announcement_period_ms == b.announcement_period_ms and
+            a.initial_burst_extra_count == b.initial_burst_extra_count and
+            a.initial_burst_period_ms == b.initial_burst_period_ms and
+            std.mem.eql(u8, a.domain_tag, b.domain_tag);
+    }
+
+    pub fn isDefault(self: ParticipantDiscovery) bool {
+        return self.eql(.{});
+    }
+};
+
 pub const Participant = struct {
     name: []const u8,
     domain_ref: []const u8,
+    discovery: ParticipantDiscovery = .{},
     publishers: []const Publisher,
     subscribers: []const Subscriber,
 };
@@ -159,6 +194,7 @@ pub const ResolveError = std.mem.Allocator.Error || toml.Error || QP.InitError |
     UnknownReference,
     EmptyCatalog,
     InvalidEnum,
+    InvalidDiscoveryConfig,
 };
 
 const ParsedDoc = struct {
@@ -613,9 +649,58 @@ pub fn resolveInputs(
                     }
                     sortByName(Subscriber, subs);
 
+                    // Participant discovery & tuning config (M5).
+                    var disc = ParticipantDiscovery{};
+                    if (dp.discovery.kind) |k| disc.kind = k;
+                    disc.peer_discovery_enabled = dp.discovery.peer_discovery_enabled;
+                    disc.multicast_enabled = dp.discovery.multicast_enabled;
+                    disc.broker_enabled = dp.discovery.broker.enabled;
+                    if (dp.discovery.broker.view) |v| disc.broker_view = v;
+                    if (dp.discovery.broker.startup) |st| disc.broker_startup = st;
+                    if (dp.discovery.broker.addresses) |raw_addrs| {
+                        const addrs = elements(raw_addrs);
+                        if (addrs.len > 1) {
+                            return failDoc(diag, p, error.UnsupportedFeature, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "discovery", "broker", "addresses" });
+                        }
+                        if (addrs.len == 1) {
+                            const addr = std.mem.span(addrs[0]);
+                            if (addr.len == 0 or addr.len > 256 or
+                                (!std.mem.startsWith(u8, addr, "tcp://") and
+                                    !std.mem.startsWith(u8, addr, "udp://") and
+                                    !std.mem.startsWith(u8, addr, "service://")))
+                            {
+                                return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "discovery", "broker", "addresses" });
+                            }
+                            disc.broker_address = try a.dupe(u8, addr);
+                        }
+                    }
+                    if (dp.participant.lease_duration_ms) |v| {
+                        if (v == 0) return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "lease_duration_ms" });
+                        disc.lease_duration_ms = v;
+                    }
+                    if (dp.participant.announcement_period_ms) |v| {
+                        if (v == 0) return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "announcement_period_ms" });
+                        disc.announcement_period_ms = v;
+                    }
+                    disc.initial_burst_extra_count = dp.participant.initial_burst_extra_count;
+                    if (dp.participant.initial_burst_period_ms) |v| {
+                        if (v == 0) return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "initial_burst_period_ms" });
+                        disc.initial_burst_period_ms = v;
+                    }
+                    if (dp.participant.domain_tag) |tag| {
+                        if (tag.len > 128) return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "domain_tag" });
+                        disc.domain_tag = try a.dupe(u8, tag);
+                    }
+                    if (disc.kind == .DISCOVERY_BROKER or (disc.broker_enabled orelse false)) {
+                        if (disc.broker_address.len == 0) {
+                            return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "discovery", "broker", "addresses" });
+                        }
+                    }
+
                     out_dp.* = .{
                         .name = try a.dupe(u8, dp.name),
                         .domain_ref = try a.dupe(u8, dp.domain_ref),
+                        .discovery = disc,
                         .publishers = pubs,
                         .subscribers = subs,
                     };

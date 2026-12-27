@@ -87,6 +87,13 @@ module zzest_report {
         unsigned long long workers_wall_ns;
         boolean            has_workers_peak_rss;
         unsigned long long workers_peak_rss_bytes;
+        unsigned long      service_count;
+        boolean            has_services_cpu;
+        unsigned long long services_cpu_ns;
+        boolean            has_services_wall;
+        unsigned long long services_wall_ns;
+        boolean            has_services_peak_rss;
+        unsigned long long services_peak_rss_bytes;
     };
 
     typedef sequence<StateReport, 1024> StateReportSeq;
@@ -105,6 +112,7 @@ module zzest_report {
         string<64>         control_zzdds_pin;
         string<64>         control_zidl_pin;
         string<32>         build_mode;
+        string<32>         discovery_mode;
         unsigned long long event_buffer_bytes_per_worker;
         boolean            probe_enabled;
         boolean            dry_run;

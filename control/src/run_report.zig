@@ -76,6 +76,7 @@ pub fn buildRunReport(
         .control_zzdds_pin = makeStr(64, build_opts.control_zzdds_pin),
         .control_zidl_pin = makeStr(64, build_opts.control_zidl_pin),
         .build_mode = makeStr(32, @tagName(builtin.mode)),
+        .discovery_mode = makeStr(32, plan.discovery_mode),
         .event_buffer_bytes_per_worker = plan.event_buffer_bytes_per_worker,
         .probe_enabled = meta.probe_enabled,
         .dry_run = meta.dry_run,
@@ -283,6 +284,13 @@ pub fn buildRunReport(
             .workers_wall_ns = w_wall_max,
             .has_workers_peak_rss = has_w_peak,
             .workers_peak_rss_bytes = w_peak_sum,
+            .service_count = na.service_count,
+            .has_services_cpu = na.services_cpu_ns != null,
+            .services_cpu_ns = na.services_cpu_ns orelse 0,
+            .has_services_wall = na.services_wall_ns != null,
+            .services_wall_ns = na.services_wall_ns orelse 0,
+            .has_services_peak_rss = na.services_peak_rss_bytes != null,
+            .services_peak_rss_bytes = na.services_peak_rss_bytes orelse 0,
         });
     }
 
@@ -415,6 +423,9 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
     try w.writeAll("    \"build_mode\": ");
     try writeJsonStr(w, report.build_mode.slice());
     try w.writeAll(",\n");
+    try w.writeAll("    \"discovery_mode\": ");
+    try writeJsonStr(w, report.discovery_mode.slice());
+    try w.writeAll(",\n");
     try w.print("    \"event_buffer_bytes_per_worker\": \"{d}\",\n", .{report.event_buffer_bytes_per_worker});
     try w.print("    \"probe_enabled\": {},\n", .{report.probe_enabled});
     try w.print("    \"dry_run\": {},\n", .{report.dry_run});
@@ -539,6 +550,7 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
         try w.writeAll(",\n");
         try w.print("      \"worker_binary_sha256\": \"{s}\",\n", .{wsha});
         try w.print("      \"worker_count\": {d},\n", .{n.worker_count});
+        try w.print("      \"service_count\": {d},\n", .{n.service_count});
         try w.writeAll("      \"peak_rss_semantics\": ");
         try writeJsonStr(w, n.peak_rss_semantics.slice());
         try w.writeAll(",\n");
@@ -548,7 +560,10 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
         try writeOptU64StrField(w, "      ", "agent_peak_rss_bytes", n.has_agent_peak_rss, n.agent_peak_rss_bytes, true);
         try writeOptU64StrField(w, "      ", "workers_cpu_ns", n.has_workers_cpu, n.workers_cpu_ns, true);
         try writeOptU64StrField(w, "      ", "workers_wall_ns", n.has_workers_wall, n.workers_wall_ns, true);
-        try writeOptU64StrField(w, "      ", "workers_peak_rss_bytes", n.has_workers_peak_rss, n.workers_peak_rss_bytes, false);
+        try writeOptU64StrField(w, "      ", "workers_peak_rss_bytes", n.has_workers_peak_rss, n.workers_peak_rss_bytes, true);
+        try writeOptU64StrField(w, "      ", "services_cpu_ns", n.has_services_cpu, n.services_cpu_ns, true);
+        try writeOptU64StrField(w, "      ", "services_wall_ns", n.has_services_wall, n.services_wall_ns, true);
+        try writeOptU64StrField(w, "      ", "services_peak_rss_bytes", n.has_services_peak_rss, n.services_peak_rss_bytes, false);
         try w.writeAll("    }");
     }
     try w.writeAll("\n  ]\n}\n");
@@ -585,8 +600,9 @@ pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
         report.control_zidl_pin.slice(),
         report.build_mode.slice(),
     });
-    try w.print("run_config:             domain={d} reps={d} probe={} dry_run={} ev_buf={d}B\n", .{
+    try w.print("run_config:             domain={d} mode={s} reps={d} probe={} dry_run={} ev_buf={d}B\n", .{
         report.candidate_domain_id,
+        report.discovery_mode.slice(),
         report.repetitions,
         report.probe_enabled,
         report.dry_run,
@@ -709,6 +725,22 @@ pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
             try w.print(" peak_rss={d}B ({s})\n", .{ n.workers_peak_rss_bytes, n.peak_rss_semantics.slice() });
         } else {
             try w.writeAll(" peak_rss=unavailable\n");
+        }
+        if (n.service_count > 0) {
+            try w.print("    services({d}): ", .{n.service_count});
+            if (n.has_services_cpu and n.has_services_wall and n.services_wall_ns > 0) {
+                const pct = (@as(f64, @floatFromInt(n.services_cpu_ns)) / @as(f64, @floatFromInt(n.services_wall_ns))) * 100.0;
+                try w.print("cpu={d}ns ({d:.2}% of 1 CPU)", .{ n.services_cpu_ns, pct });
+            } else if (n.has_services_cpu) {
+                try w.print("cpu={d}ns", .{n.services_cpu_ns});
+            } else {
+                try w.writeAll("cpu=unavailable");
+            }
+            if (n.has_services_peak_rss) {
+                try w.print(" peak_rss={d}B ({s})\n", .{ n.services_peak_rss_bytes, n.peak_rss_semantics.slice() });
+            } else {
+                try w.writeAll(" peak_rss=unavailable\n");
+            }
         }
     }
 

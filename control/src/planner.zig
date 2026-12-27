@@ -90,6 +90,16 @@ pub const EntityPlan = struct {
     qos: QP.EndpointQos,
 };
 
+pub const ServicePlan = struct {
+    name: []const u8,
+    kind: schema.ServiceKind,
+    node: []const u8,
+    listen: []const u8,
+    domain_binding: []const u8,
+    domain_tag: []const u8,
+    max_clients: u32,
+};
+
 pub const ProcessPlan = struct {
     process_id: u32,
     application_instance_id: u32,
@@ -98,6 +108,7 @@ pub const ProcessPlan = struct {
     instance_index: u32,
     node: []const u8,
     application_ref: []const u8,
+    discovery: resources.ParticipantDiscovery = .{},
     participant_ids: []const u32,
     entities: []const EntityPlan,
 };
@@ -173,6 +184,8 @@ pub const ExecutionPlan = struct {
     resource_sample_period_ns: ?u64,
     distributions: []const schema.DistributionKind,
     domain_bindings: []const DomainBindingPlan,
+    services: []const ServicePlan = &.{},
+    discovery_mode: []const u8 = "spdp",
     roles: []const RolePlan,
     processes: []const ProcessPlan,
     states: []const StatePlan,
@@ -269,6 +282,7 @@ pub const Error = std.mem.Allocator.Error || resources.ResolveError || duration.
     MissingDuration,
     UnexpectedDuration,
     InvalidStateCompletion,
+    InvalidService,
     BudgetExceeded,
     ArithmeticOverflow,
 };
@@ -541,6 +555,54 @@ fn planDecoded(
         }
     }.lessThan);
 
+    // Services (e.g. managed zzdds_broker)
+    const raw_services = elements(s.services);
+    const services = try a.alloc(ServicePlan, raw_services.len);
+    for (raw_services, services, 0..) |svc, *out_svc, i| {
+        const svk = try segment(a, decoded, &.{"services"}, svc.name, i);
+        if (!resources.isValidSimpleName(svc.name)) {
+            return failScenario(diag, scenario_input.source_name, decoded, error.InvalidName, &.{ "services", svk });
+        }
+        for (services[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, svc.name)) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.DuplicateName, &.{ "services", svk });
+            }
+        }
+        if (!resources.isValidSimpleName(svc.node)) {
+            return failScenario(diag, scenario_input.source_name, decoded, error.InvalidName, &.{ "services", svk, "node" });
+        }
+        if (!hasDomainBinding(bindings, svc.domain_binding)) {
+            return failScenario(diag, scenario_input.source_name, decoded, error.MissingDomainBinding, &.{ "services", svk, "domain_binding" });
+        }
+        if (svc.listen.len == 0 or svc.listen.len > 256 or
+            (!std.mem.startsWith(u8, svc.listen, "tcp://") and !std.mem.startsWith(u8, svc.listen, "udp://")))
+        {
+            return failScenario(diag, scenario_input.source_name, decoded, error.InvalidService, &.{ "services", svk, "listen" });
+        }
+        const tag = svc.domain_tag orelse "";
+        if (tag.len > 128) {
+            return failScenario(diag, scenario_input.source_name, decoded, error.InvalidService, &.{ "services", svk, "domain_tag" });
+        }
+        const max_clients = svc.max_clients orelse 64;
+        if (max_clients == 0 or max_clients > 65535) {
+            return failScenario(diag, scenario_input.source_name, decoded, error.InvalidService, &.{ "services", svk, "max_clients" });
+        }
+        out_svc.* = .{
+            .name = try a.dupe(u8, svc.name),
+            .kind = svc.kind,
+            .node = try a.dupe(u8, svc.node),
+            .listen = try a.dupe(u8, svc.listen),
+            .domain_binding = try a.dupe(u8, svc.domain_binding),
+            .domain_tag = try a.dupe(u8, tag),
+            .max_clients = max_clients,
+        };
+    }
+    std.mem.sort(ServicePlan, services, {}, struct {
+        fn lessThan(_: void, lhs: ServicePlan, rhs: ServicePlan) bool {
+            return std.mem.order(u8, lhs.name, rhs.name) == .lt;
+        }
+    }.lessThan);
+
     // Roles
     const raw_roles = elements(s.roles);
     if (raw_roles.len == 0) {
@@ -700,6 +762,28 @@ fn planDecoded(
     for (roles) |r| {
         const app = catalog.findApplication(r.application_ref).?;
         const counts = countAppEntities(app);
+
+        // Resolve participant discovery config (including service://<name> broker address references).
+        var proc_disc: resources.ParticipantDiscovery = .{};
+        for (app.participants, 0..) |dp, dpi| {
+            var resolved_disc = dp.discovery;
+            if (std.mem.startsWith(u8, resolved_disc.broker_address, "service://")) {
+                const svc_name = resolved_disc.broker_address["service://".len..];
+                const svc = findService(services, svc_name) orelse {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.UnknownReference, &.{"services"});
+                };
+                resolved_disc.broker_address = svc.listen;
+                if (resolved_disc.domain_tag.len == 0 and svc.domain_tag.len > 0) {
+                    resolved_disc.domain_tag = svc.domain_tag;
+                }
+            }
+            if (dpi == 0) {
+                proc_disc = resolved_disc;
+            } else if (!proc_disc.eql(resolved_disc)) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{"roles"});
+            }
+        }
+
         for (0..r.count) |inst| {
             const p_ids = try a.alloc(u32, @intCast(counts.participants));
             const ents = try a.alloc(EntityPlan, @intCast(counts.writers + counts.readers));
@@ -755,6 +839,7 @@ fn planDecoded(
                 .instance_index = @intCast(inst),
                 .node = r.node,
                 .application_ref = r.application_ref,
+                .discovery = proc_disc,
                 .participant_ids = p_ids,
                 .entities = ents,
             };
@@ -1066,6 +1151,7 @@ fn planDecoded(
         alloc,
         a,
         roles,
+        services,
         processes,
         states,
         total_processes,
@@ -1089,6 +1175,8 @@ fn planDecoded(
     var scenario_sha256: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(scenario_input.bytes, &scenario_sha256, .{});
 
+    const discovery_mode = computeDiscoveryMode(processes);
+
     const plan_hash = computePlanHash(
         s.name,
         run_timeout_ns,
@@ -1098,6 +1186,7 @@ fn planDecoded(
         sample_period_ns,
         distributions,
         bindings,
+        services,
         roles,
         processes,
         states,
@@ -1120,6 +1209,8 @@ fn planDecoded(
         .resource_sample_period_ns = sample_period_ns,
         .distributions = distributions,
         .domain_bindings = bindings,
+        .services = services,
+        .discovery_mode = discovery_mode,
         .roles = roles,
         .processes = processes,
         .states = states,
@@ -1132,6 +1223,7 @@ fn computeAndCheckBudgets(
     scratch: std.mem.Allocator,
     a: std.mem.Allocator,
     roles: []const RolePlan,
+    services: []const ServicePlan,
     processes: []const ProcessPlan,
     states: []const StatePlan,
     total_processes: u32,
@@ -1165,6 +1257,16 @@ fn computeAndCheckBudgets(
             }
         }
         if (!found) try node_names.append(scratch, r.node);
+    }
+    for (services) |svc| {
+        var found = false;
+        for (node_names.items) |n| {
+            if (std.mem.eql(u8, n, svc.node)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) try node_names.append(scratch, svc.node);
     }
     std.mem.sort([]const u8, node_names.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
@@ -1317,6 +1419,7 @@ fn computePlanHash(
     resource_sample_period_ns: ?u64,
     distributions: []const schema.DistributionKind,
     bindings: []const DomainBindingPlan,
+    services: []const ServicePlan,
     roles: []const RolePlan,
     processes: []const ProcessPlan,
     states: []const StatePlan,
@@ -1362,6 +1465,19 @@ fn computePlanHash(
         hashInt(&h, @as(u64, p.participant_ids.len));
         for (p.participant_ids) |pid| hashInt(&h, pid);
         hashInt(&h, @as(u64, p.entities.len));
+        hashInt(&h, @as(u8, @intCast(@backingInt(p.discovery.kind))));
+        hashInt(&h, @as(u8, if (p.discovery.peer_discovery_enabled) |v| @as(u8, 1) + @intFromBool(v) else 0));
+        hashInt(&h, @as(u8, if (p.discovery.multicast_enabled) |v| @as(u8, 1) + @intFromBool(v) else 0));
+        hashInt(&h, @as(u8, if (p.discovery.broker_enabled) |v| @as(u8, 1) + @intFromBool(v) else 0));
+        hashStr(&h, p.discovery.broker_address);
+        hashInt(&h, @as(u8, @intCast(@backingInt(p.discovery.broker_view))));
+        hashInt(&h, @as(u8, @intCast(@backingInt(p.discovery.broker_startup))));
+        hashInt(&h, p.discovery.lease_duration_ms);
+        hashInt(&h, p.discovery.announcement_period_ms);
+        hashInt(&h, @as(u8, @intFromBool(p.discovery.initial_burst_extra_count != null)));
+        hashInt(&h, p.discovery.initial_burst_extra_count orelse 0);
+        hashInt(&h, p.discovery.initial_burst_period_ms);
+        hashStr(&h, p.discovery.domain_tag);
         for (p.entities) |e| {
             hashInt(&h, e.entity_id);
             hashInt(&h, @as(u8, @backingInt(e.role)));
@@ -1381,6 +1497,17 @@ fn computePlanHash(
             hashInt(&h, @as(u32, @bitCast(e.qos.max_samples_per_instance)));
             hashInt(&h, @as(u8, @backingInt(e.qos.data_representation)));
         }
+    }
+
+    hashInt(&h, @as(u64, services.len));
+    for (services) |svc| {
+        hashStr(&h, svc.name);
+        hashInt(&h, @as(u32, @backingInt(svc.kind)));
+        hashStr(&h, svc.node);
+        hashStr(&h, svc.listen);
+        hashStr(&h, svc.domain_binding);
+        hashStr(&h, svc.domain_tag);
+        hashInt(&h, svc.max_clients);
     }
 
     hashInt(&h, @as(u64, states.len));
@@ -1442,6 +1569,38 @@ fn readFileAlloc(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     }
     if (total != buf.len) return alloc.realloc(buf, total);
     return buf;
+}
+
+fn findService(services: []const ServicePlan, name: []const u8) ?ServicePlan {
+    for (services) |svc| {
+        if (std.mem.eql(u8, svc.name, name)) return svc;
+    }
+    return null;
+}
+
+fn processDiscoveryMode(d: resources.ParticipantDiscovery) []const u8 {
+    const is_tcp = std.mem.startsWith(u8, d.broker_address, "tcp://");
+    const is_udp = std.mem.startsWith(u8, d.broker_address, "udp://");
+    if (d.kind == .DISCOVERY_BROKER) {
+        if (is_tcp) return "broker-tcp";
+        if (is_udp) return "broker-udp";
+        return "broker";
+    }
+    if (d.broker_enabled orelse false) {
+        if (is_tcp) return "hybrid-tcp";
+        if (is_udp) return "hybrid-udp";
+        return "hybrid";
+    }
+    return "spdp";
+}
+
+fn computeDiscoveryMode(processes: []const ProcessPlan) []const u8 {
+    if (processes.len == 0) return "spdp";
+    const first = processDiscoveryMode(processes[0].discovery);
+    for (processes[1..]) |p| {
+        if (!std.mem.eql(u8, first, processDiscoveryMode(p.discovery))) return "mixed";
+    }
+    return first;
 }
 
 fn hasDomainBinding(bindings: []const DomainBindingPlan, domain_ref: []const u8) bool {
