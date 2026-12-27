@@ -151,6 +151,7 @@ const ActiveEndpoint = struct {
 
 const ActiveEntities = struct {
     alloc: std.mem.Allocator,
+    factory: zzdds.DomainParticipantFactory,
     dpf: DDS.DomainParticipantFactory,
     participants: []DDS.DomainParticipant,
     endpoints: []ActiveEndpoint,
@@ -171,7 +172,7 @@ const ActiveEntities = struct {
         }
         self.alloc.free(self.endpoints);
         self.alloc.free(self.participants);
-        _ = DDS.DomainParticipantFactory.delete_instance();
+        self.factory.deinit();
     }
 };
 
@@ -495,9 +496,10 @@ fn createCandidateEntities(
     const topic_name: [:0]const u8 = topic_buf[0..tlen :0];
     const hist_depth: i32 = if (cmd.history_depth == 0) 1 else @intCast(@min(cmd.history_depth, 1024));
 
-    const dpf = DDS.DomainParticipantFactory.get_instance();
-    if (dpf.ptr == zzdds.dcps.NIL_PTR) return error.FactoryInitFailed;
-    errdefer _ = DDS.DomainParticipantFactory.delete_instance();
+    var factory = try zzdds.createFactory();
+    errdefer factory.deinit();
+    const dpf = factory.toDDSFactory();
+    const zdpf = factory.toZZDDSFactory();
 
     const participants = try alloc.alloc(DDS.DomainParticipant, p_count);
     @memset(participants, std.mem.zeroes(DDS.DomainParticipant));
@@ -526,8 +528,83 @@ fn createCandidateEntities(
         alloc.free(participants);
     }
 
+    const broker_addr = cmd.broker_address.slice();
+    const domain_tag = cmd.domain_tag.slice();
+    const use_custom_cfg = cmd.discovery_kind != 0 or
+        cmd.has_peer_discovery or
+        cmd.has_multicast or
+        cmd.has_broker_enabled or
+        broker_addr.len > 0 or
+        cmd.broker_view != 0 or
+        cmd.broker_startup != 0 or
+        cmd.lease_duration_ms > 0 or
+        cmd.announcement_period_ms > 0 or
+        cmd.has_initial_burst_extra_count or
+        cmd.initial_burst_period_ms > 0 or
+        domain_tag.len > 0;
+
     for (0..p_count) |pi| {
-        const dp = dpf.create_participant(domain_id, .{}, null, 0);
+        const dp = if (use_custom_cfg) blk: {
+            var cfg: ZZDDS.DomainParticipantConfig = std.mem.zeroes(ZZDDS.DomainParticipantConfig);
+            _ = zdpf.get_default_participant_config(&cfg);
+            const orig_addrs = cfg.discovery.broker.addresses;
+            const orig_tag = cfg.domain.tag;
+            defer {
+                cfg.discovery.broker.addresses = orig_addrs;
+                cfg.domain.tag = orig_tag;
+                cfg.deinit(std.heap.c_allocator);
+            }
+
+            cfg.discovery.kind = switch (cmd.discovery_kind) {
+                0 => .DISCOVERY_SPDP,
+                1 => .DISCOVERY_BROKER,
+                else => return error.InvalidDiscoveryKind,
+            };
+            if (cmd.has_peer_discovery) cfg.discovery.peer_discovery_enabled = cmd.peer_discovery_enabled;
+            if (cmd.has_multicast) cfg.discovery.multicast_enabled = cmd.multicast_enabled;
+            if (cmd.has_broker_enabled) cfg.discovery.broker.enabled = cmd.broker_enabled;
+            cfg.discovery.broker.view = switch (cmd.broker_view) {
+                0 => .BROKER_VIEW_ALL,
+                1 => .BROKER_VIEW_TOPIC_CANDIDATES,
+                2 => .BROKER_VIEW_TOPIC_PARTITION_CANDIDATES,
+                else => return error.InvalidBrokerView,
+            };
+            cfg.discovery.broker.startup = switch (cmd.broker_startup) {
+                0 => .BROKER_ALLOW_DEGRADED,
+                1 => .BROKER_REQUIRE_READY,
+                else => return error.InvalidBrokerStartup,
+            };
+
+            var addr_zbuf: [257]u8 = undefined;
+            var addr_ptrs: [1][*:0]const u8 = undefined;
+            if (broker_addr.len > 0) {
+                if (broker_addr.len >= addr_zbuf.len) return error.BrokerAddressTooLong;
+                @memcpy(addr_zbuf[0..broker_addr.len], broker_addr);
+                addr_zbuf[broker_addr.len] = 0;
+                addr_ptrs[0] = @ptrCast(&addr_zbuf);
+                cfg.discovery.broker.addresses = .{
+                    ._maximum = 1,
+                    ._length = 1,
+                    ._buffer = @ptrCast(&addr_ptrs),
+                    ._release = false,
+                };
+            }
+
+            var tag_zbuf: [129]u8 = undefined;
+            if (domain_tag.len > 0) {
+                if (domain_tag.len >= tag_zbuf.len) return error.DomainTagTooLong;
+                @memcpy(tag_zbuf[0..domain_tag.len], domain_tag);
+                tag_zbuf[domain_tag.len] = 0;
+                cfg.domain.tag = @ptrCast(&tag_zbuf);
+            }
+
+            if (cmd.lease_duration_ms > 0) cfg.participant.lease_duration_ms = cmd.lease_duration_ms;
+            if (cmd.announcement_period_ms > 0) cfg.participant.announcement_period_ms = cmd.announcement_period_ms;
+            if (cmd.has_initial_burst_extra_count) cfg.participant.initial_burst_extra_count = cmd.initial_burst_extra_count;
+            if (cmd.initial_burst_period_ms > 0) cfg.participant.initial_burst_period_ms = cmd.initial_burst_period_ms;
+
+            break :blk zdpf.create_participant_ex(domain_id, .{}, null, 0, cfg);
+        } else dpf.create_participant(domain_id, .{}, null, 0);
         if (dp.ptr == zzdds.dcps.NIL_PTR) return error.CreateParticipantFailed;
         participants[pi] = dp;
 
@@ -641,6 +718,7 @@ fn createCandidateEntities(
 
     return .{
         .alloc = alloc,
+        .factory = factory,
         .dpf = dpf,
         .participants = participants,
         .endpoints = endpoints,

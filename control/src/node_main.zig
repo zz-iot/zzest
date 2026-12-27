@@ -45,6 +45,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, subcmd, "serve")) {
         var label: ?[]const u8 = null;
         var worker_bin: ?[]const u8 = null;
+        var broker_bin: ?[]const u8 = null;
         var worker_version: []const u8 = "zzdds-candidate";
         var mgmt_domain: u32 = mgmt_dds.DEFAULT_MGMT_DOMAIN_ID;
         var dry_run = false;
@@ -56,6 +57,8 @@ pub fn main(init: std.process.Init) !u8 {
                 label = args.next() orelse return error.MissingArgument;
             } else if (std.mem.eql(u8, arg, "--worker")) {
                 worker_bin = args.next() orelse return error.MissingArgument;
+            } else if (std.mem.eql(u8, arg, "--broker")) {
+                broker_bin = args.next() orelse return error.MissingArgument;
             } else if (std.mem.eql(u8, arg, "--worker-version")) {
                 worker_version = args.next() orelse return error.MissingArgument;
             } else if (std.mem.eql(u8, arg, "--mgmt-domain")) {
@@ -75,17 +78,18 @@ pub fn main(init: std.process.Init) !u8 {
         }
 
         const lbl = label orelse {
-            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--mgmt-domain <id>] [--once]\n", .{});
+            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--broker <path>] [--mgmt-domain <id>] [--once]\n", .{});
             return 2;
         };
         const bin = worker_bin orelse {
-            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--mgmt-domain <id>] [--once]\n", .{});
+            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--broker <path>] [--mgmt-domain <id>] [--once]\n", .{});
             return 2;
         };
 
         try node_daemon.serve(io, alloc, .{
             .node_label = lbl,
             .worker_bin = bin,
+            .broker_bin = broker_bin,
             .worker_version = worker_version,
             .mgmt_domain_id = mgmt_domain,
             .dry_run = dry_run,

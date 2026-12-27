@@ -173,6 +173,7 @@ fn executeSingleRepetition(
                 if (!std.mem.eql(u8, adv_label, want_label)) continue;
                 if (alreadyAdmittedPlanLabel(admitted[0..admitted_count], nb.node)) continue;
                 if (alreadyAdmittedIncarnation(admitted[0..admitted_count], status_sample.node_incarnation.value)) continue;
+                if (!opts.dry_run and nodeNeedsBroker(plan, nb.node) and (status_sample.capabilities_mask & node_daemon.CAP_BROKER_EXEC) == 0) continue;
 
                 admitted[admitted_count] = .{
                     .plan_label = nb.node,
@@ -741,6 +742,13 @@ fn releaseAllNodes(
         .domain_id = 0,
         .timeout_ns = 2 * std.time.ns_per_s,
     }, next_cmd_id) catch {};
+}
+
+fn nodeNeedsBroker(plan: *const planner.ExecutionPlan, plan_label: []const u8) bool {
+    for (plan.services) |svc| {
+        if (std.mem.eql(u8, svc.node, plan_label)) return true;
+    }
+    return false;
 }
 
 fn resolveTargetLabel(plan_label: []const u8, bindings: []const NodeBinding) []const u8 {
