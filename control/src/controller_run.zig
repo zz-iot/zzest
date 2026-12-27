@@ -744,7 +744,7 @@ fn releaseAllNodes(
     }, next_cmd_id) catch {};
 }
 
-fn nodeNeedsBroker(plan: *const planner.ExecutionPlan, plan_label: []const u8) bool {
+pub fn nodeNeedsBroker(plan: *const planner.ExecutionPlan, plan_label: []const u8) bool {
     for (plan.services) |svc| {
         if (std.mem.eql(u8, svc.node, plan_label)) return true;
     }
