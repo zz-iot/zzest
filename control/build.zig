@@ -259,6 +259,15 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const node_daemon_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/node_daemon.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = shared_imports,
+        }),
+    });
     const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, M2 protocol/management, M3 discovery, M4 report, and M5 broker tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
@@ -267,6 +276,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(m3_tests).step);
     test_step.dependOn(&b.addRunArtifact(m4_tests).step);
     test_step.dependOn(&b.addRunArtifact(m5_tests).step);
+    test_step.dependOn(&b.addRunArtifact(node_daemon_tests).step);
 
     const m0_tests_llvm = b.addTest(.{
         .name = "zzest-control-m0-tests",
@@ -366,6 +376,17 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const node_daemon_tests_llvm = b.addTest(.{
+        .name = "zzest-control-node-daemon-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/node_daemon.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = shared_imports,
+        }),
+    });
     const emit_llvm_step = b.step("emit-tests-llvm", "Install LLVM-compiled test binaries for coverage");
     emit_llvm_step.dependOn(&b.addInstallArtifact(m0_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
@@ -386,6 +407,9 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(m5_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+    emit_llvm_step.dependOn(&b.addInstallArtifact(node_daemon_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
 }

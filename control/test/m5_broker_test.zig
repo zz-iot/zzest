@@ -354,3 +354,306 @@ test "M5: backward-compatible RunReportV1 CDR1 decode and TOML escaping" {
     defer alloc.free(toml_out);
     try testing.expect(std.mem.indexOf(u8, toml_out, "domain_tag = \"tag\\\"with\\\\slash\\nline\\t\"") != null);
 }
+
+test "M5: discovery_mode variants (broker-udp, hybrid-tcp, hybrid-udp, mixed), opt-bool NodePlan, and nodeNeedsBroker" {
+    const alloc = testing.allocator;
+    var diag: planner.Diagnostic = .{};
+
+    // Hybrid TCP with explicit peer_discovery_enabled, multicast_enabled, broker.enabled
+    const hybrid_res =
+        \\schema_version = 1
+        \\[domain_library.D.domain.T]
+        \\domain_id = 10
+        \\[domain_library.D.domain.T.register_type.Probe]
+        \\type_ref = "zzest_types::Probe"
+        \\[domain_library.D.domain.T.topic.A]
+        \\register_type_ref = "Probe"
+        \\[application_library.App.application.W.domain_participant.p]
+        \\domain_ref = "D::T"
+        \\[application_library.App.application.W.domain_participant.p.discovery]
+        \\kind = "DISCOVERY_SPDP"
+        \\peer_discovery_enabled = true
+        \\multicast_enabled = false
+        \\[application_library.App.application.W.domain_participant.p.discovery.broker]
+        \\enabled = true
+        \\addresses = ["tcp://127.0.0.1:7520"]
+        \\[application_library.App.application.W.domain_participant.p.publisher.pub.data_writer.dw]
+        \\topic_ref = "A"
+        \\[application_library.App.application.R.domain_participant.p]
+        \\domain_ref = "D::T"
+        \\[application_library.App.application.R.domain_participant.p.discovery]
+        \\kind = "DISCOVERY_SPDP"
+        \\peer_discovery_enabled = true
+        \\multicast_enabled = true
+        \\[application_library.App.application.R.domain_participant.p.discovery.broker]
+        \\enabled = true
+        \\addresses = ["udp://127.0.0.1:7521"]
+        \\[application_library.App.application.R.domain_participant.p.subscriber.sub.data_reader.dr]
+        \\topic_ref = "A"
+    ;
+
+    const mixed_scen =
+        \\schema_version = 1
+        \\name = "mixed-mode"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["establish"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."D::T"]
+        \\allocation = "reserved_per_run"
+        \\[services.broker-main]
+        \\kind = "zzdds_broker"
+        \\node = "broker_host"
+        \\listen = "udp://127.0.0.1:7521"
+        \\domain_binding = "D::T"
+        \\[roles.writers]
+        \\application_ref = "App::W"
+        \\count = 1
+        \\node = "node_a"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[roles.readers]
+        \\application_ref = "App::R"
+        \\count = 1
+        \\node = "node_a"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.establish]
+        \\members = ["writers", "readers"]
+        \\entry = [{ operation = "create_and_enable", roles = ["writers", "readers"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "10s"
+    ;
+
+    var plan_mixed = try planner.planFromMemory(
+        alloc,
+        .{ .source_name = "mixed.toml", .bytes = mixed_scen },
+        &.{.{ .source_name = "res.toml", .bytes = hybrid_res }},
+        .{},
+        &diag,
+    );
+    defer plan_mixed.deinit();
+    try testing.expectEqualStrings("mixed", plan_mixed.discovery_mode);
+    try testing.expect(lib.controller_run.nodeNeedsBroker(&plan_mixed, "broker_host"));
+    try testing.expect(!lib.controller_run.nodeNeedsBroker(&plan_mixed, "node_a"));
+
+    // NodePlan roundtrip exercises writeOptBool/readOptBool with non-null bools.
+    var np = try node_plan.NodePlan.fromExecutionPlan(alloc, &plan_mixed, "node_a", 77, false);
+    defer np.deinit();
+    const enc = try np.encode(alloc);
+    defer alloc.free(enc);
+    var dec = try node_plan.NodePlan.decode(alloc, enc);
+    defer dec.deinit();
+    try testing.expectEqual(@as(?bool, true), dec.processes[0].discovery.broker_enabled);
+    try testing.expectEqual(@as(?bool, true), dec.processes[0].discovery.peer_discovery_enabled);
+    try testing.expectEqual(@as(?bool, true), dec.processes[0].discovery.multicast_enabled);
+    try testing.expectEqual(@as(?bool, false), dec.processes[1].discovery.multicast_enabled);
+
+    // broker-udp mode
+    const udp_res =
+        \\schema_version = 1
+        \\[domain_library.D.domain.T]
+        \\domain_id = 10
+        \\[domain_library.D.domain.T.register_type.Probe]
+        \\type_ref = "zzest_types::Probe"
+        \\[domain_library.D.domain.T.topic.A]
+        \\register_type_ref = "Probe"
+        \\[application_library.App.application.W.domain_participant.p]
+        \\domain_ref = "D::T"
+        \\[application_library.App.application.W.domain_participant.p.discovery]
+        \\kind = "DISCOVERY_BROKER"
+        \\[application_library.App.application.W.domain_participant.p.discovery.broker]
+        \\addresses = ["service://broker-main"]
+        \\[application_library.App.application.W.domain_participant.p.publisher.pub.data_writer.dw]
+        \\topic_ref = "A"
+    ;
+    const single_role_scen =
+        \\schema_version = 1
+        \\name = "udp-mode"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["establish"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."D::T"]
+        \\allocation = "reserved_per_run"
+        \\[services.broker-main]
+        \\kind = "zzdds_broker"
+        \\node = "node_a"
+        \\listen = "udp://127.0.0.1:7521"
+        \\domain_binding = "D::T"
+        \\[roles.writers]
+        \\application_ref = "App::W"
+        \\count = 1
+        \\node = "node_a"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.establish]
+        \\members = ["writers"]
+        \\entry = [{ operation = "create_and_enable", roles = ["writers"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "10s"
+    ;
+    var plan_udp = try planner.planFromMemory(
+        alloc,
+        .{ .source_name = "udp.toml", .bytes = single_role_scen },
+        &.{.{ .source_name = "res.toml", .bytes = udp_res }},
+        .{},
+        &diag,
+    );
+    defer plan_udp.deinit();
+    try testing.expectEqualStrings("broker-udp", plan_udp.discovery_mode);
+}
+
+test "M5: resources and planner reject invalid discovery and service edge cases" {
+    const alloc = testing.allocator;
+
+    // ParticipantDiscovery.eql & isDefault
+    const d0 = resources.ParticipantDiscovery{};
+    try testing.expect(d0.isDefault());
+    const d1 = resources.ParticipantDiscovery{ .kind = .DISCOVERY_BROKER };
+    try testing.expect(!d1.isDefault());
+    try testing.expect(!d0.eql(d1));
+
+    const base_res =
+        \\schema_version = 1
+        \\[domain_library.D.domain.T]
+        \\domain_id = 10
+        \\[domain_library.D.domain.T.register_type.Probe]
+        \\type_ref = "zzest_types::Probe"
+        \\[domain_library.D.domain.T.topic.A]
+        \\register_type_ref = "Probe"
+        \\[application_library.App.application.W.domain_participant.p]
+        \\domain_ref = "D::T"
+        \\[application_library.App.application.W.domain_participant.p.publisher.pub.data_writer.dw]
+        \\topic_ref = "A"
+    ;
+
+    const long_tag: [129]u8 = @splat('x');
+    const long_svc_name: [65]u8 = @splat('a');
+    const bad_res_cases = [_]struct { extra: []const u8, err: anyerror }{
+        .{
+            .extra = "\n[application_library.App.application.W.domain_participant.p.discovery.broker]\naddresses = [\"tcp://127.0.0.1:7500\", \"tcp://127.0.0.1:7501\"]\n",
+            .err = error.UnsupportedFeature,
+        },
+        .{
+            .extra = "\n[application_library.App.application.W.domain_participant.p.discovery.broker]\naddresses = [\"http://127.0.0.1:7500\"]\n",
+            .err = error.InvalidDiscoveryConfig,
+        },
+        .{
+            .extra = "\n[application_library.App.application.W.domain_participant.p.participant]\nlease_duration_ms = 0\n",
+            .err = error.InvalidDiscoveryConfig,
+        },
+        .{
+            .extra = "\n[application_library.App.application.W.domain_participant.p.participant]\nannouncement_period_ms = 0\n",
+            .err = error.InvalidDiscoveryConfig,
+        },
+        .{
+            .extra = "\n[application_library.App.application.W.domain_participant.p.participant]\ninitial_burst_period_ms = 0\n",
+            .err = error.InvalidDiscoveryConfig,
+        },
+        .{
+            .extra = "\n[application_library.App.application.W.domain_participant.p.participant]\ndomain_tag = \"" ++ long_tag ++ "\"\n",
+            .err = error.InvalidDiscoveryConfig,
+        },
+    };
+    for (bad_res_cases) |tc| {
+        const doc = try std.mem.concat(alloc, u8, &.{ base_res, tc.extra });
+        defer alloc.free(doc);
+        var rdiag: resources.Diagnostic = .{};
+        try testing.expectError(
+            tc.err,
+            resources.resolveInputs(alloc, &.{.{ .source_name = "bad.toml", .bytes = doc }}, .{}, &rdiag),
+        );
+    }
+
+    const base_scen_head =
+        \\schema_version = 1
+        \\name = "bad-svc"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["establish"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."D::T"]
+        \\allocation = "reserved_per_run"
+    ;
+    const base_scen_tail =
+        \\[roles.writers]
+        \\application_ref = "App::W"
+        \\count = 1
+        \\node = "node_a"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.establish]
+        \\members = ["writers"]
+        \\entry = [{ operation = "create_and_enable", roles = ["writers"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "10s"
+    ;
+
+    const bad_svc_cases = [_]struct { svc_block: []const u8, err: anyerror }{
+        .{
+            .svc_block = "\n[services." ++ long_svc_name ++ "]\nkind = \"zzdds_broker\"\nnode = \"n1\"\nlisten = \"tcp://127.0.0.1:7500\"\ndomain_binding = \"D::T\"\n",
+            .err = error.InvalidName,
+        },
+        .{
+            .svc_block = "\n[services.b1]\nkind = \"zzdds_broker\"\nnode = \"bad node!\"\nlisten = \"tcp://127.0.0.1:7500\"\ndomain_binding = \"D::T\"\n",
+            .err = error.InvalidName,
+        },
+        .{
+            .svc_block = "\n[services.b1]\nkind = \"zzdds_broker\"\nnode = \"n1\"\nlisten = \"tcp://127.0.0.1:7500\"\ndomain_binding = \"D::Missing\"\n",
+            .err = error.MissingDomainBinding,
+        },
+        .{
+            .svc_block = "\n[services.b1]\nkind = \"zzdds_broker\"\nnode = \"n1\"\nlisten = \"http://127.0.0.1:7500\"\ndomain_binding = \"D::T\"\n",
+            .err = error.InvalidService,
+        },
+        .{
+            .svc_block = "\n[services.b1]\nkind = \"zzdds_broker\"\nnode = \"n1\"\nlisten = \"tcp://127.0.0.1:7500\"\ndomain_binding = \"D::T\"\ndomain_tag = \"" ++ long_tag ++ "\"\n",
+            .err = error.InvalidService,
+        },
+        .{
+            .svc_block = "\n[services.b1]\nkind = \"zzdds_broker\"\nnode = \"n1\"\nlisten = \"tcp://127.0.0.1:7500\"\ndomain_binding = \"D::T\"\nmax_clients = 0\n",
+            .err = error.InvalidService,
+        },
+        .{
+            .svc_block = "\n[services.b1]\nkind = \"zzdds_broker\"\nnode = \"n1\"\nlisten = \"tcp://127.0.0.1:7500\"\ndomain_binding = \"D::T\"\nmax_clients = 70000\n",
+            .err = error.InvalidService,
+        },
+    };
+    for (bad_svc_cases) |tc| {
+        const doc = try std.mem.concat(alloc, u8, &.{ base_scen_head, tc.svc_block, "\n", base_scen_tail });
+        defer alloc.free(doc);
+        var pdiag: planner.Diagnostic = .{};
+        try testing.expectError(
+            tc.err,
+            planner.planFromMemory(
+                alloc,
+                .{ .source_name = "bad_svc.toml", .bytes = doc },
+                &.{.{ .source_name = "res.toml", .bytes = base_res }},
+                .{},
+                &pdiag,
+            ),
+        );
+    }
+}
