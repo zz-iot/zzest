@@ -287,7 +287,7 @@ test "M8: planner rejects invalid kill_worker and service_ops lifecycles" {
     try std.testing.expectEqual(@as(usize, 1), p_ok.states[1].service_ops.len);
 }
 
-test "M8: reconcileRun validates survivor unmatch after kill_worker and catches incomplete departure" {
+test "M8: reconcileRun validates survivor unmatch after kill_worker and catches incomplete departure and regressions" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -296,18 +296,19 @@ test "M8: reconcileRun validates survivor unmatch after kill_worker and catches 
     defer plan.deinit();
 
     var surv_proc = plan.processes[0];
+    var doom_proc = plan.processes[0];
     for (plan.processes) |pp| {
-        if (std.mem.eql(u8, pp.role_name, "survivors")) {
-            surv_proc = pp;
-            break;
-        }
+        if (std.mem.eql(u8, pp.role_name, "survivors")) surv_proc = pp;
+        if (std.mem.eql(u8, pp.role_name, "doomed")) doom_proc = pp;
     }
     const surv_ent = surv_proc.entities[0];
+    const doom_ent = doom_proc.entities[0];
     const surv_p_guid: [16]u8 = @splat(0x11);
     const surv_e_guid: [16]u8 = @splat(0x22);
-    const killed_e_guid: [16]u8 = @splat(0x99);
+    const doom_p_guid: [16]u8 = @splat(0x88);
+    const doom_e_guid: [16]u8 = @splat(0x99);
 
-    const ents = [_]node_plan.EntityRecord{.{
+    const surv_ents = [_]node_plan.EntityRecord{.{
         .entity_id = surv_ent.entity_id,
         .generation = 1,
         .role = .writer,
@@ -315,16 +316,44 @@ test "M8: reconcileRun validates survivor unmatch after kill_worker and catches 
         .endpoint_guid = surv_e_guid,
         .topic_name = surv_ent.topic_name,
     }};
+    const doom_ents = [_]node_plan.EntityRecord{.{
+        .entity_id = doom_ent.entity_id,
+        .generation = 1,
+        .role = .reader,
+        .participant_guid = doom_p_guid,
+        .endpoint_guid = doom_e_guid,
+        .topic_name = doom_ent.topic_name,
+    }};
+
+    // Pre-kill snapshot from doomed worker (epoch 1 only).
+    const doom_events = [_]node_plan.EventEntry{
+        .{ .event_id = 1, .state_id = 1, .occurrence_epoch = 1, .entity_id = doom_ent.entity_id, .generation = 1, .kind = .EVT_ENTITY_CREATED, .local_monotonic_ns = 100, .peer_guid = @splat(0), .peer_guid_known = false },
+        .{ .event_id = 2, .state_id = 1, .occurrence_epoch = 1, .entity_id = doom_ent.entity_id, .generation = 1, .kind = .EVT_MATCHED, .local_monotonic_ns = 200, .peer_guid = surv_e_guid, .peer_guid_known = true },
+    };
 
     // Happy path: survivor matches doomed peer in epoch 1, unmatches in epoch 2.
     const good_events = [_]node_plan.EventEntry{
         .{ .event_id = 1, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_ENTITY_CREATED, .local_monotonic_ns = 100, .peer_guid = @splat(0), .peer_guid_known = false },
-        .{ .event_id = 2, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_MATCHED, .local_monotonic_ns = 200, .peer_guid = killed_e_guid, .peer_guid_known = true },
-        .{ .event_id = 3, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_RELIABLE_READY, .local_monotonic_ns = 250, .peer_guid = killed_e_guid, .peer_guid_known = true },
-        .{ .event_id = 4, .state_id = 2, .occurrence_epoch = 2, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_RELIABLE_NOT_READY, .local_monotonic_ns = 2200, .peer_guid = killed_e_guid, .peer_guid_known = true },
-        .{ .event_id = 5, .state_id = 2, .occurrence_epoch = 2, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 2250, .peer_guid = killed_e_guid, .peer_guid_known = true },
+        .{ .event_id = 2, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_MATCHED, .local_monotonic_ns = 200, .peer_guid = doom_e_guid, .peer_guid_known = true },
+        .{ .event_id = 3, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_RELIABLE_READY, .local_monotonic_ns = 250, .peer_guid = doom_e_guid, .peer_guid_known = true },
+        .{ .event_id = 4, .state_id = 2, .occurrence_epoch = 2, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_RELIABLE_NOT_READY, .local_monotonic_ns = 2200, .peer_guid = doom_e_guid, .peer_guid_known = true },
+        .{ .event_id = 5, .state_id = 2, .occurrence_epoch = 2, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 2250, .peer_guid = doom_e_guid, .peer_guid_known = true },
     };
-    const good_workers = [_]node_plan.WorkerArtifact{.{
+    const doom_worker = node_plan.WorkerArtifact{
+        .process_id = doom_proc.process_id,
+        .role_index = doom_proc.role_index,
+        .candidate_version = "zzdds-test",
+        .clock_source = "monotonic",
+        .clock_resolution_ns = 1,
+        .wall_start_unix_ns = 0,
+        .dropped_events = 0,
+        .underflow_anomalies = 0,
+        .probe_sent = 0,
+        .probe_received = 0,
+        .entities = &doom_ents,
+        .events = &doom_events,
+    };
+    const good_workers = [_]node_plan.WorkerArtifact{ .{
         .process_id = surv_proc.process_id,
         .role_index = surv_proc.role_index,
         .candidate_version = "zzdds-test",
@@ -335,9 +364,9 @@ test "M8: reconcileRun validates survivor unmatch after kill_worker and catches 
         .underflow_anomalies = 0,
         .probe_sent = 0,
         .probe_received = 0,
-        .entities = &ents,
+        .entities = &surv_ents,
         .events = &good_events,
-    }};
+    }, doom_worker };
     const good_art = [_]node_plan.NodeArtifact{.{
         .arena = std.heap.ArenaAllocator.init(alloc),
         .node_label = "survivor_node",
@@ -357,13 +386,13 @@ test "M8: reconcileRun validates survivor unmatch after kill_worker and catches 
     try std.testing.expect(good_res.overall_pass);
     try std.testing.expect(good_res.execution_ok);
     try std.testing.expect(good_res.topology_ok);
-    try std.testing.expectEqual(@as(usize, 1), good_res.total_workers_expected);
-    try std.testing.expectEqual(@as(usize, 1), good_res.total_workers_reported);
+    try std.testing.expectEqual(@as(usize, 2), good_res.total_workers_expected);
+    try std.testing.expectEqual(@as(usize, 2), good_res.total_workers_reported);
     try std.testing.expectEqual(@as(u64, 1), good_res.states[0].validated_pairs);
     try std.testing.expectEqual(@as(u64, 0), good_res.states[1].departures_incomplete);
 
-    // Failure path: survivor never unmatches the killed peer in epoch 2 -> departures_incomplete == 1.
-    const bad_workers = [_]node_plan.WorkerArtifact{.{
+    // Failure path 1: survivor never unmatches the killed peer in epoch 2 -> departures_incomplete == 1.
+    const bad_workers = [_]node_plan.WorkerArtifact{ .{
         .process_id = surv_proc.process_id,
         .role_index = surv_proc.role_index,
         .candidate_version = "zzdds-test",
@@ -374,9 +403,9 @@ test "M8: reconcileRun validates survivor unmatch after kill_worker and catches 
         .underflow_anomalies = 0,
         .probe_sent = 0,
         .probe_received = 0,
-        .entities = &ents,
+        .entities = &surv_ents,
         .events = good_events[0..3],
-    }};
+    }, doom_worker };
     const bad_art = [_]node_plan.NodeArtifact{.{
         .arena = std.heap.ArenaAllocator.init(alloc),
         .node_label = "survivor_node",
@@ -395,4 +424,45 @@ test "M8: reconcileRun validates survivor unmatch after kill_worker and catches 
     defer bad_res.deinit();
     try std.testing.expect(!bad_res.overall_pass);
     try std.testing.expectEqual(@as(u64, 1), bad_res.states[1].departures_incomplete);
+
+    // Failure path 2: transient readiness regression in epoch 1 (before kill) is STILL caught.
+    const reg_events = [_]node_plan.EventEntry{
+        .{ .event_id = 1, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_ENTITY_CREATED, .local_monotonic_ns = 100, .peer_guid = @splat(0), .peer_guid_known = false },
+        .{ .event_id = 2, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_MATCHED, .local_monotonic_ns = 200, .peer_guid = doom_e_guid, .peer_guid_known = true },
+        .{ .event_id = 3, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_RELIABLE_READY, .local_monotonic_ns = 250, .peer_guid = doom_e_guid, .peer_guid_known = true },
+        .{ .event_id = 4, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_RELIABLE_NOT_READY, .local_monotonic_ns = 260, .peer_guid = doom_e_guid, .peer_guid_known = true },
+        .{ .event_id = 5, .state_id = 1, .occurrence_epoch = 1, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_RELIABLE_READY, .local_monotonic_ns = 270, .peer_guid = doom_e_guid, .peer_guid_known = true },
+        .{ .event_id = 6, .state_id = 2, .occurrence_epoch = 2, .entity_id = surv_ent.entity_id, .generation = 1, .kind = .EVT_UNMATCHED, .local_monotonic_ns = 2250, .peer_guid = doom_e_guid, .peer_guid_known = true },
+    };
+    const reg_workers = [_]node_plan.WorkerArtifact{ .{
+        .process_id = surv_proc.process_id,
+        .role_index = surv_proc.role_index,
+        .candidate_version = "zzdds-test",
+        .clock_source = "monotonic",
+        .clock_resolution_ns = 1,
+        .wall_start_unix_ns = 0,
+        .dropped_events = 0,
+        .underflow_anomalies = 0,
+        .probe_sent = 0,
+        .probe_received = 0,
+        .entities = &surv_ents,
+        .events = &reg_events,
+    }, doom_worker };
+    const reg_art = [_]node_plan.NodeArtifact{.{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .node_label = "survivor_node",
+        .node_incarnation = @splat(0x01),
+        .os_arch = "linux-x86_64",
+        .worker_version = "zzdds-test",
+        .worker_binary_sha256 = @splat(0x02),
+        .run_id = @splat(0x03),
+        .plan_hash = plan.plan_hash,
+        .candidate_domain_id = 42,
+        .states_executed = 3,
+        .workers = &reg_workers,
+    }};
+    var reg_res = try reconcile.reconcileRun(alloc, &plan, &reg_art, false);
+    defer reg_res.deinit();
+    try std.testing.expect(!reg_res.overall_pass);
+    try std.testing.expectEqual(reconcile.FailureClass.readiness_regression, reg_res.failure_class);
 }
