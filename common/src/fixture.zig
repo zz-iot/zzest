@@ -224,7 +224,8 @@ pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
     0x00,
     // has_shmem_enabled=false, shmem_enabled=false, use_keyed_workload_type=false (aligned to 4B before u32)
     0x00, 0x00, 0x00,
-    // workload_instance_count=0
+    // max_instances=0, workload_instance_count=0
+    0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00,
     // partitions = "" (length 1 + NUL)
     0x01, 0x00, 0x00, 0x00,

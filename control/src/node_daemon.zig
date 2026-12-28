@@ -1199,6 +1199,7 @@ fn executeWorkerPhase(
                     .has_shmem_enabled = w.plan_proc.discovery.shmem_enabled != null,
                     .shmem_enabled = w.plan_proc.discovery.shmem_enabled orelse false,
                     .use_keyed_workload_type = w.plan_proc.use_keyed_workload_type,
+                    .max_instances = w.plan_proc.max_instance_count,
                     .workload_instance_count = st.workload.instance_count,
                     .partitions = try encodePartitionsWire(w.plan_proc.partitions),
                 };

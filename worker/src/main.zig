@@ -802,7 +802,7 @@ fn createCandidateEntities(
     try initParticipantSlots(RealParticipantBackend, &dp_backend, participants, &created_dps);
 
     // Configure endpoint QoS through zzdds Layer 1 qos_profiles.
-    const inst_cap: i32 = @intCast(@min(@max(cmd.workload_instance_count, 1), 4096));
+    const inst_cap: i32 = @intCast(@min(@max(@max(cmd.max_instances, cmd.workload_instance_count), 1), 4096));
     const per_inst_cap: i32 = @max(hist_depth * 2, 64);
     const total_cap: i32 = @max(@max(per_inst_cap, inst_cap), @min(inst_cap *| hist_depth *| 2, 65536));
     const endpoint_qos = zzdds.qos_profiles.EndpointQos{

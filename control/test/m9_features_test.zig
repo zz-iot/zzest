@@ -96,6 +96,7 @@ test "M9: planner validates reference scenarios, partition graph edges, and Node
         var dec = try node_plan.NodePlan.decode(alloc, bytes);
         defer dec.deinit();
         try testing.expect(dec.processes[0].use_keyed_workload_type);
+        try testing.expectEqual(@as(u32, 8), dec.processes[0].max_instance_count);
         try testing.expectEqual(@as(u32, 8), dec.states[1].workload.instance_count);
     }
 }
@@ -204,6 +205,111 @@ test "M9: planner rejects invalid partition QoS and invalid keyed workload confi
     ;
     const keyed_files = [_]resources.RawInput{.{ .source_name = "res.toml", .bytes = keyed_res }};
     try testing.expectError(error.UnsupportedFeature, planner.planFromMemory(alloc, .{ .source_name = "scen.toml", .bytes = bad_rtt_scen }, &keyed_files, .{}, &diag));
+
+    // 2b. Explicit KeyedWorkloadSample with rtt_echo (even without instance_count) must be rejected.
+    const bad_keyed_type_rtt =
+        \\schema_version = 1
+        \\name = "bad-keyed-type-rtt"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1", "s2"]
+        \\[run]
+        \\timeout = "10s"
+        \\repetitions = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.w]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "n1"
+        \\[roles.r]
+        \\application_ref = "D::R"
+        \\count = 1
+        \\node = "n1"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w", "r"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w", "r"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+        \\[states.s2]
+        \\members = ["w", "r"]
+        \\completion = "duration"
+        \\duration = "1s"
+        \\timeout = "5s"
+        \\[states.s2.workload]
+        \\kind = "rtt_echo"
+        \\payload_bytes = 64
+    ;
+    try testing.expectError(error.UnsupportedFeature, planner.planFromMemory(alloc, .{ .source_name = "scen.toml", .bytes = bad_keyed_type_rtt }, &keyed_files, .{}, &diag));
+
+    // 2c. Keyed throughput followed by rtt_echo on the same role (with WorkloadSample) must be rejected.
+    const unkeyed_res =
+        \\schema_version = 1
+        \\[domain_library.D.domain.B]
+        \\domain_id = 0
+        \\[domain_library.D.domain.B.register_type.W]
+        \\type_ref = "zzest_types::WorkloadSample"
+        \\[domain_library.D.domain.B.topic.T]
+        \\register_type_ref = "W"
+        \\[application_library.D.application.W.domain_participant.p]
+        \\domain_ref = "D::B"
+        \\[application_library.D.application.W.domain_participant.p.publisher.pub.data_writer.dw]
+        \\topic_ref = "T"
+        \\[application_library.D.application.R.domain_participant.p]
+        \\domain_ref = "D::B"
+        \\[application_library.D.application.R.domain_participant.p.subscriber.sub.data_reader.dr]
+        \\topic_ref = "T"
+    ;
+    const mixed_keyed_rtt =
+        \\schema_version = 1
+        \\name = "mixed-keyed-rtt"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1", "s2", "s3"]
+        \\[run]
+        \\timeout = "10s"
+        \\repetitions = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.w]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "n1"
+        \\[roles.r]
+        \\application_ref = "D::R"
+        \\count = 1
+        \\node = "n1"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w", "r"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w", "r"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+        \\[states.s2]
+        \\members = ["w", "r"]
+        \\completion = "duration"
+        \\duration = "1s"
+        \\timeout = "5s"
+        \\[states.s2.workload]
+        \\kind = "throughput"
+        \\payload_bytes = 64
+        \\instance_count = 4
+        \\[states.s3]
+        \\members = ["w", "r"]
+        \\completion = "duration"
+        \\duration = "1s"
+        \\timeout = "5s"
+        \\[states.s3.workload]
+        \\kind = "rtt_echo"
+        \\payload_bytes = 64
+    ;
+    const unkeyed_files = [_]resources.RawInput{.{ .source_name = "res.toml", .bytes = unkeyed_res }};
+    try testing.expectError(error.UnsupportedFeature, planner.planFromMemory(alloc, .{ .source_name = "scen.toml", .bytes = mixed_keyed_rtt }, &unkeyed_files, .{}, &diag));
 
     // 3. instance_count > 4096 must be rejected as InvalidScenario.
     const bad_inst_scen =
