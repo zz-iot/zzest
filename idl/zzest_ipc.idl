@@ -29,7 +29,8 @@ module zzest_ipc {
         CMD_FINALIZE,
         CMD_CANCEL,
         CMD_QUERY_STATUS,
-        CMD_PROBE
+        CMD_PROBE,
+        CMD_SNAPSHOT
     };
 
     enum AckStatus {

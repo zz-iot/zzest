@@ -21,7 +21,7 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
-const PLAN_FORMAT_VERSION: u16 = 3;
+const PLAN_FORMAT_VERSION: u16 = 4;
 const ARTIFACT_FORMAT_VERSION: u16 = 5;
 
 pub const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
@@ -107,10 +107,29 @@ pub const NodeProcessPlan = struct {
     discovery: resources.ParticipantDiscovery = .{},
 };
 
+pub const ServiceActionKind = enum(u8) {
+    stop_service = 1,
+    restart_service = 2,
+
+    pub fn fromByte(b: u8) error{InvalidServiceAction}!ServiceActionKind {
+        return switch (b) {
+            1 => .stop_service,
+            2 => .restart_service,
+            else => error.InvalidServiceAction,
+        };
+    }
+};
+
+pub const NodeServiceAction = struct {
+    service_name: []const u8,
+    action: ServiceActionKind,
+};
+
 pub const NodeProcessAction = struct {
     process_id: u32,
     mutate: bool,
     delete_entities: bool,
+    kill_worker: bool = false,
     wait_for_departure: bool,
     expected_peers: u32,
     expected_ready_peers: u32,
@@ -125,6 +144,7 @@ pub const NodeStatePlan = struct {
     completion: CompletionMode,
     workload: NodeWorkloadPlan = .{},
     actions: []const NodeProcessAction,
+    service_actions: []const NodeServiceAction = &.{},
 };
 
 pub const NodePlan = struct {
@@ -250,11 +270,13 @@ pub const NodePlan = struct {
             for (procs.items, 0..) |np, pi| {
                 var mutate = false;
                 var delete_entities = false;
+                var kill_worker = false;
                 for (st.entry_ops) |op| {
                     for (op.role_indices) |ri| {
                         if (ri == np.role_index) {
                             mutate = true;
                             if (op.operation == .delete_application_entities) delete_entities = true;
+                            if (op.operation == .kill_worker) kill_worker = true;
                         }
                     }
                 }
@@ -279,16 +301,41 @@ pub const NodePlan = struct {
                     }
                 }
 
-                const wait_dep = (st.completion == .expected_graph_remaining) and !delete_entities and (prev_peers[pi] > exp_peers);
-                prev_peers[pi] = if (delete_entities) 0 else exp_peers;
+                const wait_dep = (st.completion == .expected_graph_remaining) and !delete_entities and !kill_worker and (prev_peers[pi] > exp_peers);
+                prev_peers[pi] = if (delete_entities or kill_worker) 0 else exp_peers;
                 try actions.append(a, .{
                     .process_id = np.process_id,
                     .mutate = mutate,
                     .delete_entities = delete_entities,
+                    .kill_worker = kill_worker,
                     .wait_for_departure = wait_dep,
                     .expected_peers = @intCast(@min(exp_peers, std.math.maxInt(u32))),
                     .expected_ready_peers = @intCast(@min(exp_ready_peers, std.math.maxInt(u32))),
                 });
+            }
+
+            var svc_actions: std.ArrayList(NodeServiceAction) = .empty;
+            for (st.service_ops) |sop| {
+                const act_kind: ServiceActionKind = switch (sop.operation) {
+                    .stop_service => .stop_service,
+                    .restart_service => .restart_service,
+                    else => return error.InvalidServiceAction,
+                };
+                for (sop.service_names) |sn| {
+                    var on_this_node = false;
+                    for (services.items) |local_svc| {
+                        if (std.mem.eql(u8, local_svc.name, sn)) {
+                            on_this_node = true;
+                            break;
+                        }
+                    }
+                    if (on_this_node) {
+                        try svc_actions.append(a, .{
+                            .service_name = try a.dupe(u8, sn),
+                            .action = act_kind,
+                        });
+                    }
+                }
             }
 
             const comp_mode: CompletionMode = switch (st.completion) {
@@ -329,6 +376,7 @@ pub const NodePlan = struct {
                     .sequence_tracking = seq_mode,
                 },
                 .actions = try actions.toOwnedSlice(a),
+                .service_actions = try svc_actions.toOwnedSlice(a),
             });
         }
 
@@ -414,9 +462,15 @@ pub const NodePlan = struct {
                 try writeInt(&buf, alloc, u32, act.process_id);
                 try buf.append(alloc, @intFromBool(act.mutate));
                 try buf.append(alloc, @intFromBool(act.delete_entities));
+                try buf.append(alloc, @intFromBool(act.kill_worker));
                 try buf.append(alloc, @intFromBool(act.wait_for_departure));
                 try writeInt(&buf, alloc, u32, act.expected_peers);
                 try writeInt(&buf, alloc, u32, act.expected_ready_peers);
+            }
+            try writeInt(&buf, alloc, u32, @intCast(st.service_actions.len));
+            for (st.service_actions) |sa| {
+                try writeStr(&buf, alloc, sa.service_name);
+                try buf.append(alloc, @backingInt(sa.action));
             }
         }
 
@@ -560,11 +614,24 @@ pub const NodePlan = struct {
                 act.process_id = try r.readInt(u32);
                 act.mutate = try r.readBool();
                 act.delete_entities = try r.readBool();
+                act.kill_worker = if (ver >= 4) try r.readBool() else false;
                 act.wait_for_departure = try r.readBool();
                 act.expected_peers = try r.readInt(u32);
                 act.expected_ready_peers = try r.readInt(u32);
             }
             st.actions = acts;
+            if (ver >= 4) {
+                const sa_count = try r.readInt(u32);
+                if (sa_count > 64) return error.TooManyServices;
+                const sas = try a.alloc(NodeServiceAction, sa_count);
+                for (sas) |*sa| {
+                    sa.service_name = try a.dupe(u8, try r.readStr(64));
+                    sa.action = try ServiceActionKind.fromByte(try r.readByte());
+                }
+                st.service_actions = sas;
+            } else {
+                st.service_actions = &.{};
+            }
         }
         if (r.pos != bytes.len) return error.TrailingBytes;
 
