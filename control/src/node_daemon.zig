@@ -39,7 +39,61 @@ pub const ServeConfig = struct {
     once: bool = false,
     /// Optional hard lifetime cap in milliseconds (0 = run indefinitely).
     max_lifetime_ms: u64 = 0,
+    /// Capture bounded stdout/stderr from managed workers and services into NodeArtifact.logs.
+    capture_logs: bool = false,
+    /// Optional override for graceful shutdown wait (ms) on workers and managed services.
+    /// Useful when wrapping processes under Valgrind/TSan/Callgrind that flush reports on exit.
+    exit_grace_ms: ?u64 = null,
+    /// Maximum wait (ms) for managed `zzdds-broker` startup readiness before timing out.
+    broker_ready_timeout_ms: u64 = 5_000,
 };
+
+/// Bounded tail-preserving log buffer (keeps the most recent `max_bytes` bytes
+/// so shutdown summaries from Valgrind/TSan/etc. are preserved if truncated).
+pub const LogBuffer = struct {
+    buf: std.ArrayList(u8) = .empty,
+    max_bytes: usize = node_plan.MAX_PROCESS_LOG_BYTES,
+    truncated: bool = false,
+
+    pub fn deinit(self: *LogBuffer, alloc: std.mem.Allocator) void {
+        self.buf.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn slice(self: *const LogBuffer) []const u8 {
+        return self.buf.items;
+    }
+
+    pub fn append(self: *LogBuffer, alloc: std.mem.Allocator, chunk: []const u8) void {
+        if (chunk.len == 0 or self.max_bytes == 0) return;
+        if (chunk.len >= self.max_bytes) {
+            self.truncated = true;
+            self.buf.clearRetainingCapacity();
+            self.buf.appendSlice(alloc, chunk[chunk.len - self.max_bytes ..]) catch {};
+            return;
+        }
+        const total = self.buf.items.len + chunk.len;
+        if (total > self.max_bytes) {
+            self.truncated = true;
+            const drop = total - self.max_bytes;
+            const keep = self.buf.items.len - drop;
+            std.mem.copyForwards(u8, self.buf.items[0..keep], self.buf.items[drop..]);
+            self.buf.items.len = keep;
+        }
+        self.buf.appendSlice(alloc, chunk) catch {
+            self.truncated = true;
+        };
+    }
+};
+
+fn drainPipeNonBlocking(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, log_buf: ?*LogBuffer) void {
+    var sink: [1024]u8 = undefined;
+    while (true) {
+        const n = readStderrNonBlocking(io, file, &sink, 0);
+        if (n == 0) break;
+        if (log_buf) |lb| lb.append(alloc, sink[0..n]);
+    }
+}
 
 const ManagedService = struct {
     plan_svc: node_plan.NodeServicePlan,
@@ -48,24 +102,50 @@ const ManagedService = struct {
     resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     peak_rss_bytes: ?u64 = null,
+    stdout_log: LogBuffer = .{},
+    stderr_log: LogBuffer = .{},
 
-    fn drainStderr(self: *ManagedService, io: std.Io) void {
+    fn drainLogs(self: *ManagedService, io: std.Io, alloc: std.mem.Allocator, capture: bool) void {
         if (self.child) |*ch| {
+            if (ch.child.stdout) |stdout_file| {
+                drainPipeNonBlocking(io, alloc, stdout_file, if (capture) &self.stdout_log else null);
+            }
             if (ch.child.stderr) |stderr_file| {
-                var sink: [512]u8 = undefined;
-                while (readStderrNonBlocking(io, stderr_file, &sink, 0) > 0) {}
+                drainPipeNonBlocking(io, alloc, stderr_file, if (capture) &self.stderr_log else null);
             }
         }
     }
 
-    fn terminateAndCleanup(self: *ManagedService, io: std.Io, alloc: std.mem.Allocator) void {
+    fn closePipes(self: *ManagedService, io: std.Io) void {
         if (self.child) |*ch| {
-            self.drainStderr(io);
-            _ = ch.terminateBounded(io, 1_500, 1_000);
-            if (ch.child.stderr) |stderr_file| {
-                stderr_file.close(io);
+            if (ch.child.stdout) |f| {
+                f.close(io);
+                ch.child.stdout = null;
+            }
+            if (ch.child.stderr) |f| {
+                f.close(io);
                 ch.child.stderr = null;
             }
+        }
+    }
+
+    fn terminateAndCleanup(self: *ManagedService, io: std.Io, alloc: std.mem.Allocator, capture: bool, exit_grace_ms: ?u64) void {
+        if (self.child) |*ch| {
+            const grace: u32 = @intCast(@min(exit_grace_ms orelse 1_500, std.math.maxInt(u32)));
+            self.drainLogs(io, alloc, capture);
+            ch.sendGracefulTerm();
+            const deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), @as(u64, grace) * std.time.ns_per_ms) catch std.math.maxInt(u64);
+            while (ch.tryPollExit(io) == null) {
+                self.drainLogs(io, alloc, capture);
+                if (common.clock.monotonicNs(io) >= deadline_ns) break;
+                const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+                d.sleep(io) catch {};
+            }
+            if (!ch.reaped) {
+                _ = ch.terminateBounded(io, 0, 1_000);
+            }
+            self.drainLogs(io, alloc, capture);
+            self.closePipes(io);
             self.child = null;
         }
         if (self.config_path) |path| {
@@ -73,6 +153,11 @@ const ManagedService = struct {
             alloc.free(path);
             self.config_path = null;
         }
+    }
+
+    fn deinitLogs(self: *ManagedService, alloc: std.mem.Allocator) void {
+        self.stdout_log.deinit(alloc);
+        self.stderr_log.deinit(alloc);
     }
 };
 
@@ -86,6 +171,8 @@ const ManagedWorker = struct {
     resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     peak_rss_bytes: ?u64 = null,
+    stdout_log: LogBuffer = .{},
+    stderr_log: LogBuffer = .{},
 
     fn closeConn(self: *ManagedWorker) void {
         if (self.conn) |*c| {
@@ -94,16 +181,79 @@ const ManagedWorker = struct {
         }
     }
 
-    fn terminateAndCleanup(self: *ManagedWorker, io: std.Io, alloc: std.mem.Allocator) void {
+    fn drainLogs(self: *ManagedWorker, io: std.Io, alloc: std.mem.Allocator, capture: bool) void {
+        if (self.child) |*ch| {
+            if (ch.child.stdout) |stdout_file| {
+                drainPipeNonBlocking(io, alloc, stdout_file, if (capture) &self.stdout_log else null);
+            }
+            if (ch.child.stderr) |stderr_file| {
+                drainPipeNonBlocking(io, alloc, stderr_file, if (capture) &self.stderr_log else null);
+            }
+        }
+    }
+
+    fn closePipes(self: *ManagedWorker, io: std.Io) void {
+        if (self.child) |*ch| {
+            if (ch.child.stdout) |f| {
+                f.close(io);
+                ch.child.stdout = null;
+            }
+            if (ch.child.stderr) |f| {
+                f.close(io);
+                ch.child.stderr = null;
+            }
+        }
+    }
+
+    fn waitAndReap(self: *ManagedWorker, io: std.Io, alloc: std.mem.Allocator, capture: bool, grace_ms: u64) void {
+        if (self.child) |*ch| {
+            const grace: u32 = @intCast(@min(grace_ms, std.math.maxInt(u32)));
+            self.drainLogs(io, alloc, capture);
+            const deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), @as(u64, grace) * std.time.ns_per_ms) catch std.math.maxInt(u64);
+            while (ch.tryPollExit(io) == null) {
+                self.drainLogs(io, alloc, capture);
+                if (common.clock.monotonicNs(io) >= deadline_ns) {
+                    ch.kill(io);
+                    break;
+                }
+                const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+                d.sleep(io) catch {};
+            }
+            self.drainLogs(io, alloc, capture);
+            self.closePipes(io);
+            self.child = null;
+        }
+    }
+
+    fn terminateAndCleanup(self: *ManagedWorker, io: std.Io, alloc: std.mem.Allocator, capture: bool, exit_grace_ms: ?u64) void {
         self.closeConn();
         if (self.child) |*ch| {
-            _ = ch.terminateBounded(io, 1_000, 1_000);
+            const grace: u32 = @intCast(@min(exit_grace_ms orelse 1_000, std.math.maxInt(u32)));
+            self.drainLogs(io, alloc, capture);
+            ch.sendGracefulTerm();
+            const deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), @as(u64, grace) * std.time.ns_per_ms) catch std.math.maxInt(u64);
+            while (ch.tryPollExit(io) == null) {
+                self.drainLogs(io, alloc, capture);
+                if (common.clock.monotonicNs(io) >= deadline_ns) break;
+                const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+                d.sleep(io) catch {};
+            }
+            if (!ch.reaped) {
+                _ = ch.terminateBounded(io, 0, 1_000);
+            }
+            self.drainLogs(io, alloc, capture);
+            self.closePipes(io);
             self.child = null;
         }
         if (self.report) |rep| {
             alloc.destroy(rep);
             self.report = null;
         }
+    }
+
+    fn deinitLogs(self: *ManagedWorker, alloc: std.mem.Allocator) void {
+        self.stdout_log.deinit(alloc);
+        self.stderr_log.deinit(alloc);
     }
 };
 
@@ -132,15 +282,27 @@ const ActiveRun = struct {
     agent_resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     agent_peak_rss_bytes: ?u64 = null,
     total_dropped_events: u64 = 0,
+    capture_logs: bool = false,
+    exit_grace_ms: ?u64 = null,
 
     // Staged post-measurement artifact.
     artifact_name: ?[]u8 = null,
     artifact_bytes: ?[]u8 = null,
     artifact_sha256: [32]u8 = @splat(0),
 
+    fn drainAllLogs(self: *ActiveRun, io: std.Io, alloc: std.mem.Allocator) void {
+        for (self.services) |*s| {
+            s.drainLogs(io, alloc, self.capture_logs);
+        }
+        for (self.workers) |*w| {
+            w.drainLogs(io, alloc, self.capture_logs);
+        }
+    }
+
     fn teardownWorkers(self: *ActiveRun, io: std.Io, alloc: std.mem.Allocator) void {
         for (self.workers) |*w| {
-            w.terminateAndCleanup(io, alloc);
+            w.terminateAndCleanup(io, alloc, self.capture_logs, self.exit_grace_ms);
+            w.deinitLogs(alloc);
         }
         if (self.workers.len > 0) {
             alloc.free(self.workers);
@@ -154,7 +316,8 @@ const ActiveRun = struct {
 
     fn teardownServices(self: *ActiveRun, io: std.Io, alloc: std.mem.Allocator) void {
         for (self.services) |*s| {
-            s.terminateAndCleanup(io, alloc);
+            s.terminateAndCleanup(io, alloc, self.capture_logs, self.exit_grace_ms);
+            s.deinitLogs(alloc);
         }
         if (self.services.len > 0) {
             alloc.free(self.services);
@@ -230,9 +393,7 @@ pub fn serve(io: std.Io, alloc: std.mem.Allocator, cfg: ServeConfig) !void {
         // Watchdog: release expired reservations automatically even after target
         // enters a terminal state (e.g. controller crash between FINALIZE and RELEASE).
         if (active) |*run| {
-            for (run.services) |*s| {
-                s.drainStderr(io);
-            }
+            run.drainAllLogs(io, alloc);
             _ = run.target.checkDeadline(now_ns);
             if (now_ns >= run.reservation_deadline_ns) {
                 run.deinit(io, alloc);
@@ -429,6 +590,8 @@ fn handleIncomingCommand(
                 .reservation_deadline_ns = run_deadline_ns,
                 .reserve_cmd_id = cmd.header.command_id,
                 .reserve_payload_hash = cmd.payload_hash.value,
+                .capture_logs = cfg.capture_logs,
+                .exit_grace_ms = cfg.exit_grace_ms,
                 .target = proto.TargetProtocol.init(.{
                     .controller_incarnation = cmd.header.controller_incarnation.value,
                     .run_id = cmd.header.run_id.value,
@@ -665,9 +828,7 @@ fn pollMgmtWhileBusy(
     preempted: *bool,
     released: *bool,
 ) !void {
-    for (run.services) |*s| {
-        s.drainStderr(io);
-    }
+    run.drainAllLogs(io, alloc);
     const now_ns = common.clock.monotonicNs(io);
     if (now_ns >= run.reservation_deadline_ns) {
         run.teardownWorkers(io, alloc);
@@ -739,7 +900,7 @@ fn recvWorkerInterruptible(
     }
 }
 
-fn sampleResourcesInto(io: std.Io, run: *ActiveRun, is_start: bool) void {
+fn sampleResourcesInto(io: std.Io, alloc: std.mem.Allocator, run: *ActiveRun, is_start: bool) void {
     const sample_ts = common.clock.monotonicNs(io);
     const agent_s = platform.resource.sampleSelf(io, sample_ts);
     if (is_start) {
@@ -749,8 +910,8 @@ fn sampleResourcesInto(io: std.Io, run: *ActiveRun, is_start: bool) void {
     if (agent_s.peak_rss_bytes orelse agent_s.rss_bytes) |rss| {
         run.agent_peak_rss_bytes = if (run.agent_peak_rss_bytes) |prev| @max(prev, rss) else rss;
     }
+    run.drainAllLogs(io, alloc);
     for (run.services) |*s| {
-        s.drainStderr(io);
         if (s.child) |*ch| {
             if (ch.osPid()) |pid| {
                 const ss = platform.resource.samplePid(io, pid, sample_ts);
@@ -802,7 +963,7 @@ fn executeWorkerPhase(
             try launchLocalServices(io, alloc, cfg, node_inc, run, np, deadline_ns);
             try launchLocalWorkers(io, alloc, ep, frame_buf, cfg, node_inc, run, np, deadline_ns, preempted, released);
             // Capture baseline CPU/RSS samples at run start (before state 1).
-            sampleResourcesInto(io, run, true);
+            sampleResourcesInto(io, alloc, run, true);
         },
         .CMD_PREPARE, .CMD_ARM, .CMD_APPLY, .CMD_END_STATE => {
             const st = findState(np, cmd.header.state_id, cmd.header.occurrence_epoch) orelse return error.UnknownState;
@@ -889,7 +1050,7 @@ fn executeWorkerPhase(
                     if (!comp.ok) all_ok = false;
                 }
                 // Update intermediate resource samples after APPLY.
-                sampleResourcesInto(io, run, false);
+                sampleResourcesInto(io, alloc, run, false);
                 run.states_executed += 1;
                 if (!all_ok) return error.StateCompletionTimeout;
             }
@@ -897,7 +1058,7 @@ fn executeWorkerPhase(
         .CMD_FINALIZE => {
             // Capture end-of-run CPU/RSS samples AFTER the final state (including
             // any final duration/recovery window) and BEFORE tearing down workers.
-            sampleResourcesInto(io, run, false);
+            sampleResourcesInto(io, alloc, run, false);
 
             // Spec A14: run post-measurement Probe exchange strictly after END_STATE
             // and before FINALIZE teardown when enabled.
@@ -969,17 +1130,12 @@ fn executeWorkerPhase(
                 run.total_dropped_events +|= rep.dropped_events;
                 w.report = rep;
                 w.closeConn();
-                if (w.child) |*ch| {
-                    _ = ch.waitBounded(io, 5_000) catch {
-                        ch.kill(io);
-                    };
-                    w.child = null;
-                }
+                w.waitAndReap(io, alloc, run.capture_logs, run.exit_grace_ms orelse 5_000);
             }
             // Terminate managed services (e.g. zzdds-broker) after all workers have exited,
-            // preserving their sampled resource stats for `stageLiveNodeArtifact`.
+            // preserving their sampled resource stats and captured logs for `stageLiveNodeArtifact`.
             for (run.services) |*s| {
-                s.terminateAndCleanup(io, alloc);
+                s.terminateAndCleanup(io, alloc, run.capture_logs, run.exit_grace_ms);
             }
         },
         else => {},
@@ -1028,17 +1184,26 @@ fn launchLocalServices(
 
         const argv = [_][]const u8{ broker_bin, "--config", cfg_path };
         s.child = try platform.process.ManagedChild.spawnWithOptions(io, &argv, .{
-            .stdout = .ignore,
+            .stdout = if (cfg.capture_logs) .pipe else .ignore,
             .stderr = .pipe,
         });
 
         // Wait for `zzdds-broker` startup log line ("zzdds-broker listening on ")
-        // bounded by min(5s, remaining deadline).
+        // bounded by min(broker_ready_timeout_ms, remaining deadline).
+        const ready_timeout_ns = std.math.mul(u64, cfg.broker_ready_timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
         const ready_deadline = @min(
             deadline_ns,
-            std.math.add(u64, common.clock.monotonicNs(io), 5 * std.time.ns_per_s) catch std.math.maxInt(u64),
+            std.math.add(u64, common.clock.monotonicNs(io), ready_timeout_ns) catch std.math.maxInt(u64),
         );
-        try waitBrokerReady(io, &s.child.?, s.plan_svc.listen, ready_deadline);
+        try waitBrokerReady(
+            io,
+            alloc,
+            &s.child.?,
+            s.plan_svc.listen,
+            ready_deadline,
+            if (cfg.capture_logs) &s.stderr_log else null,
+            if (cfg.capture_logs) &s.stdout_log else null,
+        );
     }
 }
 
@@ -1079,19 +1244,26 @@ fn writeTomlEscapedString(w: anytype, s: []const u8) !void {
 
 fn waitBrokerReady(
     io: std.Io,
+    alloc: std.mem.Allocator,
     ch: *platform.process.ManagedChild,
     listen: []const u8,
     deadline_ns: u64,
+    stderr_capture: ?*LogBuffer,
+    stdout_capture: ?*LogBuffer,
 ) !void {
     const marker = "zzdds-broker listening on ";
     var log_buf: [2048]u8 = undefined;
     var log_len: usize = 0;
 
     while (true) {
+        if (ch.child.stdout) |stdout_file| {
+            drainPipeNonBlocking(io, alloc, stdout_file, stdout_capture);
+        }
         if (ch.child.stderr) |stderr_file| {
             var tmp: [256]u8 = undefined;
             const got = readStderrNonBlocking(io, stderr_file, &tmp, 10);
             if (got > 0) {
+                if (stderr_capture) |lb| lb.append(alloc, tmp[0..got]);
                 const take = @min(got, log_buf.len - log_len);
                 @memcpy(log_buf[log_len .. log_len + take], tmp[0..take]);
                 log_len += take;
@@ -1244,8 +1416,8 @@ fn launchLocalWorkers(
             eid_str,
         };
         w.child = try platform.process.ManagedChild.spawnWithOptions(io, &argv, .{
-            .stdout = .ignore,
-            .stderr = .ignore,
+            .stdout = if (cfg.capture_logs) .pipe else .ignore,
+            .stderr = if (cfg.capture_logs) .pipe else .ignore,
         });
     }
 
@@ -1458,6 +1630,53 @@ fn stageLiveNodeArtifact(
         }
     }
 
+    var proc_logs: std.ArrayList(node_plan.ProcessLog) = .empty;
+    if (cfg.capture_logs) {
+        for (run.workers) |*w| {
+            if (w.stdout_log.slice().len > 0) {
+                const lname = try std.fmt.allocPrint(a, "worker_{d}_stdout", .{w.plan_proc.process_id});
+                try proc_logs.append(a, .{
+                    .name = lname,
+                    .truncated = w.stdout_log.truncated,
+                    .data = w.stdout_log.slice(),
+                });
+            }
+            if (w.stderr_log.slice().len > 0) {
+                const lname = try std.fmt.allocPrint(a, "worker_{d}_stderr", .{w.plan_proc.process_id});
+                try proc_logs.append(a, .{
+                    .name = lname,
+                    .truncated = w.stderr_log.truncated,
+                    .data = w.stderr_log.slice(),
+                });
+            }
+        }
+        for (run.services, 0..) |*s, si| {
+            const safe_svc = sanitizeLogComponent(a, s.plan_svc.name) catch null;
+            if (s.stdout_log.slice().len > 0) {
+                const lname = if (safe_svc) |sn|
+                    try std.fmt.allocPrint(a, "svc_{s}_stdout", .{sn})
+                else
+                    try std.fmt.allocPrint(a, "svc_{d}_stdout", .{si});
+                try proc_logs.append(a, .{
+                    .name = lname,
+                    .truncated = s.stdout_log.truncated,
+                    .data = s.stdout_log.slice(),
+                });
+            }
+            if (s.stderr_log.slice().len > 0) {
+                const lname = if (safe_svc) |sn|
+                    try std.fmt.allocPrint(a, "svc_{s}_stderr", .{sn})
+                else
+                    try std.fmt.allocPrint(a, "svc_{d}_stderr", .{si});
+                try proc_logs.append(a, .{
+                    .name = lname,
+                    .truncated = s.stderr_log.truncated,
+                    .data = s.stderr_log.slice(),
+                });
+            }
+        }
+    }
+
     const na = node_plan.NodeArtifact{
         .arena = std.heap.ArenaAllocator.init(alloc),
         .node_label = cfg.node_label,
@@ -1479,6 +1698,7 @@ fn stageLiveNodeArtifact(
         .services_wall_ns = if (svc_wall_any) svc_wall_max else null,
         .services_peak_rss_bytes = if (svc_peak_any) svc_peak_sum else null,
         .workers = w_arts,
+        .logs = proc_logs.items,
     };
 
     const bytes = try na.encode(alloc);
@@ -1596,6 +1816,17 @@ fn sendEvent(
         .detail = codec.makeBoundedStr(128, detail) catch .{},
     };
     try ep.writeEvent(io, ev, deadline_ns);
+}
+
+fn sanitizeLogComponent(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (raw.len == 0) return error.EmptyName;
+    const cap = @min(raw.len, 32);
+    const out = try alloc.alloc(u8, cap);
+    for (raw[0..cap], 0..) |ch, i| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '-';
+        out[i] = if (ok) ch else '_';
+    }
+    return out;
 }
 
 test "node_daemon: formatBrokerConfigToml escapes control chars and quotes" {
@@ -1785,14 +2016,14 @@ test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining,
     try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
     try std.testing.expectEqual(@as(usize, 2), run.services.len);
 
-    sampleResourcesInto(io, &run, true);
+    sampleResourcesInto(io, alloc, &run, true);
     const brief_sleep = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 25 * std.time.ns_per_ms }, .clock = .awake };
     brief_sleep.sleep(io) catch {};
-    sampleResourcesInto(io, &run, false);
+    sampleResourcesInto(io, alloc, &run, false);
 
     // Terminate services while preserving sampled resource stats for stageLiveNodeArtifact.
     for (run.services) |*s| {
-        s.terminateAndCleanup(io, alloc);
+        s.terminateAndCleanup(io, alloc, run.capture_logs, run.exit_grace_ms);
     }
 
     // Attach a synthetic worker report containing a WorkloadStateResult to exercise
@@ -1887,4 +2118,140 @@ test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining,
         launchLocalServices(io, alloc, .{ .node_label = "broker_host", .worker_bin = mock_path, .broker_bin = silent_path }, node_inc, &run_to, &np_one, short_deadline),
     );
     try std.testing.expectEqual(@as(usize, 0), run_to.services.len);
+}
+
+test "node_daemon: M7 capture_logs captures worker and broker stdout/stderr into NodeArtifact v5" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const broker_script =
+        \\#!/usr/bin/env python3
+        \\import signal, sys, time
+        \\print("broker-stdout-ready", flush=True)
+        \\print("zzdds-broker listening on udp://127.0.0.1:0", file=sys.stderr, flush=True)
+        \\def on_term(_s, _f):
+        \\    print("broker-stderr-shutdown", file=sys.stderr, flush=True)
+        \\    sys.exit(0)
+        \\signal.signal(signal.SIGTERM, on_term)
+        \\time.sleep(30)
+    ;
+    const f_b = try tmp.dir.createFile(io, "mock_broker_logs.py", .{ .permissions = .executable_file });
+    try f_b.writeStreamingAll(io, broker_script);
+    f_b.close(io);
+
+    const broker_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/mock_broker_logs.py", .{tmp.sub_path});
+    defer alloc.free(broker_path);
+
+    const node_inc: [16]u8 = @splat(0x7a);
+    const run_id: [16]u8 = @splat(0x7b);
+    const deadline_ns = common.clock.monotonicNs(io) + 15 * std.time.ns_per_s;
+
+    const svcs = [_]node_plan.NodeServicePlan{
+        .{ .name = "broker-main", .kind = .zzdds_broker, .listen = "udp://127.0.0.1:0", .domain_tag = "", .max_clients = 32 },
+    };
+    const cfg = ServeConfig{
+        .node_label = "inst_node",
+        .worker_bin = broker_path,
+        .broker_bin = broker_path,
+        .capture_logs = true,
+        .exit_grace_ms = 2_000,
+        .broker_ready_timeout_ms = 5_000,
+    };
+
+    var run = ActiveRun{
+        .controller_incarnation = @splat(0x7c),
+        .run_id = run_id,
+        .reservation_deadline_ns = deadline_ns,
+        .reserve_cmd_id = 1,
+        .reserve_payload_hash = @splat(0),
+        .capture_logs = cfg.capture_logs,
+        .exit_grace_ms = cfg.exit_grace_ms,
+        .target = proto.TargetProtocol.init(.{
+            .controller_incarnation = @splat(0x7c),
+            .run_id = run_id,
+            .node_incarnation = node_inc,
+            .process_id = 0,
+            .plan_hash = @splat(0x7d),
+            .run_deadline_ns = deadline_ns,
+        }),
+        .parsed_plan = .{
+            .arena = std.heap.ArenaAllocator.init(alloc),
+            .plan_hash = @splat(0x7d),
+            .candidate_domain_id = 88,
+            .event_buffer_bytes_per_worker = 65536,
+            .max_artifact_bytes_per_worker = 4 * 1024 * 1024,
+            .run_timeout_ms = 30_000,
+            .enable_probe = false,
+            .processes = &.{},
+            .services = &svcs,
+            .states = &.{},
+        },
+    };
+    defer run.deinit(io, alloc);
+
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+
+    // Spawn a synthetic worker process that prints to stdout+stderr and exits cleanly.
+    const synth_rep = try alloc.create(ipc.WorkerReport);
+    synth_rep.* = .{
+        .candidate_version = try ipc_codec.makeBoundedStr(128, "zzdds-valgrind"),
+        .worker_build_mode = try ipc_codec.makeBoundedStr(32, "ReleaseSafe"),
+        .clock_source = try ipc_codec.makeBoundedStr(64, "monotonic"),
+    };
+    run.workers = try alloc.alloc(ManagedWorker, 1);
+    run.workers[0] = .{
+        .plan_proc = .{
+            .process_id = 1,
+            .role_index = 0,
+            .role = .writer,
+            .participant_count = 1,
+            .entity_count = 1,
+            .entity_id_base = 1,
+            .best_effort = false,
+            .transient_local = false,
+            .history_depth = 1,
+            .topic_name = "Stream",
+        },
+        .child = try platform.process.ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "echo worker-out-line; echo worker-err-line >&2" },
+            .{ .stdout = .pipe, .stderr = .pipe },
+        ),
+        .report = synth_rep,
+    };
+
+    run.workers[0].waitAndReap(io, alloc, run.capture_logs, run.exit_grace_ms orelse 5_000);
+    for (run.services) |*s| {
+        s.terminateAndCleanup(io, alloc, run.capture_logs, run.exit_grace_ms);
+    }
+
+    try stageLiveNodeArtifact(io, alloc, cfg, node_inc, @splat(0xee), &run);
+    var decoded = try node_plan.NodeArtifact.decode(alloc, run.artifact_bytes.?);
+    defer decoded.deinit();
+
+    var saw_w_out = false;
+    var saw_w_err = false;
+    var saw_s_out = false;
+    var saw_s_err = false;
+    for (decoded.logs) |lg| {
+        if (std.mem.eql(u8, lg.name, "worker_1_stdout")) {
+            saw_w_out = std.mem.indexOf(u8, lg.data, "worker-out-line") != null;
+        } else if (std.mem.eql(u8, lg.name, "worker_1_stderr")) {
+            saw_w_err = std.mem.indexOf(u8, lg.data, "worker-err-line") != null;
+        } else if (std.mem.eql(u8, lg.name, "svc_broker-main_stdout")) {
+            saw_s_out = std.mem.indexOf(u8, lg.data, "broker-stdout-ready") != null;
+        } else if (std.mem.eql(u8, lg.name, "svc_broker-main_stderr")) {
+            saw_s_err = (std.mem.indexOf(u8, lg.data, "zzdds-broker listening on ") != null) and
+                (std.mem.indexOf(u8, lg.data, "broker-stderr-shutdown") != null);
+        }
+    }
+    try std.testing.expect(saw_w_out);
+    try std.testing.expect(saw_w_err);
+    try std.testing.expect(saw_s_out);
+    try std.testing.expect(saw_s_err);
 }

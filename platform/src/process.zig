@@ -143,6 +143,70 @@ pub const ManagedChild = struct {
         return null;
     }
 
+    /// Non-blocking check for child exit. Returns the termination status if
+    /// the direct child has exited (and cleans up any lingering process-group
+    /// descendants on POSIX or closes the Job Object on Windows), or `null` if
+    /// the child is still running.
+    pub fn tryPollExit(self: *ManagedChild, io: std.Io) ?std.process.Child.Term {
+        if (self.reaped) return self.last_term orelse .{ .unknown = 1 };
+        if (comptime is_windows) {
+            const h = self.child.id orelse {
+                self.finishCleanup();
+                self.last_term = .{ .exited = 0 };
+                return .{ .exited = 0 };
+            };
+            const rc = win.WaitForSingleObject(h, 0);
+            if (rc == win.WAIT_OBJECT_0) {
+                const term: std.process.Child.Term = self.child.wait(io) catch .{ .unknown = 1 };
+                self.finishCleanup();
+                self.last_term = term;
+                return term;
+            }
+            return null;
+        } else {
+            const pid = self.child.id orelse {
+                self.reaped = true;
+                self.last_term = .{ .exited = 0 };
+                return .{ .exited = 0 };
+            };
+            var status: c_int = 0;
+            const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            if (rc == pid) {
+                self.child.id = null;
+                self.reaped = true;
+                const term = decodePosixStatus(status);
+                self.last_term = term;
+                if (self.pgid > 0) {
+                    if (self.posixGroupAlive()) {
+                        _ = std.c.kill(-self.pgid, std.posix.SIG.KILL);
+                        _ = self.waitPosixGroupGone(io, 1_000);
+                    }
+                    self.pgid = 0;
+                }
+                return term;
+            }
+            if (rc < 0 and std.posix.errno(rc) != .INTR) {
+                self.child.id = null;
+                self.pgid = 0;
+                self.reaped = true;
+                self.last_term = .{ .unknown = 1 };
+                return .{ .unknown = 1 };
+            }
+            return null;
+        }
+    }
+
+    /// Sends a graceful termination signal (`SIGTERM` to `-pgid` on POSIX;
+    /// no-op on Windows) without waiting or force-killing.
+    pub fn sendGracefulTerm(self: *ManagedChild) void {
+        if (self.reaped) return;
+        if (comptime !is_windows) {
+            if (self.pgid > 0) {
+                _ = std.c.kill(-self.pgid, std.posix.SIG.TERM);
+            }
+        }
+    }
+
     /// Waits for clean exit up to `timeout_ms`; if the child has not exited
     /// within the bound, forcibly kills its process tree and returns `error.ExitTimeout`.
     pub fn waitBounded(self: *ManagedChild, io: std.Io, timeout_ms: u32) !std.process.Child.Term {
@@ -440,4 +504,33 @@ test "A09: ManagedChild terminateBounded cleans up descendant process tree" {
         const probe = std.c.kill(-pgid, @fromBackingInt(0));
         try std.testing.expect(probe != 0 and std.posix.errno(probe) == .SRCH);
     }
+}
+
+test "ManagedChild tryPollExit and sendGracefulTerm" {
+    if (comptime is_windows) return;
+    const io = std.testing.io;
+
+    var ch = try ManagedChild.spawnWithOptions(
+        io,
+        &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .{ .stdout = .ignore, .stderr = .ignore },
+    );
+    defer ch.kill(io);
+
+    try std.testing.expect(ch.tryPollExit(io) == null);
+    ch.sendGracefulTerm();
+
+    const deadline_ns = std.math.add(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds), 2 * std.time.ns_per_s) catch std.math.maxInt(u64);
+    var exited = false;
+    while (true) {
+        if (ch.tryPollExit(io) != null) {
+            exited = true;
+            break;
+        }
+        if (@as(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds)) >= deadline_ns) break;
+        const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+        d.sleep(io) catch {};
+    }
+    try std.testing.expect(exited);
+    try std.testing.expect(ch.reaped);
 }
