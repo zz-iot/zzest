@@ -94,6 +94,36 @@ test "M7: NodeArtifact v5 ProcessLog roundtrip and v4 backward compatibility" {
     defer dec_v4.deinit();
     try std.testing.expectEqual(@as(usize, 0), dec_v4.logs.len);
     try std.testing.expectEqualStrings("node_a", dec_v4.node_label);
+
+    // More than 256 log streams (e.g. 260 streams for 130 workers) roundtrip cleanly.
+    const many_logs = try alloc.alloc(node_plan.ProcessLog, 260);
+    defer alloc.free(many_logs);
+    for (many_logs, 0..) |*lg, i| {
+        lg.* = .{
+            .name = if (i % 2 == 0) "w_out" else "w_err",
+            .truncated = false,
+            .data = "x",
+        };
+    }
+    const na_many = node_plan.NodeArtifact{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .node_label = "node_many",
+        .node_incarnation = @splat(0x11),
+        .os_arch = "linux-x86_64",
+        .worker_version = "zzdds-v0.4.3",
+        .worker_binary_sha256 = @splat(0x22),
+        .run_id = @splat(0x33),
+        .plan_hash = @splat(0x44),
+        .candidate_domain_id = 42,
+        .states_executed = 1,
+        .workers = &.{},
+        .logs = many_logs,
+    };
+    const enc_many = try na_many.encode(alloc);
+    defer alloc.free(enc_many);
+    var dec_many = try node_plan.NodeArtifact.decode(alloc, enc_many);
+    defer dec_many.deinit();
+    try std.testing.expectEqual(@as(usize, 260), dec_many.logs.len);
 }
 
 test "M7: writeCapturedLogsToBundle writes flat manifest-hashed log files" {
