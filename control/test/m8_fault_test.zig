@@ -1,7 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const ctrl_lib = @import("zzest_control_lib");
 const planner = ctrl_lib.planner;
 const node_plan = ctrl_lib.node_plan;
+const node_daemon = ctrl_lib.node_daemon;
+const controller_run = ctrl_lib.controller_run;
 const reconcile = ctrl_lib.reconcile;
 const resources = ctrl_lib.resources;
 
@@ -240,7 +243,119 @@ test "M8: planner rejects invalid kill_worker and service_ops lifecycles" {
     ;
     try std.testing.expectError(error.InvalidService, planFromMemory(alloc, double_stop));
 
-    // 5. stop_service followed by restart_service is valid and changes plan_hash.
+    // 5. Empty services list, duplicate service in one op, and duplicate service across ops -> InvalidService
+    const empty_svc_op =
+        \\schema_version = 1
+        \\name = "empty-svc"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."F::D"]
+        \\allocation = "reserved_per_run"
+        \\[services.b1]
+        \\kind = "zzdds_broker"
+        \\node = "n1"
+        \\listen = "tcp://127.0.0.1:7521"
+        \\domain_binding = "F::D"
+        \\[roles.w]
+        \\application_ref = "F::W"
+        \\count = 1
+        \\node = "n1"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w"] }]
+        \\service_ops = [{ operation = "stop_service", services = [] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+    ;
+    try std.testing.expectError(error.InvalidService, planFromMemory(alloc, empty_svc_op));
+
+    const dup_svc_same_op =
+        \\schema_version = 1
+        \\name = "dup-svc-1"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."F::D"]
+        \\allocation = "reserved_per_run"
+        \\[services.b1]
+        \\kind = "zzdds_broker"
+        \\node = "n1"
+        \\listen = "tcp://127.0.0.1:7521"
+        \\domain_binding = "F::D"
+        \\[roles.w]
+        \\application_ref = "F::W"
+        \\count = 1
+        \\node = "n1"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w"] }]
+        \\service_ops = [{ operation = "stop_service", services = ["b1", "b1"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+    ;
+    try std.testing.expectError(error.InvalidService, planFromMemory(alloc, dup_svc_same_op));
+
+    const dup_svc_two_ops =
+        \\schema_version = 1
+        \\name = "dup-svc-2"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."F::D"]
+        \\allocation = "reserved_per_run"
+        \\[services.b1]
+        \\kind = "zzdds_broker"
+        \\node = "n1"
+        \\listen = "tcp://127.0.0.1:7521"
+        \\domain_binding = "F::D"
+        \\[roles.w]
+        \\application_ref = "F::W"
+        \\count = 1
+        \\node = "n1"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w"] }]
+        \\service_ops = [
+        \\  { operation = "stop_service", services = ["b1"] },
+        \\  { operation = "restart_service", services = ["b1"] },
+        \\]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+    ;
+    try std.testing.expectError(error.InvalidService, planFromMemory(alloc, dup_svc_two_ops));
+
+    // 6. stop_service followed by restart_service is valid and changes plan_hash.
     const stop_then_restart =
         \\schema_version = 1
         \\name = "stop-restart"
@@ -465,4 +580,71 @@ test "M8: reconcileRun validates survivor unmatch after kill_worker and catches 
     defer reg_res.deinit();
     try std.testing.expect(!reg_res.overall_pass);
     try std.testing.expectEqual(reconcile.FailureClass.readiness_regression, reg_res.failure_class);
+}
+
+test "M8: live kill_worker captures CMD_SNAPSHOT and verifies survivor lease-expiry unmatch" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const worker_bin = if (builtin.os.tag == .windows)
+        "../worker/zig-out/bin/zzest-worker.exe"
+    else
+        "../worker/zig-out/bin/zzest-worker";
+    std.Io.Dir.cwd().access(io, worker_bin, .{}) catch return error.SkipZigTest;
+
+    var diag: planner.Diagnostic = .{};
+    var plan = try planner.planFromFile(io, alloc, "../scenarios/fault-worker-crash-lease.toml", .{}, &diag);
+    defer plan.deinit();
+
+    const NodeArgs = struct {
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        label: []const u8,
+        worker_bin: []const u8,
+        mgmt_domain: u32,
+        err: ?anyerror = null,
+    };
+    const runNode = struct {
+        fn entry(a: *NodeArgs) void {
+            node_daemon.serve(a.io, a.alloc, .{
+                .node_label = a.label,
+                .worker_bin = a.worker_bin,
+                .worker_version = "zzdds-m8-test",
+                .mgmt_domain_id = a.mgmt_domain,
+                .once = true,
+                .max_lifetime_ms = 25_000,
+            }) catch |err| {
+                a.err = err;
+            };
+        }
+    }.entry;
+
+    var n1_args = NodeArgs{ .io = io, .alloc = alloc, .label = "m8_surv", .worker_bin = worker_bin, .mgmt_domain = 60 };
+    var n2_args = NodeArgs{ .io = io, .alloc = alloc, .label = "m8_doom", .worker_bin = worker_bin, .mgmt_domain = 60 };
+    const t1 = try std.Thread.spawn(.{}, runNode, .{&n1_args});
+    const t2 = try std.Thread.spawn(.{}, runNode, .{&n2_args});
+
+    const res = controller_run.executeOverDds(io, alloc, &plan, .{
+        .mgmt_domain_id = 60,
+        .candidate_domain_id = 61,
+        .node_bindings = &.{
+            .{ .plan_label = "survivor_node", .target_label = "m8_surv" },
+            .{ .plan_label = "doomed_node", .target_label = "m8_doom" },
+        },
+        .discovery_timeout_ms = 12_000,
+        .command_timeout_ms = 15_000,
+    });
+
+    t1.join();
+    t2.join();
+
+    const outcome = try res;
+    try std.testing.expect(n1_args.err == null);
+    try std.testing.expect(n2_args.err == null);
+    try std.testing.expect(outcome.ok);
+    try std.testing.expect(outcome.execution_ok);
+    try std.testing.expect(outcome.topology_ok);
+    try std.testing.expect(outcome.measurement_valid);
+    try std.testing.expectEqual(@as(usize, 3), outcome.states_completed);
+    try std.testing.expectEqual(@as(usize, 2), outcome.artifacts_collected);
 }

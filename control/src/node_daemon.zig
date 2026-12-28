@@ -2638,6 +2638,9 @@ test "node_daemon: M8 applyServiceActions stop/restart and ManagedWorker.killAbr
 
     try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns, null);
     const pid_before = run.services[0].child.?.osPid().?;
+    run.services[0].sampleBaseline(io);
+    const short_pause = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 15 * std.time.ns_per_ms }, .clock = .awake };
+    short_pause.sleep(io) catch {};
 
     // stop_service terminates the broker and marks stopped = true.
     try applyServiceActions(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, &.{
@@ -2686,6 +2689,8 @@ test "node_daemon: M8 applyServiceActions stop/restart and ManagedWorker.killAbr
     run.workers[0].killAbruptly(io, alloc, true);
     try std.testing.expect(run.workers[0].intentionally_killed);
     try std.testing.expect(run.workers[0].child == null);
+    // Calling killAbruptly when child is already null is a safe no-op.
+    run.workers[0].killAbruptly(io, alloc, false);
 
     for (run.services) |*s| {
         s.terminateAndCleanup(io, alloc, run.capture_logs, run.exit_grace_ms);
