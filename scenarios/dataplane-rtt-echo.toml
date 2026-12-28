@@ -1,0 +1,65 @@
+schema_version = 1
+name = "dataplane-rtt-echo"
+resource_files = ["dataplane-resources.toml"]
+state_order = ["establish", "rtt_data", "rtt_frag"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."DataPlane::Bench"]
+allocation = "reserved_per_run"
+
+[roles.pingers]
+application_ref = "DataPlane::PingClient"
+count = 1
+node = "ping_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.echoers]
+application_ref = "DataPlane::EchoServer"
+count = 1
+node = "echo_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish]
+members = ["pingers", "echoers"]
+entry = [{ operation = "create_and_enable", roles = ["pingers", "echoers"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true
+
+[states.rtt_data]
+members = ["pingers", "echoers"]
+entry = []
+completion = "duration"
+duration = "2s"
+timeout = "15s"
+
+[states.rtt_data.workload]
+kind = "rtt_echo"
+payload_bytes = 128
+rate_hz = 100
+reply_topic = "Pong"
+
+[states.rtt_frag]
+members = ["pingers", "echoers"]
+entry = []
+completion = "duration"
+duration = "2s"
+timeout = "20s"
+
+[states.rtt_frag.workload]
+kind = "rtt_echo"
+payload_bytes = 16384
+rate_hz = 25
+reply_topic = "Pong"

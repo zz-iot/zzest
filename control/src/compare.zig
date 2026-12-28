@@ -25,12 +25,27 @@ pub const MetricDelta = struct {
     cand_mean_ns: f64,
 };
 
+pub const WorkloadDelta = struct {
+    state_name: []const u8,
+    workload_kind: []const u8,
+    payload_bytes: u32,
+    base_samples_per_sec: f64,
+    cand_samples_per_sec: f64,
+    base_mib_per_sec: f64,
+    cand_mib_per_sec: f64,
+    base_lost: u64,
+    cand_lost: u64,
+    base_corrupt: u64,
+    cand_corrupt: u64,
+};
+
 pub const CompareResult = struct {
     arena: std.heap.ArenaAllocator,
     compatible: bool,
     incompatibilities: []const []const u8,
     warnings: []const []const u8,
     deltas: []const MetricDelta,
+    workload_deltas: []const WorkloadDelta = &.{},
     base_overall_pass: bool,
     cand_overall_pass: bool,
     base_scenario: []const u8,
@@ -108,6 +123,32 @@ pub const CompareResult = struct {
             });
         }
 
+        if (self.workload_deltas.len > 0) {
+            try w.writeAll("\nWorkload Deltas:\n");
+            for (self.workload_deltas) |wd| {
+                const sps_diff = wd.cand_samples_per_sec - wd.base_samples_per_sec;
+                const mib_diff = wd.cand_mib_per_sec - wd.base_mib_per_sec;
+                try w.print(
+                    "  {s} ({s}, {d}B): {d:.1}->{d:.1} samples/s ({d:.1}) {d:.3}->{d:.3} MiB/s ({d:.3}) lost={d}->{d} corrupt={d}->{d}\n",
+                    .{
+                        wd.state_name,
+                        wd.workload_kind,
+                        wd.payload_bytes,
+                        wd.base_samples_per_sec,
+                        wd.cand_samples_per_sec,
+                        sps_diff,
+                        wd.base_mib_per_sec,
+                        wd.cand_mib_per_sec,
+                        mib_diff,
+                        wd.base_lost,
+                        wd.cand_lost,
+                        wd.base_corrupt,
+                        wd.cand_corrupt,
+                    },
+                );
+            }
+        }
+
         return out.toOwnedSlice();
     }
 
@@ -173,6 +214,29 @@ pub const CompareResult = struct {
                 try w.writeAll("      \"baseline_mean_ns\": null,\n");
                 try w.writeAll("      \"candidate_mean_ns\": null\n");
             }
+            try w.writeAll("    }");
+        }
+        try w.writeAll("\n  ],\n");
+
+        try w.writeAll("  \"workloads\": [\n");
+        for (self.workload_deltas, 0..) |wd, i| {
+            if (i > 0) try w.writeAll(",\n");
+            try w.writeAll("    {\n");
+            try w.writeAll("      \"state_name\": ");
+            try report_mod.writeJsonStr(w, wd.state_name);
+            try w.writeAll(",\n");
+            try w.writeAll("      \"workload_kind\": ");
+            try report_mod.writeJsonStr(w, wd.workload_kind);
+            try w.writeAll(",\n");
+            try w.print("      \"payload_bytes\": {d},\n", .{wd.payload_bytes});
+            try w.print("      \"baseline_samples_per_sec\": {d:.3},\n", .{wd.base_samples_per_sec});
+            try w.print("      \"candidate_samples_per_sec\": {d:.3},\n", .{wd.cand_samples_per_sec});
+            try w.print("      \"baseline_mebibytes_per_sec\": {d:.3},\n", .{wd.base_mib_per_sec});
+            try w.print("      \"candidate_mebibytes_per_sec\": {d:.3},\n", .{wd.cand_mib_per_sec});
+            try w.print("      \"baseline_lost\": \"{d}\",\n", .{wd.base_lost});
+            try w.print("      \"candidate_lost\": \"{d}\",\n", .{wd.cand_lost});
+            try w.print("      \"baseline_corrupt\": \"{d}\",\n", .{wd.base_corrupt});
+            try w.print("      \"candidate_corrupt\": \"{d}\"\n", .{wd.cand_corrupt});
             try w.writeAll("    }");
         }
         try w.writeAll("\n  ]\n}\n");
@@ -330,12 +394,41 @@ pub fn compareReports(
         });
     }
 
+    // Compute per-workload throughput deltas.
+    var wl_deltas: std.ArrayList(WorkloadDelta) = .empty;
+    for (base.workloads.slice()) |bw| {
+        var found: ?types.WorkloadReport = null;
+        for (cand.workloads.slice()) |cw| {
+            if (std.mem.eql(u8, bw.state_name.slice(), cw.state_name.slice()) and
+                std.mem.eql(u8, bw.workload_kind.slice(), cw.workload_kind.slice()))
+            {
+                found = cw;
+                break;
+            }
+        }
+        const cw = found orelse types.WorkloadReport{};
+        try wl_deltas.append(a, .{
+            .state_name = try a.dupe(u8, bw.state_name.slice()),
+            .workload_kind = try a.dupe(u8, bw.workload_kind.slice()),
+            .payload_bytes = bw.payload_bytes,
+            .base_samples_per_sec = bw.samples_per_sec,
+            .cand_samples_per_sec = if (found != null) cw.samples_per_sec else 0.0,
+            .base_mib_per_sec = bw.mebibytes_per_sec,
+            .cand_mib_per_sec = if (found != null) cw.mebibytes_per_sec else 0.0,
+            .base_lost = bw.samples_lost,
+            .cand_lost = if (found != null) cw.samples_lost else 0,
+            .base_corrupt = bw.payload_corrupt,
+            .cand_corrupt = if (found != null) cw.payload_corrupt else 0,
+        });
+    }
+
     return .{
         .arena = arena,
         .compatible = incomp.items.len == 0,
         .incompatibilities = try incomp.toOwnedSlice(a),
         .warnings = try warns.toOwnedSlice(a),
         .deltas = try deltas.toOwnedSlice(a),
+        .workload_deltas = try wl_deltas.toOwnedSlice(a),
         .base_overall_pass = base.overall_pass,
         .cand_overall_pass = cand.overall_pass,
         .base_scenario = try a.dupe(u8, base.scenario_name.slice()),
