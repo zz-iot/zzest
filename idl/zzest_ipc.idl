@@ -195,6 +195,7 @@ module zzest_ipc {
         unsigned long long rtt_max_ns;
         double             rtt_mean_ns;
         double             rtt_m2;
+        boolean            rtt_bins_truncated;
         HistBinCountSeq    rtt_bins;
     };
 

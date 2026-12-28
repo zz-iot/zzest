@@ -875,6 +875,7 @@ fn planDecoded(
 
     const states = try a.alloc(StatePlan, raw_order.len);
     var peak_expected_pairs: u64 = 0;
+    var workload_state_count: usize = 0;
     var total_graph_edges: u64 = 0;
     const base_state_overhead: u64 = 4096 + @as(u64, raw_order.len) * 256;
 
@@ -1014,6 +1015,17 @@ fn planDecoded(
             const reply_topic = wl.reply_topic orelse "";
             if (reply_topic.len > 128) {
                 return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "reply_topic" });
+            }
+            if (wl.kind != .none) {
+                workload_state_count += 1;
+                if (workload_state_count > 16) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.BudgetExceeded, &.{ "states", sk, "workload" });
+                }
+                if (duration_ns) |d_ns| {
+                    if (d_ns < std.time.ns_per_ms or d_ns / std.time.ns_per_ms > std.math.maxInt(u32)) {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "duration" });
+                    }
+                }
             }
             switch (wl.kind) {
                 .none => {},

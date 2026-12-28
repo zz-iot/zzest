@@ -138,13 +138,17 @@ pub fn exportHistogramInto(hist: *const common.stats.Histogram, out: *ipc.Worklo
     out.rtt_max_ns = hist.moments.max_ns;
     out.rtt_mean_ns = hist.moments.mean;
     out.rtt_m2 = hist.moments.m2;
+    out.rtt_bins_truncated = false;
     out.rtt_bins.len = 0;
     for (hist.bins, 0..) |c, i| {
         if (c == 0) continue;
         out.rtt_bins.append(.{
             .bin = @intCast(i),
             .count = c,
-        }) catch break;
+        }) catch {
+            out.rtt_bins_truncated = true;
+            break;
+        };
     }
 }
 
@@ -197,11 +201,11 @@ pub fn runThroughputWriter(
             continue;
         }
 
-        seq += 1;
-        const crc = stampPayload(payload_buf, process_id, seq);
+        const next_seq = seq + 1;
+        const crc = stampPayload(payload_buf, process_id, next_seq);
         const send_ns = common.clock.monotonicNs(io);
         const sample = probe_gen.zzest.WorkloadSample{
-            .seq = seq,
+            .seq = next_seq,
             .sender_id = process_id,
             .send_ns = send_ns,
             .payload_crc = crc,
@@ -213,10 +217,11 @@ pub fn runThroughputWriter(
             },
         };
         writer.write(sample, DDS.HANDLE_NIL) catch {
-            // Brief backoff on transient send backpressure / queue full.
+            // Brief backoff on transient send backpressure / queue full without advancing seq.
             common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
             continue;
         };
+        seq = next_seq;
         samples_sent += 1;
         bytes_sent += payload_len;
         if (period_ns > 0) {
@@ -225,8 +230,10 @@ pub fn runThroughputWriter(
     }
 
     const end_ns = common.clock.monotonicNs(io);
-    // Brief settle so in-flight reliable fragments drain before END_STATE.
-    if (samples_sent > 0) common.clock.sleepNs(io, 50 * std.time.ns_per_ms);
+    // Brief settle clamped to remaining state deadline so in-flight reliable fragments drain.
+    if (samples_sent > 0 and end_ns < deadline_ns) {
+        common.clock.sleepNs(io, @min(50 * std.time.ns_per_ms, deadline_ns - end_ns));
+    }
 
     return .{
         .ok = samples_sent > 0 or (max_samples == 0 and dur_ns == 0),
@@ -271,7 +278,7 @@ pub fn runThroughputReader(
 
     while (true) {
         var got_any = false;
-        while (true) {
+        while (common.clock.monotonicNs(io) < stop_ns) {
             var sample: probe_gen.zzest.WorkloadSample = .{};
             var info: DDS.SampleInfo = undefined;
             const got = reader.take_next_sample(&sample, &info) catch break;
@@ -284,6 +291,7 @@ pub fn runThroughputReader(
             if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
                 payload_corrupt += 1;
             }
+            if (expected_total > 0 and tracker.samples_received >= expected_total) break;
         }
         if (expected_total > 0 and tracker.samples_received >= expected_total) break;
         if (common.clock.monotonicNs(io) >= stop_ns) break;
@@ -292,8 +300,12 @@ pub fn runThroughputReader(
 
     const end_ns = common.clock.monotonicNs(io);
     const measured_dur = if (dur_ns > 0) @min(end_ns -| start_ns, dur_ns) else (end_ns -| start_ns);
+    const delivery_ok = if (expected_total > 0)
+        tracker.samples_received >= expected_total
+    else
+        (cmd.expected_peers == 0 or tracker.samples_received > 0);
     return .{
-        .ok = payload_corrupt == 0 and (expected_total == 0 or tracker.samples_received >= expected_total),
+        .ok = payload_corrupt == 0 and delivery_ok,
         .result = .{
             .state_id = cmd.header.state_id,
             .occurrence_epoch = cmd.header.occurrence_epoch,
@@ -327,8 +339,11 @@ pub fn runRttPing(
     var hist = try common.stats.Histogram.init(alloc);
     defer hist.deinit();
 
-    // Brief settle so companion reply topic finishes SEDP matching before first ping.
-    common.clock.sleepNs(io, 150 * std.time.ns_per_ms);
+    // Brief settle clamped to deadline so companion reply topic finishes SEDP matching before first ping.
+    const settle_now = common.clock.monotonicNs(io);
+    if (settle_now < deadline_ns) {
+        common.clock.sleepNs(io, @min(150 * std.time.ns_per_ms, deadline_ns - settle_now));
+    }
 
     const start_ns = common.clock.monotonicNs(io);
     const dur_ns: u64 = if (cmd.workload_duration_ms > 0)
@@ -365,11 +380,11 @@ pub fn runRttPing(
             continue;
         }
 
-        seq += 1;
-        const crc = stampPayload(payload_buf, process_id, seq);
+        const next_seq = seq + 1;
+        const crc = stampPayload(payload_buf, process_id, next_seq);
         const t_send = common.clock.monotonicNs(io);
         const sample = probe_gen.zzest.WorkloadSample{
-            .seq = seq,
+            .seq = next_seq,
             .sender_id = process_id,
             .send_ns = t_send,
             .payload_crc = crc,
@@ -384,16 +399,17 @@ pub fn runRttPing(
             common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
             continue;
         };
+        seq = next_seq;
         samples_sent += 1;
         bytes_sent += payload_len;
 
-        // Wait for matching echo reply (bounded by min(1s, stop_ns)).
+        // Wait for matching echo reply (bounded by min(1s, stop_ns), checked every iteration).
         const reply_deadline = @min(
             std.math.add(u64, t_send, 1 * std.time.ns_per_s) catch stop_ns,
             stop_ns,
         );
         var got_reply = false;
-        while (true) {
+        while (common.clock.monotonicNs(io) < reply_deadline) {
             var reply: probe_gen.zzest.WorkloadSample = .{};
             var info: DDS.SampleInfo = undefined;
             const got = reply_reader.take_next_sample(&reply, &info) catch false;
@@ -414,7 +430,6 @@ pub fn runRttPing(
                     break;
                 }
             } else {
-                if (common.clock.monotonicNs(io) >= reply_deadline) break;
                 common.clock.sleepNs(io, 200 * std.time.ns_per_us);
             }
         }
@@ -480,7 +495,7 @@ pub fn runRttEcho(
 
     while (true) {
         var got_any = false;
-        while (true) {
+        while (common.clock.monotonicNs(io) < stop_ns) {
             var sample: probe_gen.zzest.WorkloadSample = .{};
             var info: DDS.SampleInfo = undefined;
             const got = reader.take_next_sample(&sample, &info) catch break;
@@ -497,6 +512,7 @@ pub fn runRttEcho(
             reply_writer.write(sample, DDS.HANDLE_NIL) catch continue;
             samples_sent += 1;
             bytes_sent += sample.payload._length;
+            if (expected_total > 0 and samples_sent >= expected_total) break;
         }
         if (expected_total > 0 and samples_sent >= expected_total) break;
         if (common.clock.monotonicNs(io) >= stop_ns) break;
@@ -598,7 +614,7 @@ pub fn runTransientLocalCatchupReader(
 
     while (true) {
         var got_any = false;
-        while (true) {
+        while (common.clock.monotonicNs(io) < deadline_ns) {
             var sample: probe_gen.zzest.WorkloadSample = .{};
             var info: DDS.SampleInfo = undefined;
             const got = reader.take_next_sample(&sample, &info) catch break;
@@ -624,7 +640,7 @@ pub fn runTransientLocalCatchupReader(
         }
         if (has_complete) break;
         if (common.clock.monotonicNs(io) >= deadline_ns) break;
-        if (!got_any) common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
+        if (!got_any) common.clock.sleepNs(io, 200 * std.time.ns_per_us);
     }
 
     const end_ns = common.clock.monotonicNs(io);
@@ -732,4 +748,132 @@ test "workload: exportHistogramInto roundtrips into common.stats.Histogram.merge
     try std.testing.expectEqual(h1.moments.min_ns, h2.moments.min_ns);
     try std.testing.expectEqual(h1.moments.max_ns, h2.moments.max_ns);
     try std.testing.expectEqual(h1.quantile(0.50).?.midpoint_ns, h2.quantile(0.50).?.midpoint_ns);
+    try std.testing.expect(!res.rtt_bins_truncated);
+
+    // More than 512 occupied bins must set rtt_bins_truncated = true.
+    var wide = try common.stats.Histogram.init(alloc);
+    defer wide.deinit();
+    for (0..520) |b| wide.recordUnsigned(@intCast(b));
+    var wide_res: ipc.WorkloadStateResult = .{};
+    exportHistogramInto(&wide, &wide_res);
+    try std.testing.expect(wide_res.rtt_bins_truncated);
+    try std.testing.expectEqual(@as(usize, 512), wide_res.rtt_bins.len);
+}
+
+test "workload: in-process loopback DDS throughput, rtt_echo, and transient_local catchup with DATA_FRAG" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var factory = try zzdds.createFactory();
+    defer factory.deinit();
+    const dpf = factory.toDDSFactory();
+
+    const dp_w = dpf.create_participant(93, .{}, null, 0);
+    try std.testing.expect(dp_w.ptr != zzdds.dcps.NIL_PTR);
+    defer {
+        _ = dp_w.delete_contained_entities();
+        _ = dpf.delete_participant(dp_w);
+    }
+    const dp_r = dpf.create_participant(93, .{}, null, 0);
+    try std.testing.expect(dp_r.ptr != zzdds.dcps.NIL_PTR);
+    defer {
+        _ = dp_r.delete_contained_entities();
+        _ = dpf.delete_participant(dp_r);
+    }
+
+    try std.testing.expect(probe_gen.zzest.WorkloadSampleTypeSupport.register(dp_w, common.fixture.WORKLOAD_TYPE_NAME, alloc));
+    try std.testing.expect(probe_gen.zzest.WorkloadSampleTypeSupport.register(dp_r, common.fixture.WORKLOAD_TYPE_NAME, alloc));
+
+    const qos = zzdds.qos_profiles.EndpointQos{
+        .reliability = .RELIABLE_RELIABILITY_QOS,
+        .durability = .TRANSIENT_LOCAL_DURABILITY_QOS,
+        .history_kind = .KEEP_LAST_HISTORY_QOS,
+        .history_depth = 32,
+        .max_samples = 64,
+        .max_samples_per_instance = 64,
+    };
+    var dw_qos = zzdds.qos_profiles.defaultDataWriterQos();
+    qos.apply(&dw_qos);
+    var dr_qos: DDS.DataReaderQos = .{};
+    qos.apply(&dr_qos);
+
+    const t_w = dp_w.create_topic("WlLoop", common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+    _ = dp_r.create_topic("WlLoop", common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+    const t_rep_w = dp_r.create_topic("WlLoopReply", common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+    _ = dp_w.create_topic("WlLoopReply", common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+
+    const pub_w = dp_w.create_publisher(.{}, null, 0);
+    const sub_r = dp_r.create_subscriber(.{}, null, 0);
+    const pub_rep = dp_r.create_publisher(.{}, null, 0);
+    const sub_rep = dp_w.create_subscriber(.{}, null, 0);
+
+    var dw = probe_gen.zzest.WorkloadSampleDataWriter.init(pub_w.create_datawriter(t_w, dw_qos, null, 0), alloc);
+    var dr = probe_gen.zzest.WorkloadSampleDataReader.init(sub_r.create_datareader(dp_r.lookup_topicdescription("WlLoop"), dr_qos, null, 0), alloc);
+    var rep_dw = probe_gen.zzest.WorkloadSampleDataWriter.init(pub_rep.create_datawriter(t_rep_w, dw_qos, null, 0), alloc);
+    var rep_dr = probe_gen.zzest.WorkloadSampleDataReader.init(sub_rep.create_datareader(dp_w.lookup_topicdescription("WlLoopReply"), dr_qos, null, 0), alloc);
+
+    // Wait briefly for loopback SPDP/SEDP match.
+    common.clock.sleepNs(io, 200 * std.time.ns_per_ms);
+    const deadline = common.clock.monotonicNs(io) + 5 * std.time.ns_per_s;
+
+    // 1. Throughput (4 KiB DATA_FRAG, 5 samples)
+    var cmd = ipc.Command{
+        .expected_peers = 1,
+        .workload_kind = WORKLOAD_THROUGHPUT,
+        .workload_payload_bytes = 4096,
+        .workload_rate_hz = 200,
+        .workload_sample_count = 5,
+        .workload_duration_ms = 0,
+    };
+    const tp_w = try runThroughputWriter(io, alloc, &dw, 1, cmd, deadline);
+    try std.testing.expect(tp_w.ok);
+    try std.testing.expectEqual(@as(u64, 5), tp_w.result.samples_sent);
+    const tp_r = runThroughputReader(io, alloc, &dr, cmd, deadline);
+    try std.testing.expect(tp_r.ok);
+    try std.testing.expectEqual(@as(u64, 5), tp_r.result.samples_received);
+    try std.testing.expectEqual(@as(u64, 0), tp_r.result.payload_corrupt);
+
+    // 2. RTT echo (4 KiB DATA_FRAG, 3 pings) with echoer on a background thread.
+    cmd.workload_kind = WORKLOAD_RTT_ECHO;
+    cmd.workload_sample_count = 3;
+    cmd.workload_rate_hz = 0;
+    const EchoCtx = struct {
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        dr: *probe_gen.zzest.WorkloadSampleDataReader,
+        rep_dw: *probe_gen.zzest.WorkloadSampleDataWriter,
+        cmd: ipc.Command,
+        deadline: u64,
+        out: RunOutcome = undefined,
+        fn run(self: *@This()) void {
+            self.out = runRttEcho(self.io, self.alloc, self.dr, self.rep_dw, self.cmd, self.deadline);
+        }
+    };
+    var ectx = EchoCtx{ .io = io, .alloc = alloc, .dr = &dr, .rep_dw = &rep_dw, .cmd = cmd, .deadline = deadline };
+    const th = try std.Thread.spawn(.{}, EchoCtx.run, .{&ectx});
+    const ping_out = try runRttPing(io, alloc, &dw, &rep_dr, 1, cmd, deadline);
+    th.join();
+    try std.testing.expect(ping_out.ok);
+    try std.testing.expectEqual(@as(u64, 3), ping_out.result.rtt_valid_count);
+    try std.testing.expect(ectx.out.ok);
+
+    // 3. TRANSIENT_LOCAL prepopulate + catch-up (4 KiB DATA_FRAG, 4 samples).
+    const t_cu_w = dp_w.create_topic("WlCatchup", common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+    var cu_dw = probe_gen.zzest.WorkloadSampleDataWriter.init(pub_w.create_datawriter(t_cu_w, dw_qos, null, 0), alloc);
+    cmd.workload_kind = WORKLOAD_TL_PREPOPULATE;
+    cmd.workload_sample_count = 4;
+    const pre_out = try runTransientLocalPrepopulate(io, alloc, &cu_dw, 2, cmd, deadline);
+    try std.testing.expect(pre_out.ok);
+    try std.testing.expectEqual(@as(u64, 4), pre_out.result.samples_sent);
+
+    const t_cu_r = dp_r.create_topic("WlCatchup", common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+    _ = t_cu_r;
+    const cu_start = common.clock.monotonicNs(io);
+    var cu_dr = probe_gen.zzest.WorkloadSampleDataReader.init(sub_r.create_datareader(dp_r.lookup_topicdescription("WlCatchup"), dr_qos, null, 0), alloc);
+    cmd.workload_kind = WORKLOAD_TL_CATCHUP;
+    const cu_out = runTransientLocalCatchupReader(io, alloc, &cu_dr, cu_start, cmd, deadline);
+    try std.testing.expect(cu_out.ok);
+    try std.testing.expectEqual(@as(u64, 4), cu_out.result.samples_received);
+    try std.testing.expect(cu_out.result.has_catchup_first);
+    try std.testing.expect(cu_out.result.has_catchup_complete);
 }

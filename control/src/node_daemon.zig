@@ -1396,6 +1396,7 @@ fn stageLiveNodeArtifact(
                 .rtt_max_ns = wl.rtt_max_ns,
                 .rtt_mean_ns = wl.rtt_mean_ns,
                 .rtt_m2 = wl.rtt_m2,
+                .rtt_bins_truncated = wl.rtt_bins_truncated,
                 .rtt_bins = bins,
             };
         }
@@ -1792,12 +1793,57 @@ test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining,
         s.terminateAndCleanup(io, alloc);
     }
 
+    // Attach a synthetic worker report containing a WorkloadStateResult to exercise
+    // workload + sparse RTT bin forwarding in stageLiveNodeArtifact.
+    const synth_rep = try alloc.create(ipc.WorkerReport);
+    synth_rep.* = .{
+        .candidate_version = try ipc_codec.makeBoundedStr(128, "zzdds-test"),
+        .worker_build_mode = try ipc_codec.makeBoundedStr(32, "debug"),
+        .clock_source = try ipc_codec.makeBoundedStr(64, "CLOCK_MONOTONIC"),
+    };
+    var synth_wl = ipc.WorkloadStateResult{
+        .state_id = 1,
+        .occurrence_epoch = 1,
+        .workload_kind = 2,
+        .payload_bytes = 64,
+        .duration_ns = 1_000_000,
+        .samples_sent = 1,
+        .samples_received = 1,
+        .has_catchup_first = true,
+        .catchup_first_ns = 100,
+        .has_catchup_complete = true,
+        .catchup_complete_ns = 200,
+        .rtt_valid_count = 1,
+    };
+    try synth_wl.rtt_bins.append(.{ .bin = 10, .count = 1 });
+    try synth_rep.workloads.append(synth_wl);
+
+    run.workers = try alloc.alloc(ManagedWorker, 1);
+    run.workers[0] = .{
+        .plan_proc = .{
+            .process_id = 1,
+            .role_index = 0,
+            .role = .writer,
+            .participant_count = 1,
+            .entity_count = 1,
+            .entity_id_base = 1,
+            .best_effort = false,
+            .transient_local = false,
+            .history_depth = 1,
+            .topic_name = "Stream",
+        },
+        .report = synth_rep,
+    };
+
     try stageLiveNodeArtifact(io, alloc, cfg, node_inc, @splat(0xbb), &run);
     try std.testing.expect(run.artifact_bytes != null);
 
     var decoded = try node_plan.NodeArtifact.decode(alloc, run.artifact_bytes.?);
     defer decoded.deinit();
     try std.testing.expectEqual(@as(u32, 2), decoded.service_count);
+    try std.testing.expectEqual(@as(usize, 1), decoded.workers.len);
+    try std.testing.expectEqual(@as(usize, 1), decoded.workers[0].workloads.len);
+    try std.testing.expectEqual(@as(usize, 1), decoded.workers[0].workloads[0].rtt_bins.len);
     try std.testing.expect(decoded.services_wall_ns != null);
     try std.testing.expect(decoded.services_peak_rss_bytes != null);
 

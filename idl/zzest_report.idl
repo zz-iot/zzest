@@ -116,7 +116,7 @@ module zzest_report {
     };
 
     typedef sequence<StateReport, 1024>   StateReportSeq;
-    typedef sequence<MetricReport, 32>    MetricReportSeq;
+    typedef sequence<MetricReport, 64>    MetricReportSeq;
     typedef sequence<NodeReport, 64>      NodeReportSeq;
     typedef sequence<WorkloadReport, 32>  WorkloadReportSeq;
 
