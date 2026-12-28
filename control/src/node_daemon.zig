@@ -115,6 +115,7 @@ const ManagedService = struct {
     accumulated_wall_ns: u64 = 0,
     has_accumulated_wall: bool = false,
     stopped: bool = false,
+    starting: bool = false,
     stdout_log: LogBuffer = .{},
     stderr_log: LogBuffer = .{},
 
@@ -201,7 +202,6 @@ const ManagedService = struct {
             const grace_deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), @as(u64, grace) * std.time.ns_per_ms) catch std.math.maxInt(u64);
             const deadline_ns = @min(grace_deadline_ns, outer_deadline_ns);
             var gone = false;
-            var cancelled_err: ?anyerror = null;
             while (true) {
                 self.drainLogs(io, alloc, capture);
                 if (ch.tryPollGroupGone(io)) {
@@ -209,10 +209,10 @@ const ManagedService = struct {
                     break;
                 }
                 if (cancel_ctx) |cctx| {
-                    pollMgmtWhileBusy(io, alloc, cctx.ep, cctx.node_inc, cctx.run, cctx.preempted, cctx.released) catch |err| {
-                        cancelled_err = err;
-                        break;
-                    };
+                    // On cancellation or lease expiry, `pollMgmtWhileBusy` already
+                    // tears down and frees `run.services` (including `self`), so
+                    // return immediately without touching `self` again.
+                    try pollMgmtWhileBusy(io, alloc, cctx.ep, cctx.node_inc, cctx.run, cctx.preempted, cctx.released);
                 }
                 if (common.clock.monotonicNs(io) >= deadline_ns) break;
                 const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
@@ -224,12 +224,6 @@ const ManagedService = struct {
             self.drainLogs(io, alloc, capture);
             self.closePipes(io);
             self.child = null;
-            if (self.config_path) |path| {
-                std.Io.Dir.cwd().deleteFile(io, path) catch {};
-                alloc.free(path);
-                self.config_path = null;
-            }
-            if (cancelled_err) |err| return err;
         }
         if (self.config_path) |path| {
             std.Io.Dir.cwd().deleteFile(io, path) catch {};
@@ -409,6 +403,7 @@ const ActiveRun = struct {
 
     fn drainAllLogs(self: *ActiveRun, io: std.Io, alloc: std.mem.Allocator) void {
         for (self.services) |*s| {
+            if (s.starting) continue;
             s.drainLogs(io, alloc, self.capture_logs);
         }
         for (self.workers) |*w| {
@@ -1077,7 +1072,14 @@ fn executeWorkerPhase(
 
     switch (cmd.kind) {
         .CMD_LAUNCH => {
-            try launchLocalServices(io, alloc, cfg, node_inc, run, np, deadline_ns);
+            const cctx = CancelCtx{
+                .ep = ep,
+                .node_inc = node_inc,
+                .run = run,
+                .preempted = preempted,
+                .released = released,
+            };
+            try launchLocalServices(io, alloc, cfg, node_inc, run, np, deadline_ns, cctx);
             try launchLocalWorkers(io, alloc, ep, frame_buf, cfg, node_inc, run, np, deadline_ns, preempted, released);
             // Capture baseline CPU/RSS samples at run start (before state 1).
             sampleResourcesInto(io, alloc, run, true);
@@ -1349,6 +1351,10 @@ fn startManagedService(
         .stderr = .pipe,
     });
     s.stopped = false;
+    s.starting = true;
+    defer if (run.services.len > idx) {
+        run.services[idx].starting = false;
+    };
 
     // Wait for `zzdds-broker` startup log line ("zzdds-broker listening on ")
     // bounded by min(broker_ready_timeout_ms, remaining deadline).
@@ -1415,6 +1421,7 @@ fn launchLocalServices(
     run: *ActiveRun,
     np: *const node_plan.NodePlan,
     deadline_ns: u64,
+    cancel_ctx: ?CancelCtx,
 ) !void {
     if (np.services.len == 0 or run.services.len > 0) return;
     const broker_bin = cfg.broker_bin orelse return error.BrokerBinaryNotConfigured;
@@ -1426,7 +1433,7 @@ fn launchLocalServices(
     errdefer run.teardownServices(io, alloc);
 
     for (run.services, 0..) |*s, idx| {
-        try startManagedService(io, alloc, cfg, broker_bin, node_inc, run, np, s, idx, deadline_ns, null);
+        try startManagedService(io, alloc, cfg, broker_bin, node_inc, run, np, s, idx, deadline_ns, cancel_ctx);
     }
 }
 
@@ -2232,7 +2239,7 @@ test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining,
     defer run_err.deinit(io, alloc);
     try std.testing.expectError(
         error.BrokerBinaryNotConfigured,
-        launchLocalServices(io, alloc, .{ .node_label = "broker_host", .worker_bin = mock_path, .broker_bin = null }, node_inc, &run_err, &np, deadline_ns),
+        launchLocalServices(io, alloc, .{ .node_label = "broker_host", .worker_bin = mock_path, .broker_bin = null }, node_inc, &run_err, &np, deadline_ns, null),
     );
 
     // 2) Full managed broker lifecycle: launch, ready-probe (TCP + UDP), resource sample, finalize, artifact stage, teardown.
@@ -2263,9 +2270,9 @@ test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining,
     };
     defer run.deinit(io, alloc);
 
-    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns, null);
     // Calling launchLocalServices a second time is an idempotent no-op.
-    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns, null);
     try std.testing.expectEqual(@as(usize, 2), run.services.len);
 
     sampleResourcesInto(io, alloc, &run, true);
@@ -2367,7 +2374,7 @@ test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining,
     };
     try std.testing.expectError(
         error.BrokerReadyTimeout,
-        launchLocalServices(io, alloc, .{ .node_label = "broker_host", .worker_bin = mock_path, .broker_bin = silent_path }, node_inc, &run_to, &np_one, short_deadline),
+        launchLocalServices(io, alloc, .{ .node_label = "broker_host", .worker_bin = mock_path, .broker_bin = silent_path }, node_inc, &run_to, &np_one, short_deadline, null),
     );
     try std.testing.expectEqual(@as(usize, 0), run_to.services.len);
 }
@@ -2446,7 +2453,7 @@ test "node_daemon: M7 capture_logs captures worker and broker stdout/stderr into
     };
     defer run.deinit(io, alloc);
 
-    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns, null);
 
     // Spawn a synthetic worker process that prints to stdout+stderr and exits cleanly.
     const synth_rep = try alloc.create(ipc.WorkerReport);
@@ -2629,7 +2636,7 @@ test "node_daemon: M8 applyServiceActions stop/restart and ManagedWorker.killAbr
     };
     defer run.deinit(io, alloc);
 
-    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns, null);
     const pid_before = run.services[0].child.?.osPid().?;
 
     // stop_service terminates the broker and marks stopped = true.
