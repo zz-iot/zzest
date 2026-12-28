@@ -88,6 +88,7 @@ pub const SenderTracker = struct {
     samples_lost: u64 = 0,
     samples_out_of_order: u64 = 0,
     samples_duplicate: u64 = 0,
+    exact_overflow: bool = false,
 
     pub fn init(mode: Mode) SenderTracker {
         return .{ .mode = mode };
@@ -102,9 +103,10 @@ pub const SenderTracker = struct {
         }
     }
 
-    fn ensureExactBit(e: *Entry, alloc: std.mem.Allocator, bit_idx: usize) bool {
+    fn ensureExactBit(self: *SenderTracker, e: *Entry, alloc: std.mem.Allocator, bit_idx: usize) bool {
         if (bit_idx >= MAX_EXACT_BITS) {
             e.exact_fallback = true;
+            self.exact_overflow = true;
             return false;
         }
         if (bit_idx < e.seen_bits.bit_length) return true;
@@ -115,6 +117,7 @@ pub const SenderTracker = struct {
         }
         e.seen_bits.resize(alloc, new_cap, false) catch {
             e.exact_fallback = true;
+            self.exact_overflow = true;
             return false;
         };
         return bit_idx < e.seen_bits.bit_length;
@@ -142,7 +145,7 @@ pub const SenderTracker = struct {
                     };
                     if (self.mode == .exact) {
                         const bit_idx: usize = std.math.cast(usize, seq - 1) orelse MAX_EXACT_BITS;
-                        if (ensureExactBit(e, alloc, bit_idx)) {
+                        if (self.ensureExactBit(e, alloc, bit_idx)) {
                             e.seen_bits.set(bit_idx);
                         }
                     }
@@ -169,7 +172,7 @@ pub const SenderTracker = struct {
             }
             if (use_exact) {
                 const bit_idx: usize = std.math.cast(usize, seq - 1) orelse MAX_EXACT_BITS;
-                if (ensureExactBit(e, alloc, bit_idx)) {
+                if (self.ensureExactBit(e, alloc, bit_idx)) {
                     e.seen_bits.set(bit_idx);
                 }
             }
@@ -389,7 +392,7 @@ pub fn runThroughputReader(
     else
         (cmd.expected_peers == 0 or tracker.samples_received > 0);
     return .{
-        .ok = payload_corrupt == 0 and delivery_ok,
+        .ok = payload_corrupt == 0 and delivery_ok and !tracker.exact_overflow,
         .result = .{
             .state_id = cmd.header.state_id,
             .occurrence_epoch = cmd.header.occurrence_epoch,
@@ -402,6 +405,7 @@ pub fn runThroughputReader(
             .samples_out_of_order = tracker.samples_out_of_order,
             .samples_duplicate = tracker.samples_duplicate,
             .payload_corrupt = payload_corrupt,
+            .seq_tracking_overflow = tracker.exact_overflow,
         },
     };
 }
@@ -730,7 +734,7 @@ pub fn runTransientLocalCatchupReader(
 
     const end_ns = common.clock.monotonicNs(io);
     return .{
-        .ok = has_complete and payload_corrupt == 0 and tracker.samples_lost == 0,
+        .ok = has_complete and payload_corrupt == 0 and tracker.samples_lost == 0 and !tracker.exact_overflow,
         .result = .{
             .state_id = cmd.header.state_id,
             .occurrence_epoch = cmd.header.occurrence_epoch,
@@ -743,6 +747,7 @@ pub fn runTransientLocalCatchupReader(
             .samples_out_of_order = tracker.samples_out_of_order,
             .samples_duplicate = tracker.samples_duplicate,
             .payload_corrupt = payload_corrupt,
+            .seq_tracking_overflow = tracker.exact_overflow,
             .has_catchup_first = has_first,
             .catchup_first_ns = first_ns,
             .has_catchup_complete = has_complete,
@@ -801,6 +806,10 @@ test "workload: SenderTracker exact and conservative window64 modes" {
     exact.observe(alloc, 1, 1);
     try std.testing.expectEqual(@as(u64, 1), exact.samples_out_of_order);
     try std.testing.expectEqual(@as(u64, 0), exact.samples_lost);
+    try std.testing.expect(!exact.exact_overflow);
+    // Exceeding MAX_EXACT_BITS must flag exact_overflow rather than silently switching modes.
+    exact.observe(alloc, 1, SenderTracker.MAX_EXACT_BITS + 1);
+    try std.testing.expect(exact.exact_overflow);
 
     // 2) Conservative window64 mode: zero allocation; out-of-window arrivals
     //    (>63 behind last_seq) are conservatively counted as non-unique duplicates

@@ -310,6 +310,7 @@ pub fn buildRunReport(
         var total_corrupt: u64 = 0;
         var max_dur_ns: u64 = 0;
         var rtt_truncated = false;
+        var seq_overflow = false;
 
         var rtt_hist = try common.stats.Histogram.init(alloc);
         defer rtt_hist.deinit();
@@ -334,6 +335,7 @@ pub fn buildRunReport(
                     if (wl.catchup_first_ns) |v| catchup_first_hist.recordUnsigned(v);
                     if (wl.catchup_complete_ns) |v| catchup_complete_hist.recordUnsigned(v);
                     if (wl.rtt_bins_truncated) rtt_truncated = true;
+                    if (wl.seq_tracking_overflow) seq_overflow = true;
                     if (wl.rtt_valid_count > 0 or wl.rtt_invalid_count > 0 or wl.rtt_overflow_count > 0) {
                         rtt_hist.mergeSparse(
                             wl.rtt_valid_count,
@@ -446,7 +448,7 @@ pub fn buildRunReport(
         if (catchup_complete_hist.valid_count > 0) {
             try rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize()));
         }
-        if (total_corrupt > 0) {
+        if (total_corrupt > 0 or seq_overflow) {
             rep.measurement_valid = false;
             rep.overall_pass = false;
         }
