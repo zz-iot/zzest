@@ -1141,6 +1141,31 @@ fn planDecoded(
             if (instance_count > 0 and wl.kind == .rtt_echo) {
                 return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "instance_count" });
             }
+            if (wl.kind == .rtt_echo) {
+                for (member_indices) |ri| {
+                    const app = catalog.findApplication(roles[ri].application_ref).?;
+                    for (app.participants) |p| {
+                        for (p.publishers) |pb| {
+                            for (pb.writers) |dw| {
+                                if (std.mem.eql(u8, dw.type_ref, "zzest_types::KeyedWorkloadSample") or
+                                    std.mem.eql(u8, dw.type_ref, "zzest::KeyedWorkloadSample"))
+                                {
+                                    return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "kind" });
+                                }
+                            }
+                        }
+                        for (p.subscribers) |sb| {
+                            for (sb.readers) |dr| {
+                                if (std.mem.eql(u8, dr.type_ref, "zzest_types::KeyedWorkloadSample") or
+                                    std.mem.eql(u8, dr.type_ref, "zzest::KeyedWorkloadSample"))
+                                {
+                                    return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "kind" });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             workload_plan = .{
                 .kind = wl.kind,
                 .payload_bytes = payload_bytes,
@@ -1309,6 +1334,21 @@ fn planDecoded(
             .persistent_pairs = persistent_pairs,
             .edges = try a.dupe(RolePairEdge, edges.items),
         };
+    }
+
+    // Reject roles that participate in both a keyed workload state (instance_count > 0)
+    // and an rtt_echo state, since keyed endpoints do not support rtt_echo.
+    for (0..roles.len) |ri| {
+        var has_keyed_wl = false;
+        var has_rtt_wl = false;
+        for (states) |st| {
+            if (!containsU32(st.member_role_indices, @intCast(ri))) continue;
+            if (st.workload.instance_count > 0) has_keyed_wl = true;
+            if (st.workload.kind == .rtt_echo) has_rtt_wl = true;
+        }
+        if (has_keyed_wl and has_rtt_wl) {
+            return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{"states"});
+        }
     }
 
     // Budget estimation & enforcement (spec §4.4, A07).

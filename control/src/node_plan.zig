@@ -106,6 +106,7 @@ pub const NodeProcessPlan = struct {
     topic_name: []const u8,
     use_workload_type: bool = false,
     use_keyed_workload_type: bool = false,
+    max_instance_count: u32 = 1,
     partitions: []const []const u8 = &.{},
     discovery: resources.ParticipantDiscovery = .{},
 };
@@ -192,11 +193,9 @@ pub const NodePlan = struct {
         }
 
         var any_workload_state = false;
-        var any_keyed_workload_state = false;
         for (plan.states) |st| {
             if (st.workload.kind != .none) {
                 any_workload_state = true;
-                if (st.workload.instance_count > 0) any_keyed_workload_state = true;
             }
         }
 
@@ -206,7 +205,23 @@ pub const NodePlan = struct {
             if (pp.entities.len == 0) return error.EmptyProcessEntities;
             if (any_workload_state and pp.entities.len != 1) return error.UnsupportedProcessLayout;
             const first = pp.entities[0];
-            const use_keyed = any_keyed_workload_state or
+            var proc_keyed_state = false;
+            var proc_max_inst: u32 = 1;
+            for (plan.states) |st| {
+                var is_member = false;
+                for (st.member_role_indices) |ri| {
+                    if (ri == pp.role_index) {
+                        is_member = true;
+                        break;
+                    }
+                }
+                if (!is_member) continue;
+                if (st.workload.instance_count > 0) {
+                    proc_keyed_state = true;
+                    proc_max_inst = @max(proc_max_inst, st.workload.instance_count);
+                }
+            }
+            const use_keyed = proc_keyed_state or
                 std.mem.eql(u8, first.type_ref, "zzest_types::KeyedWorkloadSample") or
                 std.mem.eql(u8, first.type_ref, "zzest::KeyedWorkloadSample");
             const use_wl = !use_keyed and (any_workload_state or
@@ -257,6 +272,7 @@ pub const NodePlan = struct {
                 .topic_name = try a.dupe(u8, first.topic_name),
                 .use_workload_type = use_wl,
                 .use_keyed_workload_type = use_keyed,
+                .max_instance_count = proc_max_inst,
                 .partitions = dup_parts,
                 .discovery = .{
                     .kind = pp.discovery.kind,
@@ -440,6 +456,7 @@ pub const NodePlan = struct {
             try writeStr(&buf, alloc, p.topic_name);
             try buf.append(alloc, @intFromBool(p.use_workload_type));
             try buf.append(alloc, @intFromBool(p.use_keyed_workload_type));
+            try writeInt(&buf, alloc, u32, p.max_instance_count);
             try writeInt(&buf, alloc, u16, @intCast(p.partitions.len));
             for (p.partitions) |part| {
                 try writeStr(&buf, alloc, part);
@@ -542,6 +559,7 @@ pub const NodePlan = struct {
             p.topic_name = try a.dupe(u8, try r.readStr(128));
             p.use_workload_type = if (ver >= 3) try r.readBool() else false;
             p.use_keyed_workload_type = if (ver >= 5) try r.readBool() else false;
+            p.max_instance_count = if (ver >= 5) try r.readInt(u32) else 1;
             if (ver >= 5) {
                 const part_count = try r.readInt(u16);
                 if (part_count > 16) return error.InvalidDiscoveryConfig;

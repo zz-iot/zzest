@@ -58,11 +58,11 @@ pub fn verifyPayload(sample: anytype, expected_bytes: u32) bool {
 /// Tracks per-`(sender_id, instance_id)` sequence numbers in either:
 /// - `.exact` (default): per-stream `DynamicBitSetUnmanaged` for exact deduplication
 ///   at any reordering depth (bounded at `MAX_EXACT_BITS` per stream).
-/// - `.window64`: zero-allocation 64-entry sliding window for raw hot-path runs;
+/// - `.window64`: 64-entry sliding window per stream (no per-sample bitset growth);
 ///   conservatively treats arrivals >63 behind `last_seq` as non-unique duplicates
 ///   so trailing loss is never undercounted.
 pub const SenderTracker = struct {
-    const MAX_SENDERS: usize = 256;
+    const MAX_STREAMS: usize = 16_384;
     const MAX_EXACT_BITS: usize = 16_000_000;
 
     pub const Mode = enum(u8) {
@@ -75,16 +75,14 @@ pub const SenderTracker = struct {
     };
 
     const Entry = struct {
-        stream_key: u64 = 0,
         last_seq: u64 = 0,
         seen_mask: u64 = 0,
         seen_bits: std.DynamicBitSetUnmanaged = .{},
         exact_fallback: bool = false,
-        active: bool = false,
     };
 
     mode: Mode = .exact,
-    entries: [MAX_SENDERS]Entry = @splat(.{}),
+    entries: std.AutoHashMapUnmanaged(u64, Entry) = .{},
     samples_received: u64 = 0,
     samples_lost: u64 = 0,
     samples_out_of_order: u64 = 0,
@@ -96,12 +94,14 @@ pub const SenderTracker = struct {
     }
 
     pub fn deinit(self: *SenderTracker, alloc: std.mem.Allocator) void {
-        for (&self.entries) |*e| {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
             if (e.seen_bits.bit_length > 0) {
                 e.seen_bits.deinit(alloc);
                 e.seen_bits = .{};
             }
         }
+        self.entries.deinit(alloc);
     }
 
     fn ensureExactBit(self: *SenderTracker, e: *Entry, alloc: std.mem.Allocator, bit_idx: usize) bool {
@@ -133,38 +133,31 @@ pub const SenderTracker = struct {
         if (seq == 0) return;
 
         const stream_key: u64 = (@as(u64, sender_id) << 32) | @as(u64, instance_id);
-        var slot: ?*Entry = null;
-        for (&self.entries) |*e| {
-            if (e.active and e.stream_key == stream_key) {
-                slot = e;
-                break;
+        const e = self.entries.getPtr(stream_key) orelse {
+            if (self.entries.count() >= MAX_STREAMS) {
+                self.exact_overflow = true;
+                return;
             }
-        }
-        if (slot == null) {
-            for (&self.entries) |*e| {
-                if (!e.active) {
-                    e.* = .{
-                        .stream_key = stream_key,
-                        .last_seq = seq,
-                        .seen_mask = 1,
-                        .active = true,
-                    };
-                    if (self.mode == .exact) {
-                        const bit_idx: usize = std.math.cast(usize, seq - 1) orelse MAX_EXACT_BITS;
-                        if (self.ensureExactBit(e, alloc, bit_idx)) {
-                            e.seen_bits.set(bit_idx);
-                        }
-                    }
-                    if (seq > 1) {
-                        self.samples_lost += seq - 1;
-                    }
-                    return;
+            const gop = self.entries.getOrPut(alloc, stream_key) catch {
+                self.exact_overflow = true;
+                return;
+            };
+            const new_e = gop.value_ptr;
+            new_e.* = .{
+                .last_seq = seq,
+                .seen_mask = 1,
+            };
+            if (self.mode == .exact) {
+                const bit_idx: usize = std.math.cast(usize, seq - 1) orelse MAX_EXACT_BITS;
+                if (self.ensureExactBit(new_e, alloc, bit_idx)) {
+                    new_e.seen_bits.set(bit_idx);
                 }
             }
+            if (seq > 1) {
+                self.samples_lost += seq - 1;
+            }
             return;
-        }
-
-        const e = slot.?;
+        };
         const use_exact = self.mode == .exact and !e.exact_fallback;
         if (seq > e.last_seq) {
             const advance = seq - e.last_seq;
@@ -1264,4 +1257,15 @@ test "workload: SenderTracker tracks distinct (sender_id, instance_id) streams i
     tracker.observeStream(alloc, 1, 2, 2); // fills gap on instance 2 -> lost=0, ooo=1
     try std.testing.expectEqual(@as(u64, 0), tracker.samples_lost);
     try std.testing.expectEqual(@as(u64, 1), tracker.samples_out_of_order);
+
+    // Track >256 distinct streams (e.g., 512 instances from one sender) without overflow.
+    var many = SenderTracker.init(.window64);
+    defer many.deinit(alloc);
+    for (1..513) |inst| {
+        many.observeStream(alloc, 10, @intCast(inst), 1);
+        many.observeStream(alloc, 10, @intCast(inst), 2);
+    }
+    try std.testing.expectEqual(@as(u64, 1024), many.samples_received);
+    try std.testing.expectEqual(@as(u64, 0), many.samples_lost);
+    try std.testing.expect(!many.exact_overflow);
 }
