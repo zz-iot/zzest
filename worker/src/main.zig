@@ -19,6 +19,7 @@ const platform = @import("zzest_platform");
 const worker_options = @import("worker_options");
 const codec = @import("ipc_codec.zig");
 const event_log = @import("event_log.zig");
+const workload = @import("workload.zig");
 const ipc = codec.types;
 
 const MAX_ENTITIES: usize = 64;
@@ -147,6 +148,8 @@ const ActiveEndpoint = struct {
     cb_ctx: *CallbackCtx,
     probe_writer: ?probe_gen.zzest.ProbeDataWriter = null,
     probe_reader: ?probe_gen.zzest.ProbeDataReader = null,
+    wl_writer: ?probe_gen.zzest.WorkloadSampleDataWriter = null,
+    wl_reader: ?probe_gen.zzest.WorkloadSampleDataReader = null,
 };
 
 const ActiveEntities = struct {
@@ -156,6 +159,9 @@ const ActiveEntities = struct {
     participants: []DDS.DomainParticipant,
     endpoints: []ActiveEndpoint,
     role: common.fixture.WorkerRole,
+    use_workload_type: bool = false,
+    reply_writer: ?probe_gen.zzest.WorkloadSampleDataWriter = null,
+    reply_reader: ?probe_gen.zzest.WorkloadSampleDataReader = null,
 
     fn destroy(self: *ActiveEntities) void {
         for (self.endpoints) |ep| {
@@ -269,6 +275,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer teardownEntities(&entities, &log, io, false);
 
     var recorded_identities: ipc.EntityIdentitySeq = .{};
+    var recorded_workloads: ipc.WorkloadStateResultSeq = .{};
     var generation: u32 = 0;
     var probe_sent: u32 = 0;
     var probe_received: u32 = 0;
@@ -353,6 +360,7 @@ pub fn main(init: std.process.Init) !u8 {
                     try sendAck(&conn, frame_buf, cmd.header, .ACK_REJECTED, io, "delete_entities requires mutate=true", hard_deadline_ns);
                     continue;
                 }
+                const apply_start_ns = common.clock.monotonicNs(io);
                 if (cmd.mutate and !cmd.delete_entities) {
                     if (entities != null) {
                         try sendAck(&conn, frame_buf, cmd.header, .ACK_REJECTED, io, "entities already exist", hard_deadline_ns);
@@ -393,8 +401,29 @@ pub fn main(init: std.process.Init) !u8 {
                 try sendAck(&conn, frame_buf, cmd.header, .ACK_APPLIED, io, "applied", hard_deadline_ns);
 
                 // Wait for this state's local completion condition, clamped to hard_deadline_ns.
-                const ok = awaitStateCompletion(io, &log, &entities, cmd, hard_deadline_ns);
+                var ok = awaitStateCompletion(io, &log, &entities, cmd, hard_deadline_ns);
                 resolveAllPending(&entities, &log);
+
+                // Execute optional M6 data-plane workload after graph readiness.
+                if (ok and cmd.workload_kind != workload.WORKLOAD_NONE) {
+                    if (entities) |*active| {
+                        const wl_deadline = @min(
+                            std.math.add(u64, apply_start_ns, @as(u64, cmd.timeout_ms) * std.time.ns_per_ms) catch hard_deadline_ns,
+                            hard_deadline_ns,
+                        );
+                        const outcome: workload.RunOutcome = executeWorkloadState(io, alloc, active, args.process_id, apply_start_ns, cmd, wl_deadline) catch .{
+                            .ok = false,
+                            .result = .{
+                                .state_id = cmd.header.state_id,
+                                .occurrence_epoch = cmd.header.occurrence_epoch,
+                                .workload_kind = cmd.workload_kind,
+                                .payload_bytes = cmd.workload_payload_bytes,
+                            },
+                        };
+                        recorded_workloads.append(outcome.result) catch {};
+                        if (!outcome.ok) ok = false;
+                    }
+                }
 
                 const comp = ipc.StateComplete{
                     .header = cmd.header,
@@ -455,6 +484,9 @@ pub fn main(init: std.process.Init) !u8 {
                 };
                 for (recorded_identities.slice()) |id| {
                     try rep.entities.append(id);
+                }
+                for (recorded_workloads.slice()) |wl| {
+                    rep.workloads.append(wl) catch {};
                 }
                 rep.dropped_events = log.exportInto(&rep.events);
 
@@ -608,12 +640,21 @@ fn createCandidateEntities(
         if (dp.ptr == zzdds.dcps.NIL_PTR) return error.CreateParticipantFailed;
         participants[pi] = dp;
 
-        if (!probe_gen.zzest.ProbeTypeSupport.register(dp, common.fixture.TYPE_NAME, alloc)) {
-            return error.RegisterTypeSupportFailed;
+        if (cmd.use_workload_type) {
+            if (!probe_gen.zzest.WorkloadSampleTypeSupport.register(dp, common.fixture.WORKLOAD_TYPE_NAME, alloc)) {
+                return error.RegisterTypeSupportFailed;
+            }
+            const topic = dp.create_topic(topic_name, common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+            if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
+            topics[pi] = topic;
+        } else {
+            if (!probe_gen.zzest.ProbeTypeSupport.register(dp, common.fixture.TYPE_NAME, alloc)) {
+                return error.RegisterTypeSupportFailed;
+            }
+            const topic = dp.create_topic(topic_name, common.fixture.TYPE_NAME, .{}, null, 0);
+            if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
+            topics[pi] = topic;
         }
-        const topic = dp.create_topic(topic_name, common.fixture.TYPE_NAME, .{}, null, 0);
-        if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
-        topics[pi] = topic;
 
         const zdp = zzdds.asZzddsDomainParticipant(dp) orelse return error.ParticipantExtensionUnavailable;
         var pg: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
@@ -627,6 +668,8 @@ fn createCandidateEntities(
         .durability = if (cmd.transient_local) .TRANSIENT_LOCAL_DURABILITY_QOS else .VOLATILE_DURABILITY_QOS,
         .history_kind = .KEEP_LAST_HISTORY_QOS,
         .history_depth = hist_depth,
+        .max_samples = @max(hist_depth * 2, 64),
+        .max_samples_per_instance = @max(hist_depth * 2, 64),
     };
     try endpoint_qos.validate();
 
@@ -652,6 +695,8 @@ fn createCandidateEntities(
         var ep_guid: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
         var probe_writer: ?probe_gen.zzest.ProbeDataWriter = null;
         var probe_reader: ?probe_gen.zzest.ProbeDataReader = null;
+        var wl_writer: ?probe_gen.zzest.WorkloadSampleDataWriter = null;
+        var wl_reader: ?probe_gen.zzest.WorkloadSampleDataReader = null;
 
         switch (role) {
             .writer => {
@@ -674,7 +719,11 @@ fn createCandidateEntities(
                 if (zdw.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetWriterGuidFailed;
                 cb_ctx.zdw = zdw;
                 cb_ctx.writer_ready.store(true, .release);
-                probe_writer = probe_gen.zzest.ProbeDataWriter.init(dw, alloc);
+                if (cmd.use_workload_type) {
+                    wl_writer = probe_gen.zzest.WorkloadSampleDataWriter.init(dw, alloc);
+                } else {
+                    probe_writer = probe_gen.zzest.ProbeDataWriter.init(dw, alloc);
+                }
                 log.resolvePendingHandlesForEntity(eid, cb_ctx, CallbackCtx.lookupWriterPeer);
             },
             .reader => {
@@ -699,7 +748,11 @@ fn createCandidateEntities(
                 if (zdr.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetReaderGuidFailed;
                 cb_ctx.zdr = zdr;
                 cb_ctx.reader_ready.store(true, .release);
-                probe_reader = probe_gen.zzest.ProbeDataReader.init(dr, alloc);
+                if (cmd.use_workload_type) {
+                    wl_reader = probe_gen.zzest.WorkloadSampleDataReader.init(dr, alloc);
+                } else {
+                    probe_reader = probe_gen.zzest.ProbeDataReader.init(dr, alloc);
+                }
                 log.resolvePendingHandlesForEntity(eid, cb_ctx, CallbackCtx.lookupReaderPeer);
             },
         }
@@ -712,6 +765,8 @@ fn createCandidateEntities(
             .cb_ctx = cb_ctx,
             .probe_writer = probe_writer,
             .probe_reader = probe_reader,
+            .wl_writer = wl_writer,
+            .wl_reader = wl_reader,
         };
         created_eps += 1;
     }
@@ -723,7 +778,146 @@ fn createCandidateEntities(
         .participants = participants,
         .endpoints = endpoints,
         .role = role,
+        .use_workload_type = cmd.use_workload_type,
     };
+}
+
+fn ensureReplyEndpoint(
+    alloc: std.mem.Allocator,
+    active: *ActiveEntities,
+    cmd: ipc.Command,
+) !void {
+    if (active.participants.len == 0) return error.NoParticipant;
+    const dp = active.participants[0];
+
+    var reply_buf: [140]u8 = undefined;
+    const reply_name: [:0]const u8 = if (cmd.workload_reply_topic.len > 0) blk: {
+        const s = cmd.workload_reply_topic.slice();
+        const n = @min(s.len, 128);
+        @memcpy(reply_buf[0..n], s[0..n]);
+        reply_buf[n] = 0;
+        break :blk reply_buf[0..n :0];
+    } else blk: {
+        const base = if (cmd.topic_name.len > 0) cmd.topic_name.slice() else common.fixture.TOPIC_NAME;
+        const printed = std.fmt.bufPrint(reply_buf[0 .. reply_buf.len - 1], "{s}_reply", .{base}) catch return error.TopicNameTooLong;
+        reply_buf[printed.len] = 0;
+        break :blk reply_buf[0..printed.len :0];
+    };
+
+    const hist_depth: i32 = if (cmd.history_depth == 0) 1 else @intCast(@min(cmd.history_depth, 1024));
+    const endpoint_qos = zzdds.qos_profiles.EndpointQos{
+        .reliability = if (cmd.best_effort) .BEST_EFFORT_RELIABILITY_QOS else .RELIABLE_RELIABILITY_QOS,
+        .durability = if (cmd.transient_local) .TRANSIENT_LOCAL_DURABILITY_QOS else .VOLATILE_DURABILITY_QOS,
+        .history_kind = .KEEP_LAST_HISTORY_QOS,
+        .history_depth = hist_depth,
+        .max_samples = @max(hist_depth * 2, 64),
+        .max_samples_per_instance = @max(hist_depth * 2, 64),
+    };
+    try endpoint_qos.validate();
+
+    switch (active.role) {
+        .writer => {
+            if (active.reply_reader != null) return;
+            const topic = dp.create_topic(reply_name, common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+            if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyTopicFailed;
+            const sub = dp.create_subscriber(.{}, null, 0);
+            if (sub.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplySubscriberFailed;
+            var dr_qos: DDS.DataReaderQos = .{};
+            endpoint_qos.apply(&dr_qos);
+            var rep_buf: [1]i16 = undefined;
+            try endpoint_qos.applyRepresentation(&dr_qos, &rep_buf);
+            const topic_desc = dp.lookup_topicdescription(reply_name);
+            if (topic_desc.ptr == zzdds.dcps.NIL_PTR) return error.LookupReplyTopicFailed;
+            const dr = sub.create_datareader(topic_desc, dr_qos, null, 0);
+            if (dr.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyDataReaderFailed;
+            active.reply_reader = probe_gen.zzest.WorkloadSampleDataReader.init(dr, alloc);
+        },
+        .reader => {
+            if (active.reply_writer != null) return;
+            const topic = dp.create_topic(reply_name, common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+            if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyTopicFailed;
+            const pub_ = dp.create_publisher(.{}, null, 0);
+            if (pub_.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyPublisherFailed;
+            var dw_qos = zzdds.qos_profiles.defaultDataWriterQos();
+            endpoint_qos.apply(&dw_qos);
+            var rep_buf: [1]i16 = undefined;
+            try endpoint_qos.applyRepresentation(&dw_qos, &rep_buf);
+            const dw = pub_.create_datawriter(topic, dw_qos, null, 0);
+            if (dw.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyDataWriterFailed;
+            active.reply_writer = probe_gen.zzest.WorkloadSampleDataWriter.init(dw, alloc);
+        },
+    }
+}
+
+fn executeWorkloadState(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    active: *ActiveEntities,
+    process_id: u32,
+    apply_start_ns: u64,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !workload.RunOutcome {
+    if (active.endpoints.len == 0) return error.NoEndpoints;
+    const ep = &active.endpoints[0];
+    switch (cmd.workload_kind) {
+        workload.WORKLOAD_THROUGHPUT => switch (active.role) {
+            .writer => {
+                const w = &(ep.wl_writer orelse return error.MissingWorkloadWriter);
+                return workload.runThroughputWriter(io, alloc, w, process_id, cmd, deadline_ns);
+            },
+            .reader => {
+                const r = &(ep.wl_reader orelse return error.MissingWorkloadReader);
+                return workload.runThroughputReader(io, alloc, r, cmd, deadline_ns);
+            },
+        },
+        workload.WORKLOAD_RTT_ECHO => {
+            try ensureReplyEndpoint(alloc, active, cmd);
+            switch (active.role) {
+                .writer => {
+                    const w = &(ep.wl_writer orelse return error.MissingWorkloadWriter);
+                    const rr = &(active.reply_reader orelse return error.MissingReplyReader);
+                    return workload.runRttPing(io, alloc, w, rr, process_id, cmd, deadline_ns);
+                },
+                .reader => {
+                    const r = &(ep.wl_reader orelse return error.MissingWorkloadReader);
+                    const rw = &(active.reply_writer orelse return error.MissingReplyWriter);
+                    return workload.runRttEcho(io, alloc, r, rw, cmd, deadline_ns);
+                },
+            }
+        },
+        workload.WORKLOAD_TL_PREPOPULATE => switch (active.role) {
+            .writer => {
+                const w = &(ep.wl_writer orelse return error.MissingWorkloadWriter);
+                return workload.runTransientLocalPrepopulate(io, alloc, w, process_id, cmd, deadline_ns);
+            },
+            .reader => return .{
+                .ok = true,
+                .result = .{
+                    .state_id = cmd.header.state_id,
+                    .occurrence_epoch = cmd.header.occurrence_epoch,
+                    .workload_kind = cmd.workload_kind,
+                    .payload_bytes = cmd.workload_payload_bytes,
+                },
+            },
+        },
+        workload.WORKLOAD_TL_CATCHUP => switch (active.role) {
+            .writer => return .{
+                .ok = true,
+                .result = .{
+                    .state_id = cmd.header.state_id,
+                    .occurrence_epoch = cmd.header.occurrence_epoch,
+                    .workload_kind = cmd.workload_kind,
+                    .payload_bytes = cmd.workload_payload_bytes,
+                },
+            },
+            .reader => {
+                const r = &(ep.wl_reader orelse return error.MissingWorkloadReader);
+                return workload.runTransientLocalCatchupReader(io, alloc, r, apply_start_ns, cmd, deadline_ns);
+            },
+        },
+        else => return error.InvalidWorkloadKind,
+    }
 }
 
 const ProbeResult = struct {
@@ -1006,4 +1200,5 @@ test "parseArgsFromSlice validates required and optional M3 flags" {
 test {
     _ = codec;
     _ = event_log;
+    _ = workload;
 }

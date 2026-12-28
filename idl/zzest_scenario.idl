@@ -41,6 +41,22 @@ enum ServiceKind {
     zzdds_broker
 };
 
+enum WorkloadKind {
+    none,
+    throughput,
+    rtt_echo,
+    transient_local_prepopulate,
+    transient_local_catchup
+};
+
+struct WorkloadDef {
+    WorkloadKind kind;
+    @optional unsigned long payload_bytes;
+    @optional unsigned long rate_hz;
+    @optional unsigned long sample_count;
+    @optional string reply_topic;
+};
+
 struct ServiceDef {
     string name;
     ServiceKind kind;
@@ -103,6 +119,7 @@ struct StateDef {
     string timeout;
     @optional string duration;
     @optional boolean measure_entry;
+    @optional WorkloadDef workload;
 };
 
 struct ScenarioDocument {

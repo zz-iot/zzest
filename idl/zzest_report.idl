@@ -96,9 +96,29 @@ module zzest_report {
         unsigned long long services_peak_rss_bytes;
     };
 
-    typedef sequence<StateReport, 1024> StateReportSeq;
-    typedef sequence<MetricReport, 32>  MetricReportSeq;
-    typedef sequence<NodeReport, 64>    NodeReportSeq;
+    @final
+    struct WorkloadReport {
+        unsigned long      state_id;
+        string<128>        state_name;
+        string<32>         workload_kind;
+        unsigned long      payload_bytes;
+        unsigned long long duration_ns;
+        unsigned long long samples_sent;
+        unsigned long long samples_received;
+        unsigned long long bytes_sent;
+        unsigned long long bytes_received;
+        unsigned long long samples_lost;
+        unsigned long long samples_out_of_order;
+        unsigned long long samples_duplicate;
+        unsigned long long payload_corrupt;
+        double             samples_per_sec;
+        double             mebibytes_per_sec;
+    };
+
+    typedef sequence<StateReport, 1024>   StateReportSeq;
+    typedef sequence<MetricReport, 32>    MetricReportSeq;
+    typedef sequence<NodeReport, 64>      NodeReportSeq;
+    typedef sequence<WorkloadReport, 32>  WorkloadReportSeq;
 
     @final
     struct NodeReportV1 {
@@ -166,6 +186,44 @@ module zzest_report {
     };
 
     @final
+    struct RunReportV2 {
+        unsigned long      schema_version;
+        string<32>         histogram_scheme;
+        unsigned short     histogram_scheme_version;
+        unsigned long      histogram_subdivisions;
+        Id16               run_id;
+        Hash32             plan_hash;
+        string<128>        scenario_name;
+        string<64>         control_zzdds_pin;
+        string<64>         control_zidl_pin;
+        string<32>         build_mode;
+        string<32>         discovery_mode;
+        unsigned long long event_buffer_bytes_per_worker;
+        boolean            probe_enabled;
+        boolean            dry_run;
+        unsigned long      repetitions;
+        unsigned long      candidate_domain_id;
+        boolean            execution_ok;
+        boolean            topology_ok;
+        boolean            measurement_valid;
+        boolean            threshold_configured;
+        boolean            threshold_ok;
+        boolean            overall_pass;
+        string<64>         failure_class;
+        unsigned long      workers_expected;
+        unsigned long      workers_reported;
+        unsigned long long dropped_events;
+        unsigned long long underflow_anomalies;
+        unsigned long long probe_sent;
+        unsigned long long probe_received;
+        unsigned long long probe_failed_workers;
+        unsigned long long incumbent_guid_violations;
+        StateReportSeq     states;
+        MetricReportSeq    metrics;
+        NodeReportSeq      nodes;
+    };
+
+    @final
     struct RunReport {
         unsigned long      schema_version;
         string<32>         histogram_scheme;
@@ -201,5 +259,6 @@ module zzest_report {
         StateReportSeq     states;
         MetricReportSeq    metrics;
         NodeReportSeq      nodes;
+        WorkloadReportSeq  workloads;
     };
 };

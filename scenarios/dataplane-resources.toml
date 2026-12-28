@@ -1,0 +1,105 @@
+schema_version = 1
+
+# Reusable QoS, domain, and application resources for M6 data-plane workloads
+# (throughput, rtt_echo, and transient_local_catchup across DATA and DATA_FRAG).
+
+[qos_library.DataPlane.qos_profile.ReliableStream.datawriter_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableStream.datawriter_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableStream.datawriter_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.DataPlane.qos_profile.ReliableStream.datawriter_qos.resource_limits]
+max_samples = 256
+max_samples_per_instance = 256
+
+[qos_library.DataPlane.qos_profile.ReliableStream.datareader_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableStream.datareader_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableStream.datareader_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.DataPlane.qos_profile.ReliableStream.datareader_qos.resource_limits]
+max_samples = 256
+max_samples_per_instance = 256
+
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datawriter_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datawriter_qos.durability]
+kind = "TRANSIENT_LOCAL_DURABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datawriter_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datawriter_qos.resource_limits]
+max_samples = 256
+max_samples_per_instance = 256
+
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datareader_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datareader_qos.durability]
+kind = "TRANSIENT_LOCAL_DURABILITY_QOS"
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datareader_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.DataPlane.qos_profile.ReliableTransientLocal.datareader_qos.resource_limits]
+max_samples = 256
+max_samples_per_instance = 256
+
+[domain_library.DataPlane.domain.Bench]
+domain_id = 0
+
+[domain_library.DataPlane.domain.Bench.register_type.WorkloadSample]
+type_ref = "zzest_types::WorkloadSample"
+
+[domain_library.DataPlane.domain.Bench.topic.Stream]
+register_type_ref = "WorkloadSample"
+
+[domain_library.DataPlane.domain.Bench.topic.Ping]
+register_type_ref = "WorkloadSample"
+
+[domain_library.DataPlane.domain.Bench.topic.Catchup]
+register_type_ref = "WorkloadSample"
+
+[application_library.DataPlane.application.StreamWriter.domain_participant.main]
+domain_ref = "DataPlane::Bench"
+[application_library.DataPlane.application.StreamWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "Stream"
+[application_library.DataPlane.application.StreamWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "DataPlane::ReliableStream"
+
+[application_library.DataPlane.application.StreamReader.domain_participant.main]
+domain_ref = "DataPlane::Bench"
+[application_library.DataPlane.application.StreamReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "Stream"
+[application_library.DataPlane.application.StreamReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "DataPlane::ReliableStream"
+
+[application_library.DataPlane.application.PingClient.domain_participant.main]
+domain_ref = "DataPlane::Bench"
+[application_library.DataPlane.application.PingClient.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "Ping"
+[application_library.DataPlane.application.PingClient.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "DataPlane::ReliableStream"
+
+[application_library.DataPlane.application.EchoServer.domain_participant.main]
+domain_ref = "DataPlane::Bench"
+[application_library.DataPlane.application.EchoServer.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "Ping"
+[application_library.DataPlane.application.EchoServer.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "DataPlane::ReliableStream"
+
+[application_library.DataPlane.application.CatchupWriter.domain_participant.main]
+domain_ref = "DataPlane::Bench"
+[application_library.DataPlane.application.CatchupWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "Catchup"
+[application_library.DataPlane.application.CatchupWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "DataPlane::ReliableTransientLocal"
+
+[application_library.DataPlane.application.CatchupReader.domain_participant.main]
+domain_ref = "DataPlane::Bench"
+[application_library.DataPlane.application.CatchupReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "Catchup"
+[application_library.DataPlane.application.CatchupReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "DataPlane::ReliableTransientLocal"
