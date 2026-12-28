@@ -134,6 +134,7 @@ pub const WorkloadPlan = struct {
     rate_hz: u32 = 0,
     sample_count: u32 = 0,
     reply_topic: []const u8 = "",
+    sequence_tracking: schema.SequenceTrackingMode = .exact,
 };
 
 pub const StatePlan = struct {
@@ -1041,12 +1042,18 @@ fn planDecoded(
                 },
                 else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "kind" }),
             }
+            const seq_tracking = wl.sequence_tracking orelse .exact;
+            switch (seq_tracking) {
+                .exact, .window64 => {},
+                else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "sequence_tracking" }),
+            }
             workload_plan = .{
                 .kind = wl.kind,
                 .payload_bytes = payload_bytes,
                 .rate_hz = rate_hz,
                 .sample_count = sample_count,
                 .reply_topic = try a.dupe(u8, reply_topic),
+                .sequence_tracking = seq_tracking,
             };
         }
 
@@ -1593,6 +1600,7 @@ fn computePlanHash(
         hashInt(&h, st.workload.rate_hz);
         hashInt(&h, st.workload.sample_count);
         hashStr(&h, st.workload.reply_topic);
+        hashInt(&h, @as(u32, @backingInt(st.workload.sequence_tracking)));
         hashInt(&h, st.expected_pairs);
         hashInt(&h, st.expected_reliable_pairs);
     }

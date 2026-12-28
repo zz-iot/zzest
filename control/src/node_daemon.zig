@@ -864,6 +864,7 @@ fn executeWorkerPhase(
                     .domain_tag = try ipc_codec.makeBoundedStr(128, w.plan_proc.discovery.domain_tag),
                     .use_workload_type = w.plan_proc.use_workload_type,
                     .workload_kind = @backingInt(st.workload.kind),
+                    .workload_sequence_tracking = @backingInt(st.workload.sequence_tracking),
                     .workload_payload_bytes = st.workload.payload_bytes,
                     .workload_rate_hz = st.workload.rate_hz,
                     .workload_sample_count = st.workload.sample_count,

@@ -49,12 +49,18 @@ enum WorkloadKind {
     transient_local_catchup
 };
 
+enum SequenceTrackingMode {
+    exact,
+    window64
+};
+
 struct WorkloadDef {
     WorkloadKind kind;
     @optional unsigned long payload_bytes;
     @optional unsigned long rate_hz;
     @optional unsigned long sample_count;
     @optional string reply_topic;
+    @optional SequenceTrackingMode sequence_tracking;
 };
 
 struct ServiceDef {
