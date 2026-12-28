@@ -1,0 +1,77 @@
+# Fault injection scenario: restarts the managed `zzdds-broker` mid-run via
+# `service_ops = [{ operation = "restart_service", services = ["broker-main"] }]`
+# and verifies that incumbent writers re-register with the restarted broker so
+# `late_readers` discover them cleanly.
+schema_version = 1
+name = "fault-broker-restart"
+resource_files = ["fault-resources.toml"]
+state_order = ["establish", "restart_broker", "late_join", "recovery"]
+
+[run]
+timeout = "90s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."Fault::Test"]
+allocation = "reserved_per_run"
+
+[services.broker-main]
+kind = "zzdds_broker"
+node = "broker_node"
+listen = "tcp://127.0.0.1:7520"
+domain_binding = "Fault::Test"
+max_clients = 64
+
+[roles.incumbents]
+application_ref = "Fault::BrokerWriter"
+count = 1
+node = "broker_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.early_readers]
+application_ref = "Fault::BrokerReader"
+count = 1
+node = "client_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.late_readers]
+application_ref = "Fault::BrokerReader"
+count = 1
+node = "client_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "all_expected_matches", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish]
+members = ["incumbents", "early_readers"]
+entry = [{ operation = "create_and_enable", roles = ["incumbents", "early_readers"] }]
+completion = "expected_graph_ready"
+timeout = "20s"
+measure_entry = true
+
+[states.restart_broker]
+members = ["incumbents", "early_readers"]
+service_ops = [{ operation = "restart_service", services = ["broker-main"] }]
+completion = "duration"
+duration = "2s"
+timeout = "15s"
+
+[states.late_join]
+members = ["incumbents", "early_readers", "late_readers"]
+entry = [{ operation = "create_and_enable", roles = ["late_readers"] }]
+completion = "expected_graph_ready"
+timeout = "20s"
+measure_entry = true
+
+[states.recovery]
+members = ["incumbents", "early_readers", "late_readers"]
+completion = "duration"
+duration = "500ms"
+timeout = "5s"

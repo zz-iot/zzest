@@ -28,7 +28,18 @@ enum DistributionKind {
 
 enum EntryOperationKind {
     create_and_enable,
-    delete_application_entities
+    delete_application_entities,
+    kill_worker
+};
+
+enum ServiceOperationKind {
+    stop_service,
+    restart_service
+};
+
+struct ServiceOperation {
+    ServiceOperationKind operation;
+    sequence<string> services;
 };
 
 enum CompletionKind {
@@ -121,6 +132,7 @@ struct StateDef {
     string name;
     sequence<string> members;
     sequence<EntryOperation> entry;
+    sequence<ServiceOperation> service_ops;
     CompletionKind completion;
     string timeout;
     @optional string duration;

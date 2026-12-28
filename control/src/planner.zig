@@ -118,6 +118,11 @@ pub const EntryOpPlan = struct {
     role_indices: []const u32,
 };
 
+pub const ServiceOpPlan = struct {
+    operation: schema.ServiceOperationKind,
+    service_names: []const []const u8,
+};
+
 pub const RolePairEdge = struct {
     writer_role_index: u32,
     reader_role_index: u32,
@@ -142,6 +147,7 @@ pub const StatePlan = struct {
     name: []const u8,
     member_role_indices: []const u32,
     entry_ops: []const EntryOpPlan,
+    service_ops: []const ServiceOpPlan = &.{},
     completion: schema.CompletionKind,
     timeout_ns: u64,
     duration_ns: ?u64,
@@ -289,6 +295,7 @@ pub const Error = std.mem.Allocator.Error || resources.ResolveError || duration.
     EntryRoleNotMember,
     EntityAlreadyExists,
     EntityNotActive,
+    RoleAlreadyKilled,
     MissingDuration,
     UnexpectedDuration,
     InvalidStateCompletion,
@@ -867,12 +874,23 @@ fn planDecoded(
     defer alloc.free(active_roles);
     @memset(active_roles, false);
 
+    const killed_roles = try alloc.alloc(bool, roles.len);
+    defer alloc.free(killed_roles);
+    @memset(killed_roles, false);
+
     const prev_active = try alloc.alloc(bool, roles.len);
     defer alloc.free(prev_active);
     @memset(prev_active, false);
 
     const mutated_in_state = try alloc.alloc(bool, roles.len);
     defer alloc.free(mutated_in_state);
+
+    const service_stopped = try alloc.alloc(bool, services.len);
+    defer alloc.free(service_stopped);
+    @memset(service_stopped, false);
+
+    const mutated_svc_in_state = try alloc.alloc(bool, services.len);
+    defer alloc.free(mutated_svc_in_state);
 
     const states = try a.alloc(StatePlan, raw_order.len);
     var peak_expected_pairs: u64 = 0;
@@ -950,6 +968,9 @@ fn planDecoded(
                 }
                 switch (op.operation) {
                     .create_and_enable => {
+                        if (killed_roles[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.RoleAlreadyKilled, &.{ "states", sk, "entry" });
+                        }
                         if (active_roles[r_idx]) {
                             return failScenario(diag, scenario_input.source_name, decoded, error.EntityAlreadyExists, &.{ "states", sk, "entry" });
                         }
@@ -962,6 +983,14 @@ fn planDecoded(
                         active_roles[r_idx] = false;
                         had_delete = true;
                     },
+                    .kill_worker => {
+                        if (!active_roles[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.EntityNotActive, &.{ "states", sk, "entry" });
+                        }
+                        active_roles[r_idx] = false;
+                        killed_roles[r_idx] = true;
+                        had_delete = true;
+                    },
                     else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "entry" }),
                 }
                 mutated_in_state[r_idx] = true;
@@ -970,6 +999,57 @@ fn planDecoded(
             out_op.* = .{
                 .operation = op.operation,
                 .role_indices = op_indices,
+            };
+        }
+
+        // Validate optional managed service lifecycle operations (M8).
+        @memset(mutated_svc_in_state, false);
+        const raw_svc_ops = elements(st.service_ops);
+        const service_ops = try a.alloc(ServiceOpPlan, raw_svc_ops.len);
+        for (raw_svc_ops, service_ops) |sop, *out_sop| {
+            const sop_svcs = elements(sop.services);
+            if (sop_svcs.len == 0) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.InvalidService, &.{ "states", sk, "service_ops" });
+            }
+            const names = try a.alloc([]const u8, sop_svcs.len);
+            for (sop_svcs, names, 0..) |sn_raw, *out_sn, sni| {
+                const sn = std.mem.span(sn_raw);
+                var found_si: ?usize = null;
+                for (services, 0..) |svc, idx| {
+                    if (std.mem.eql(u8, svc.name, sn)) {
+                        found_si = idx;
+                        break;
+                    }
+                }
+                const svc_idx = found_si orelse {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.UnknownReference, &.{ "states", sk, "service_ops" });
+                };
+                for (names[0..sni]) |prev_sn| {
+                    if (std.mem.eql(u8, prev_sn, sn)) {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.InvalidService, &.{ "states", sk, "service_ops" });
+                    }
+                }
+                if (mutated_svc_in_state[svc_idx]) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidService, &.{ "states", sk, "service_ops" });
+                }
+                switch (sop.operation) {
+                    .stop_service => {
+                        if (service_stopped[svc_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.InvalidService, &.{ "states", sk, "service_ops" });
+                        }
+                        service_stopped[svc_idx] = true;
+                    },
+                    .restart_service => {
+                        service_stopped[svc_idx] = false;
+                    },
+                    else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "service_ops" }),
+                }
+                mutated_svc_in_state[svc_idx] = true;
+                out_sn.* = try a.dupe(u8, sn);
+            }
+            out_sop.* = .{
+                .operation = sop.operation,
+                .service_names = names,
             };
         }
 
@@ -1200,6 +1280,7 @@ fn planDecoded(
             .name = try a.dupe(u8, st.name),
             .member_role_indices = member_indices,
             .entry_ops = entry_ops,
+            .service_ops = service_ops,
             .completion = st.completion,
             .timeout_ns = timeout_ns,
             .duration_ns = duration_ns,
@@ -1593,6 +1674,12 @@ fn computePlanHash(
             hashInt(&h, @as(u32, @backingInt(op.operation)));
             hashInt(&h, @as(u64, op.role_indices.len));
             for (op.role_indices) |ri| hashInt(&h, ri);
+        }
+        hashInt(&h, @as(u64, st.service_ops.len));
+        for (st.service_ops) |sop| {
+            hashInt(&h, @as(u32, @backingInt(sop.operation)));
+            hashInt(&h, @as(u64, sop.service_names.len));
+            for (sop.service_names) |sn| hashStr(&h, sn);
         }
         hashInt(&h, @as(u32, @backingInt(st.completion)));
         hashInt(&h, st.timeout_ns);

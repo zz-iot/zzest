@@ -496,8 +496,11 @@ pub fn main(init: std.process.Init) !u8 {
                 const status: ipc.AckStatus = if (res.ok) .ACK_APPLIED else .ACK_FAILED;
                 try sendAck(&conn, frame_buf, cmd.header, status, io, if (res.ok) "probe_ok" else "probe_timeout", hard_deadline_ns);
             },
-            .CMD_FINALIZE => {
-                teardownEntities(&entities, &log, io, false);
+            .CMD_SNAPSHOT, .CMD_FINALIZE => {
+                const is_finalize = (cmd.kind == .CMD_FINALIZE);
+                if (is_finalize) {
+                    teardownEntities(&entities, &log, io, false);
+                }
 
                 const rep = try alloc.create(ipc.WorkerReport);
                 defer alloc.destroy(rep);
@@ -522,7 +525,7 @@ pub fn main(init: std.process.Init) !u8 {
                 rep.dropped_events = log.exportInto(&rep.events);
 
                 try codec.send(&conn, io, frame_buf, .worker_report, ipc.WorkerReport, rep, common.clock.remainingMs(io, hard_deadline_ns));
-                return 0;
+                if (is_finalize) return 0;
             },
             .CMD_CANCEL => {
                 teardownEntities(&entities, &log, io, false);

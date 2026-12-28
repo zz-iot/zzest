@@ -1,0 +1,56 @@
+# Fault injection scenario: abruptly terminates the `doomed` reader worker via
+# `kill_worker` (SIGKILL / TerminateJobObject without graceful DDS entity
+# deletion) and verifies that `survivors` observe lease-expiry unmatch within
+# the expected window.
+schema_version = 1
+name = "fault-worker-crash-lease"
+resource_files = ["fault-resources.toml"]
+state_order = ["establish", "crash_reader", "post_crash"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."Fault::Test"]
+allocation = "reserved_per_run"
+
+[roles.survivors]
+application_ref = "Fault::SpdpWriter"
+count = 1
+node = "survivor_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.doomed]
+application_ref = "Fault::SpdpReader"
+count = 1
+node = "doomed_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready", "unmatch_observation"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish]
+members = ["survivors", "doomed"]
+entry = [{ operation = "create_and_enable", roles = ["survivors", "doomed"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true
+
+[states.crash_reader]
+members = ["survivors", "doomed"]
+entry = [{ operation = "kill_worker", roles = ["doomed"] }]
+completion = "expected_graph_remaining"
+timeout = "15s"
+measure_entry = true
+
+[states.post_crash]
+members = ["survivors"]
+completion = "duration"
+duration = "500ms"
+timeout = "5s"

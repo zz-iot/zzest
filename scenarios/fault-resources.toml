@@ -1,0 +1,88 @@
+schema_version = 1
+
+[qos_library.Fault.qos_profile.ReliableVolatile.datawriter_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+
+[qos_library.Fault.qos_profile.ReliableVolatile.datareader_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+
+[qos_library.Fault.qos_profile.ReliableVolatile.datawriter_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+
+[qos_library.Fault.qos_profile.ReliableVolatile.datareader_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+
+[domain_library.Fault.domain.Test]
+domain_id = 42
+
+[domain_library.Fault.domain.Test.register_type.Probe]
+type_ref = "zzest_types::Probe"
+
+[domain_library.Fault.domain.Test.topic.Announcement]
+register_type_ref = "Probe"
+
+# ── SPDP applications with short lease duration for crash/lease-expiry testing ──
+[application_library.Fault.application.SpdpWriter.domain_participant.main]
+domain_ref = "Fault::Test"
+
+[application_library.Fault.application.SpdpWriter.domain_participant.main.discovery]
+kind = "DISCOVERY_SPDP"
+
+[application_library.Fault.application.SpdpWriter.domain_participant.main.participant]
+lease_duration_ms = 2000
+announcement_period_ms = 500
+
+[application_library.Fault.application.SpdpWriter.domain_participant.main.publisher.pub.data_writer.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Fault.application.SpdpWriter.domain_participant.main.publisher.pub.data_writer.endpoint.datawriter_qos]
+base_name = "Fault::ReliableVolatile"
+
+[application_library.Fault.application.SpdpReader.domain_participant.main]
+domain_ref = "Fault::Test"
+
+[application_library.Fault.application.SpdpReader.domain_participant.main.discovery]
+kind = "DISCOVERY_SPDP"
+
+[application_library.Fault.application.SpdpReader.domain_participant.main.participant]
+lease_duration_ms = 2000
+announcement_period_ms = 500
+
+[application_library.Fault.application.SpdpReader.domain_participant.main.subscriber.sub.data_reader.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Fault.application.SpdpReader.domain_participant.main.subscriber.sub.data_reader.endpoint.datareader_qos]
+base_name = "Fault::ReliableVolatile"
+
+# ── Broker applications for managed broker restart/recovery testing ──
+[application_library.Fault.application.BrokerWriter.domain_participant.main]
+domain_ref = "Fault::Test"
+
+[application_library.Fault.application.BrokerWriter.domain_participant.main.discovery]
+kind = "DISCOVERY_BROKER"
+
+[application_library.Fault.application.BrokerWriter.domain_participant.main.discovery.broker]
+addresses = ["service://broker-main"]
+startup = "BROKER_REQUIRE_READY"
+
+[application_library.Fault.application.BrokerWriter.domain_participant.main.publisher.pub.data_writer.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Fault.application.BrokerWriter.domain_participant.main.publisher.pub.data_writer.endpoint.datawriter_qos]
+base_name = "Fault::ReliableVolatile"
+
+[application_library.Fault.application.BrokerReader.domain_participant.main]
+domain_ref = "Fault::Test"
+
+[application_library.Fault.application.BrokerReader.domain_participant.main.discovery]
+kind = "DISCOVERY_BROKER"
+
+[application_library.Fault.application.BrokerReader.domain_participant.main.discovery.broker]
+addresses = ["service://broker-main"]
+startup = "BROKER_REQUIRE_READY"
+
+[application_library.Fault.application.BrokerReader.domain_participant.main.subscriber.sub.data_reader.endpoint]
+topic_ref = "Announcement"
+
+[application_library.Fault.application.BrokerReader.domain_participant.main.subscriber.sub.data_reader.endpoint.datareader_qos]
+base_name = "Fault::ReliableVolatile"
