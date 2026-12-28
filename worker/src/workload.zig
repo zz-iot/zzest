@@ -1,0 +1,735 @@
+//! Data-plane workload execution for `zzest-worker` (M6).
+//!
+//! Supports `throughput`, `rtt_echo`, `transient_local_prepopulate`, and
+//! `transient_local_catchup` across both unfragmented `DATA` payloads and
+//! fragmented `DATA_FRAG` (> MTU / > socket buffer) payloads.
+
+const std = @import("std");
+const zzdds = @import("zzdds");
+const DDS = @import("zzdds_generated").DDS;
+const probe_gen = @import("zzest_probe_gen");
+const common = @import("zzest_common");
+const codec = @import("ipc_codec.zig");
+const ipc = codec.types;
+
+pub const WORKLOAD_NONE: u8 = 0;
+pub const WORKLOAD_THROUGHPUT: u8 = 1;
+pub const WORKLOAD_RTT_ECHO: u8 = 2;
+pub const WORKLOAD_TL_PREPOPULATE: u8 = 3;
+pub const WORKLOAD_TL_CATCHUP: u8 = 4;
+
+/// Stamps deterministic boundary markers (first 8B and last 8B so both the
+/// first and final fragments of a `DATA_FRAG` sample are uniquely verified)
+/// and returns the CRC-32 of the entire payload buffer.
+pub fn stampPayload(buf: []u8, sender_id: u32, seq: u64) u32 {
+    if (buf.len >= 8) {
+        std.mem.writeInt(u64, buf[0..8], seq, .little);
+    }
+    if (buf.len >= 16) {
+        const tail_val: u64 = seq ^ (@as(u64, sender_id) << 32) ^ 0xa5a5_5a5a_1234_5678;
+        std.mem.writeInt(u64, buf[buf.len - 8 ..][0..8], tail_val, .little);
+    } else if (buf.len > 0 and buf.len < 8) {
+        buf[0] = @truncate(seq ^ sender_id);
+    }
+    return std.hash.Crc32.hash(buf);
+}
+
+/// Initializes a reusable payload buffer with a non-trivial byte pattern.
+pub fn initPayloadBuffer(buf: []u8, sender_id: u32) void {
+    for (buf, 0..) |*b, i| {
+        b.* = @truncate((i *% 31 +% sender_id *% 17 +% 0x5a) & 0xff);
+    }
+}
+
+/// Verifies length (when `expected_bytes > 0`) and CRC-32 of a received sample.
+pub fn verifyPayload(sample: *const probe_gen.zzest.WorkloadSample, expected_bytes: u32) bool {
+    const len = sample.payload._length;
+    if (expected_bytes > 0 and len != expected_bytes) return false;
+    if (len == 0) return sample.payload_crc == std.hash.Crc32.hash(&.{});
+    const ptr = sample.payload._buffer orelse return false;
+    const slice = ptr[0..len];
+    return std.hash.Crc32.hash(slice) == sample.payload_crc;
+}
+
+/// Tracks per-sender sequence numbers with a 64-entry sliding window so
+/// out-of-order deliveries are distinguished from true packet loss and duplicates.
+pub const SenderTracker = struct {
+    const MAX_SENDERS: usize = 64;
+
+    const Entry = struct {
+        sender_id: u32 = 0,
+        last_seq: u64 = 0,
+        seen_mask: u64 = 0,
+        active: bool = false,
+    };
+
+    entries: [MAX_SENDERS]Entry = @splat(.{}),
+    samples_received: u64 = 0,
+    samples_lost: u64 = 0,
+    samples_out_of_order: u64 = 0,
+    samples_duplicate: u64 = 0,
+
+    pub fn observe(self: *SenderTracker, sender_id: u32, seq: u64) void {
+        self.samples_received += 1;
+        if (seq == 0) return;
+
+        var slot: ?*Entry = null;
+        for (&self.entries) |*e| {
+            if (e.active and e.sender_id == sender_id) {
+                slot = e;
+                break;
+            }
+        }
+        if (slot == null) {
+            for (&self.entries) |*e| {
+                if (!e.active) {
+                    e.* = .{
+                        .sender_id = sender_id,
+                        .last_seq = seq,
+                        .seen_mask = 1,
+                        .active = true,
+                    };
+                    if (seq > 1) {
+                        self.samples_lost += seq - 1;
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
+        const e = slot.?;
+        if (seq > e.last_seq) {
+            const advance = seq - e.last_seq;
+            if (advance > 1) {
+                self.samples_lost += advance - 1;
+            }
+            if (advance >= 64) {
+                e.seen_mask = 1;
+            } else {
+                e.seen_mask = (e.seen_mask << @intCast(advance)) | 1;
+            }
+            e.last_seq = seq;
+        } else {
+            const diff = e.last_seq - seq;
+            if (diff < 64) {
+                const bit: u64 = @as(u64, 1) << @intCast(diff);
+                if ((e.seen_mask & bit) != 0) {
+                    self.samples_duplicate += 1;
+                } else {
+                    e.seen_mask |= bit;
+                    self.samples_out_of_order += 1;
+                    self.samples_lost -|= 1;
+                }
+            } else {
+                self.samples_out_of_order += 1;
+            }
+        }
+    }
+};
+
+/// Exports a `common.stats.Histogram` into the compact sparse wire fields of
+/// `ipc.WorkloadStateResult`.
+pub fn exportHistogramInto(hist: *const common.stats.Histogram, out: *ipc.WorkloadStateResult) void {
+    out.rtt_valid_count = hist.valid_count;
+    out.rtt_invalid_count = hist.invalid_count;
+    out.rtt_overflow_count = hist.overflow_count;
+    out.rtt_min_ns = hist.moments.min_ns;
+    out.rtt_max_ns = hist.moments.max_ns;
+    out.rtt_mean_ns = hist.moments.mean;
+    out.rtt_m2 = hist.moments.m2;
+    out.rtt_bins.len = 0;
+    for (hist.bins, 0..) |c, i| {
+        if (c == 0) continue;
+        out.rtt_bins.append(.{
+            .bin = @intCast(i),
+            .count = c,
+        }) catch break;
+    }
+}
+
+pub const RunOutcome = struct {
+    ok: bool,
+    result: ipc.WorkloadStateResult,
+};
+
+pub fn runThroughputWriter(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    process_id: u32,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !RunOutcome {
+    const payload_len: usize = cmd.workload_payload_bytes;
+    const payload_buf = try alloc.alloc(u8, payload_len);
+    defer alloc.free(payload_buf);
+    initPayloadBuffer(payload_buf, process_id);
+
+    const start_ns = common.clock.monotonicNs(io);
+    const dur_ns: u64 = if (cmd.workload_duration_ms > 0)
+        @as(u64, cmd.workload_duration_ms) * std.time.ns_per_ms
+    else
+        0;
+    const stop_ns: u64 = if (dur_ns > 0)
+        @min(std.math.add(u64, start_ns, dur_ns) catch deadline_ns, deadline_ns)
+    else
+        deadline_ns;
+    const max_samples: u64 = cmd.workload_sample_count;
+    const period_ns: u64 = if (cmd.workload_rate_hz > 0)
+        @max(@as(u64, 1), std.time.ns_per_s / @as(u64, cmd.workload_rate_hz))
+    else
+        0;
+
+    var seq: u64 = 0;
+    var samples_sent: u64 = 0;
+    var bytes_sent: u64 = 0;
+    var next_send_ns = start_ns;
+
+    while (true) {
+        const now_ns = common.clock.monotonicNs(io);
+        if (now_ns >= stop_ns) break;
+        if (max_samples > 0 and samples_sent >= max_samples) break;
+
+        if (period_ns > 0 and now_ns < next_send_ns) {
+            const wait_ns = @min(next_send_ns - now_ns, stop_ns - now_ns);
+            if (wait_ns > 0) common.clock.sleepNs(io, @min(wait_ns, 5 * std.time.ns_per_ms));
+            continue;
+        }
+
+        seq += 1;
+        const crc = stampPayload(payload_buf, process_id, seq);
+        const send_ns = common.clock.monotonicNs(io);
+        const sample = probe_gen.zzest.WorkloadSample{
+            .seq = seq,
+            .sender_id = process_id,
+            .send_ns = send_ns,
+            .payload_crc = crc,
+            .payload = .{
+                ._maximum = @intCast(payload_buf.len),
+                ._length = @intCast(payload_buf.len),
+                ._buffer = if (payload_buf.len > 0) payload_buf.ptr else null,
+                ._release = false,
+            },
+        };
+        writer.write(sample, DDS.HANDLE_NIL) catch {
+            // Brief backoff on transient send backpressure / queue full.
+            common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
+            continue;
+        };
+        samples_sent += 1;
+        bytes_sent += payload_len;
+        if (period_ns > 0) {
+            next_send_ns = std.math.add(u64, next_send_ns, period_ns) catch stop_ns;
+        }
+    }
+
+    const end_ns = common.clock.monotonicNs(io);
+    // Brief settle so in-flight reliable fragments drain before END_STATE.
+    if (samples_sent > 0) common.clock.sleepNs(io, 50 * std.time.ns_per_ms);
+
+    return .{
+        .ok = samples_sent > 0 or (max_samples == 0 and dur_ns == 0),
+        .result = .{
+            .state_id = cmd.header.state_id,
+            .occurrence_epoch = cmd.header.occurrence_epoch,
+            .workload_kind = cmd.workload_kind,
+            .payload_bytes = cmd.workload_payload_bytes,
+            .duration_ns = end_ns -| start_ns,
+            .samples_sent = samples_sent,
+            .bytes_sent = bytes_sent,
+        },
+    };
+}
+
+pub fn runThroughputReader(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) RunOutcome {
+    const start_ns = common.clock.monotonicNs(io);
+    const dur_ns: u64 = if (cmd.workload_duration_ms > 0)
+        @as(u64, cmd.workload_duration_ms) * std.time.ns_per_ms
+    else
+        0;
+    // Allow a small 150ms tail grace after duration so in-flight reliable fragments finish arriving.
+    const grace_ns: u64 = 150 * std.time.ns_per_ms;
+    const stop_ns: u64 = if (dur_ns > 0)
+        @min(std.math.add(u64, start_ns, dur_ns + grace_ns) catch deadline_ns, deadline_ns)
+    else
+        deadline_ns;
+    const expected_total: u64 = if (cmd.workload_sample_count > 0)
+        @as(u64, cmd.workload_sample_count) * @as(u64, @max(cmd.expected_peers, 1))
+    else
+        0;
+
+    var tracker = SenderTracker{};
+    var bytes_received: u64 = 0;
+    var payload_corrupt: u64 = 0;
+
+    while (true) {
+        var got_any = false;
+        while (true) {
+            var sample: probe_gen.zzest.WorkloadSample = .{};
+            var info: DDS.SampleInfo = undefined;
+            const got = reader.take_next_sample(&sample, &info) catch break;
+            if (!got) break;
+            defer sample.deinit(alloc);
+            if (!info.valid_data) continue;
+            got_any = true;
+            tracker.observe(sample.sender_id, sample.seq);
+            bytes_received += sample.payload._length;
+            if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
+                payload_corrupt += 1;
+            }
+        }
+        if (expected_total > 0 and tracker.samples_received >= expected_total) break;
+        if (common.clock.monotonicNs(io) >= stop_ns) break;
+        if (!got_any) common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
+    }
+
+    const end_ns = common.clock.monotonicNs(io);
+    const measured_dur = if (dur_ns > 0) @min(end_ns -| start_ns, dur_ns) else (end_ns -| start_ns);
+    return .{
+        .ok = payload_corrupt == 0 and (expected_total == 0 or tracker.samples_received >= expected_total),
+        .result = .{
+            .state_id = cmd.header.state_id,
+            .occurrence_epoch = cmd.header.occurrence_epoch,
+            .workload_kind = cmd.workload_kind,
+            .payload_bytes = cmd.workload_payload_bytes,
+            .duration_ns = measured_dur,
+            .samples_received = tracker.samples_received,
+            .bytes_received = bytes_received,
+            .samples_lost = tracker.samples_lost,
+            .samples_out_of_order = tracker.samples_out_of_order,
+            .samples_duplicate = tracker.samples_duplicate,
+            .payload_corrupt = payload_corrupt,
+        },
+    };
+}
+
+pub fn runRttPing(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    reply_reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    process_id: u32,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !RunOutcome {
+    const payload_len: usize = cmd.workload_payload_bytes;
+    const payload_buf = try alloc.alloc(u8, payload_len);
+    defer alloc.free(payload_buf);
+    initPayloadBuffer(payload_buf, process_id);
+
+    var hist = try common.stats.Histogram.init(alloc);
+    defer hist.deinit();
+
+    // Brief settle so companion reply topic finishes SEDP matching before first ping.
+    common.clock.sleepNs(io, 150 * std.time.ns_per_ms);
+
+    const start_ns = common.clock.monotonicNs(io);
+    const dur_ns: u64 = if (cmd.workload_duration_ms > 0)
+        @as(u64, cmd.workload_duration_ms) * std.time.ns_per_ms
+    else
+        0;
+    const stop_ns: u64 = if (dur_ns > 0)
+        @min(std.math.add(u64, start_ns, dur_ns) catch deadline_ns, deadline_ns)
+    else
+        deadline_ns;
+    const max_samples: u64 = cmd.workload_sample_count;
+    const period_ns: u64 = if (cmd.workload_rate_hz > 0)
+        @max(@as(u64, 1), std.time.ns_per_s / @as(u64, cmd.workload_rate_hz))
+    else
+        0;
+
+    var seq: u64 = 0;
+    var samples_sent: u64 = 0;
+    var samples_received: u64 = 0;
+    var bytes_sent: u64 = 0;
+    var bytes_received: u64 = 0;
+    var samples_lost: u64 = 0;
+    var payload_corrupt: u64 = 0;
+    var next_send_ns = start_ns;
+
+    while (true) {
+        const now_ns = common.clock.monotonicNs(io);
+        if (now_ns >= stop_ns) break;
+        if (max_samples > 0 and samples_sent >= max_samples) break;
+
+        if (period_ns > 0 and now_ns < next_send_ns) {
+            const wait_ns = @min(next_send_ns - now_ns, stop_ns - now_ns);
+            if (wait_ns > 0) common.clock.sleepNs(io, @min(wait_ns, 5 * std.time.ns_per_ms));
+            continue;
+        }
+
+        seq += 1;
+        const crc = stampPayload(payload_buf, process_id, seq);
+        const t_send = common.clock.monotonicNs(io);
+        const sample = probe_gen.zzest.WorkloadSample{
+            .seq = seq,
+            .sender_id = process_id,
+            .send_ns = t_send,
+            .payload_crc = crc,
+            .payload = .{
+                ._maximum = @intCast(payload_buf.len),
+                ._length = @intCast(payload_buf.len),
+                ._buffer = if (payload_buf.len > 0) payload_buf.ptr else null,
+                ._release = false,
+            },
+        };
+        writer.write(sample, DDS.HANDLE_NIL) catch {
+            common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
+            continue;
+        };
+        samples_sent += 1;
+        bytes_sent += payload_len;
+
+        // Wait for matching echo reply (bounded by min(1s, stop_ns)).
+        const reply_deadline = @min(
+            std.math.add(u64, t_send, 1 * std.time.ns_per_s) catch stop_ns,
+            stop_ns,
+        );
+        var got_reply = false;
+        while (true) {
+            var reply: probe_gen.zzest.WorkloadSample = .{};
+            var info: DDS.SampleInfo = undefined;
+            const got = reply_reader.take_next_sample(&reply, &info) catch false;
+            if (got) {
+                defer reply.deinit(alloc);
+                if (info.valid_data and reply.sender_id == process_id and reply.seq == seq) {
+                    const t_recv = common.clock.monotonicNs(io);
+                    samples_received += 1;
+                    bytes_received += reply.payload._length;
+                    if (!verifyPayload(&reply, cmd.workload_payload_bytes)) {
+                        payload_corrupt += 1;
+                    } else if (t_recv >= t_send) {
+                        hist.recordUnsigned(t_recv - t_send);
+                    } else {
+                        hist.recordSigned(-1);
+                    }
+                    got_reply = true;
+                    break;
+                }
+            } else {
+                if (common.clock.monotonicNs(io) >= reply_deadline) break;
+                common.clock.sleepNs(io, 200 * std.time.ns_per_us);
+            }
+        }
+        if (!got_reply) {
+            samples_lost += 1;
+        }
+        if (period_ns > 0) {
+            next_send_ns = std.math.add(u64, next_send_ns, period_ns) catch stop_ns;
+        }
+    }
+
+    const end_ns = common.clock.monotonicNs(io);
+    var res = ipc.WorkloadStateResult{
+        .state_id = cmd.header.state_id,
+        .occurrence_epoch = cmd.header.occurrence_epoch,
+        .workload_kind = cmd.workload_kind,
+        .payload_bytes = cmd.workload_payload_bytes,
+        .duration_ns = end_ns -| start_ns,
+        .samples_sent = samples_sent,
+        .samples_received = samples_received,
+        .bytes_sent = bytes_sent,
+        .bytes_received = bytes_received,
+        .samples_lost = samples_lost,
+        .payload_corrupt = payload_corrupt,
+    };
+    exportHistogramInto(&hist, &res);
+
+    return .{
+        .ok = payload_corrupt == 0 and samples_received > 0,
+        .result = res,
+    };
+}
+
+pub fn runRttEcho(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    reply_writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) RunOutcome {
+    const start_ns = common.clock.monotonicNs(io);
+    const dur_ns: u64 = if (cmd.workload_duration_ms > 0)
+        @as(u64, cmd.workload_duration_ms) * std.time.ns_per_ms
+    else
+        0;
+    // Stay active slightly longer than the pingers' duration + 150ms settle so late pings still get echoed.
+    const extra_ns: u64 = 300 * std.time.ns_per_ms;
+    const stop_ns: u64 = if (dur_ns > 0)
+        @min(std.math.add(u64, start_ns, dur_ns + extra_ns) catch deadline_ns, deadline_ns)
+    else
+        deadline_ns;
+    const expected_total: u64 = if (cmd.workload_sample_count > 0 and dur_ns == 0)
+        @as(u64, cmd.workload_sample_count) * @as(u64, @max(cmd.expected_peers, 1))
+    else
+        0;
+
+    var samples_received: u64 = 0;
+    var samples_sent: u64 = 0;
+    var bytes_received: u64 = 0;
+    var bytes_sent: u64 = 0;
+    var payload_corrupt: u64 = 0;
+
+    while (true) {
+        var got_any = false;
+        while (true) {
+            var sample: probe_gen.zzest.WorkloadSample = .{};
+            var info: DDS.SampleInfo = undefined;
+            const got = reader.take_next_sample(&sample, &info) catch break;
+            if (!got) break;
+            defer sample.deinit(alloc);
+            if (!info.valid_data) continue;
+            got_any = true;
+            samples_received += 1;
+            bytes_received += sample.payload._length;
+            if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
+                payload_corrupt += 1;
+            }
+            // Reflect verbatim onto the reply topic.
+            reply_writer.write(sample, DDS.HANDLE_NIL) catch continue;
+            samples_sent += 1;
+            bytes_sent += sample.payload._length;
+        }
+        if (expected_total > 0 and samples_sent >= expected_total) break;
+        if (common.clock.monotonicNs(io) >= stop_ns) break;
+        if (!got_any) common.clock.sleepNs(io, 200 * std.time.ns_per_us);
+    }
+
+    const end_ns = common.clock.monotonicNs(io);
+    return .{
+        .ok = payload_corrupt == 0,
+        .result = .{
+            .state_id = cmd.header.state_id,
+            .occurrence_epoch = cmd.header.occurrence_epoch,
+            .workload_kind = cmd.workload_kind,
+            .payload_bytes = cmd.workload_payload_bytes,
+            .duration_ns = end_ns -| start_ns,
+            .samples_sent = samples_sent,
+            .samples_received = samples_received,
+            .bytes_sent = bytes_sent,
+            .bytes_received = bytes_received,
+            .payload_corrupt = payload_corrupt,
+        },
+    };
+}
+
+pub fn runTransientLocalPrepopulate(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    process_id: u32,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !RunOutcome {
+    const payload_len: usize = cmd.workload_payload_bytes;
+    const payload_buf = try alloc.alloc(u8, payload_len);
+    defer alloc.free(payload_buf);
+    initPayloadBuffer(payload_buf, process_id);
+
+    const start_ns = common.clock.monotonicNs(io);
+    const target: u64 = cmd.workload_sample_count;
+    var samples_sent: u64 = 0;
+    var bytes_sent: u64 = 0;
+
+    while (samples_sent < target) {
+        if (common.clock.monotonicNs(io) >= deadline_ns) break;
+        const seq = samples_sent + 1;
+        const crc = stampPayload(payload_buf, process_id, seq);
+        const sample = probe_gen.zzest.WorkloadSample{
+            .seq = seq,
+            .sender_id = process_id,
+            .send_ns = common.clock.monotonicNs(io),
+            .payload_crc = crc,
+            .payload = .{
+                ._maximum = @intCast(payload_buf.len),
+                ._length = @intCast(payload_buf.len),
+                ._buffer = if (payload_buf.len > 0) payload_buf.ptr else null,
+                ._release = false,
+            },
+        };
+        writer.write(sample, DDS.HANDLE_NIL) catch {
+            common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
+            continue;
+        };
+        samples_sent += 1;
+        bytes_sent += payload_len;
+    }
+
+    const end_ns = common.clock.monotonicNs(io);
+    return .{
+        .ok = samples_sent == target,
+        .result = .{
+            .state_id = cmd.header.state_id,
+            .occurrence_epoch = cmd.header.occurrence_epoch,
+            .workload_kind = cmd.workload_kind,
+            .payload_bytes = cmd.workload_payload_bytes,
+            .duration_ns = end_ns -| start_ns,
+            .samples_sent = samples_sent,
+            .bytes_sent = bytes_sent,
+        },
+    };
+}
+
+pub fn runTransientLocalCatchupReader(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    state_start_ns: u64,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) RunOutcome {
+    const expected_total: u64 = @as(u64, cmd.workload_sample_count) * @as(u64, @max(cmd.expected_peers, 1));
+
+    var tracker = SenderTracker{};
+    var bytes_received: u64 = 0;
+    var payload_corrupt: u64 = 0;
+    var has_first = false;
+    var first_ns: u64 = 0;
+    var has_complete = false;
+    var complete_ns: u64 = 0;
+
+    while (true) {
+        var got_any = false;
+        while (true) {
+            var sample: probe_gen.zzest.WorkloadSample = .{};
+            var info: DDS.SampleInfo = undefined;
+            const got = reader.take_next_sample(&sample, &info) catch break;
+            if (!got) break;
+            defer sample.deinit(alloc);
+            if (!info.valid_data) continue;
+            got_any = true;
+            const now_ns = common.clock.monotonicNs(io);
+            if (!has_first) {
+                has_first = true;
+                first_ns = now_ns -| state_start_ns;
+            }
+            tracker.observe(sample.sender_id, sample.seq);
+            bytes_received += sample.payload._length;
+            if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
+                payload_corrupt += 1;
+            }
+            if (!has_complete and tracker.samples_received >= expected_total) {
+                has_complete = true;
+                complete_ns = now_ns -| state_start_ns;
+                break;
+            }
+        }
+        if (has_complete) break;
+        if (common.clock.monotonicNs(io) >= deadline_ns) break;
+        if (!got_any) common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
+    }
+
+    const end_ns = common.clock.monotonicNs(io);
+    return .{
+        .ok = has_complete and payload_corrupt == 0 and tracker.samples_lost == 0,
+        .result = .{
+            .state_id = cmd.header.state_id,
+            .occurrence_epoch = cmd.header.occurrence_epoch,
+            .workload_kind = cmd.workload_kind,
+            .payload_bytes = cmd.workload_payload_bytes,
+            .duration_ns = end_ns -| state_start_ns,
+            .samples_received = tracker.samples_received,
+            .bytes_received = bytes_received,
+            .samples_lost = tracker.samples_lost,
+            .samples_out_of_order = tracker.samples_out_of_order,
+            .samples_duplicate = tracker.samples_duplicate,
+            .payload_corrupt = payload_corrupt,
+            .has_catchup_first = has_first,
+            .catchup_first_ns = first_ns,
+            .has_catchup_complete = has_complete,
+            .catchup_complete_ns = complete_ns,
+        },
+    };
+}
+
+test "workload: stampPayload and verifyPayload for DATA and DATA_FRAG sizes" {
+    const alloc = std.testing.allocator;
+    // Unfragmented DATA (64 B) and fragmented DATA_FRAG (65536 B)
+    for ([_]usize{ 0, 4, 64, 65_536 }) |sz| {
+        const buf = try alloc.alloc(u8, sz);
+        defer alloc.free(buf);
+        initPayloadBuffer(buf, 7);
+        const crc = stampPayload(buf, 7, 42);
+        var sample = probe_gen.zzest.WorkloadSample{
+            .seq = 42,
+            .sender_id = 7,
+            .send_ns = 12345,
+            .payload_crc = crc,
+            .payload = .{
+                ._maximum = @intCast(sz),
+                ._length = @intCast(sz),
+                ._buffer = if (sz > 0) buf.ptr else null,
+                ._release = false,
+            },
+        };
+        try std.testing.expect(verifyPayload(&sample, @intCast(sz)));
+        if (sz > 0) {
+            // Corrupting last byte (last fragment in DATA_FRAG) must fail CRC check.
+            buf[sz - 1] ^= 0xff;
+            try std.testing.expect(!verifyPayload(&sample, @intCast(sz)));
+            buf[sz - 1] ^= 0xff;
+            // Wrong expected size must also fail.
+            try std.testing.expect(!verifyPayload(&sample, @intCast(sz + 1)));
+        }
+    }
+}
+
+test "workload: SenderTracker tracks in-order, loss, out-of-order recovery, and duplicates" {
+    var t = SenderTracker{};
+    t.observe(1, 1);
+    t.observe(1, 2);
+    t.observe(1, 4); // gap at 3 -> lost=1
+    try std.testing.expectEqual(@as(u64, 1), t.samples_lost);
+    t.observe(1, 3); // fills gap -> lost=0, ooo=1
+    try std.testing.expectEqual(@as(u64, 0), t.samples_lost);
+    try std.testing.expectEqual(@as(u64, 1), t.samples_out_of_order);
+    t.observe(1, 4); // duplicate -> dup=1
+    try std.testing.expectEqual(@as(u64, 1), t.samples_duplicate);
+    t.observe(2, 3); // second sender starts at 3 -> lost += 2
+    try std.testing.expectEqual(@as(u64, 2), t.samples_lost);
+    try std.testing.expectEqual(@as(u64, 6), t.samples_received);
+}
+
+test "workload: exportHistogramInto roundtrips into common.stats.Histogram.mergeSparse" {
+    const alloc = std.testing.allocator;
+    var h1 = try common.stats.Histogram.init(alloc);
+    defer h1.deinit();
+    for ([_]u64{ 10_000, 12_500, 15_000, 20_000, 50_000 }) |v| h1.recordUnsigned(v);
+
+    var res: ipc.WorkloadStateResult = .{};
+    exportHistogramInto(&h1, &res);
+    try std.testing.expectEqual(@as(u64, 5), res.rtt_valid_count);
+    try std.testing.expect(res.rtt_bins.len >= 3);
+
+    var h2 = try common.stats.Histogram.init(alloc);
+    defer h2.deinit();
+    var sparse: [16]common.stats.Histogram.SparseBin = undefined;
+    for (res.rtt_bins.slice(), 0..) |b, i| {
+        sparse[i] = .{ .bin = b.bin, .count = b.count };
+    }
+    h2.mergeSparse(
+        res.rtt_valid_count,
+        res.rtt_invalid_count,
+        res.rtt_overflow_count,
+        .{
+            .count = res.rtt_valid_count,
+            .min_ns = res.rtt_min_ns,
+            .max_ns = res.rtt_max_ns,
+            .mean = res.rtt_mean_ns,
+            .m2 = res.rtt_m2,
+        },
+        sparse[0..res.rtt_bins.len],
+    );
+    try std.testing.expectEqual(h1.valid_count, h2.valid_count);
+    try std.testing.expectEqual(h1.moments.min_ns, h2.moments.min_ns);
+    try std.testing.expectEqual(h1.moments.max_ns, h2.moments.max_ns);
+    try std.testing.expectEqual(h1.quantile(0.50).?.midpoint_ns, h2.quantile(0.50).?.midpoint_ns);
+}

@@ -297,6 +297,49 @@ pub const Histogram = struct {
         if (self.moments.counter_overflow) self.counter_overflow = true;
     }
 
+    pub const SparseBin = struct {
+        bin: u16,
+        count: u64,
+    };
+
+    /// Merges a sparse histogram snapshot (e.g., from a remote worker's
+    /// `WorkloadStateResult`) into this histogram, preserving exact Chan
+    /// parallel online moments.
+    pub fn mergeSparse(
+        self: *Histogram,
+        valid_count: u64,
+        invalid_count: u64,
+        overflow_count: u64,
+        moments: OnlineMoments,
+        sparse_bins: []const SparseBin,
+    ) void {
+        if (self.counter_overflow) return;
+        const new_valid = std.math.add(u64, self.valid_count, valid_count) catch {
+            self.counter_overflow = true;
+            return;
+        };
+        const new_invalid = std.math.add(u64, self.invalid_count, invalid_count) catch {
+            self.counter_overflow = true;
+            return;
+        };
+        const new_overflow = std.math.add(u64, self.overflow_count, overflow_count) catch {
+            self.counter_overflow = true;
+            return;
+        };
+        for (sparse_bins) |sb| {
+            if (sb.count == 0 or sb.bin >= self.bins.len) continue;
+            self.bins[sb.bin] = std.math.add(u64, self.bins[sb.bin], sb.count) catch {
+                self.counter_overflow = true;
+                return;
+            };
+        }
+        self.valid_count = new_valid;
+        self.invalid_count = new_invalid;
+        self.overflow_count = new_overflow;
+        self.moments.merge(moments);
+        if (self.moments.counter_overflow) self.counter_overflow = true;
+    }
+
     /// Nearest-rank quantile over valid observations (`p` in `(0.0, 1.0]`).
     /// Returns `null` for empty sets or counter-overflowed histograms.
     pub fn quantile(self: *const Histogram, p: f64) ?QuantileResult {

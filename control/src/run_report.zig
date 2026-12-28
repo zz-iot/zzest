@@ -17,7 +17,8 @@ const reconcile = @import("reconcile.zig");
 
 pub const types = @import("zzest_report_gen").zzest_report;
 pub const SCHEMA_VERSION_V1: u32 = 1;
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION_V2: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const MAX_REPORT_STATES: usize = 1024;
 pub const MAX_REPORT_NODES: usize = 64;
 pub const MAX_REPORT_CDR_BYTES: usize = 1024 * 1024;
@@ -295,6 +296,100 @@ pub fn buildRunReport(
         });
     }
 
+    // 4. Per-state data-plane workload summaries + RTT / catchup A11 histograms (M6).
+    for (plan.states) |st| {
+        if (st.workload.kind == .none) continue;
+
+        var total_sent: u64 = 0;
+        var total_recv: u64 = 0;
+        var total_bytes_sent: u64 = 0;
+        var total_bytes_recv: u64 = 0;
+        var total_lost: u64 = 0;
+        var total_ooo: u64 = 0;
+        var total_dup: u64 = 0;
+        var total_corrupt: u64 = 0;
+        var max_dur_ns: u64 = 0;
+
+        var rtt_hist = try common.stats.Histogram.init(alloc);
+        defer rtt_hist.deinit();
+        var catchup_first_hist = try common.stats.Histogram.init(alloc);
+        defer catchup_first_hist.deinit();
+        var catchup_complete_hist = try common.stats.Histogram.init(alloc);
+        defer catchup_complete_hist.deinit();
+
+        for (artifacts) |na| {
+            for (na.workers) |w| {
+                for (w.workloads) |wl| {
+                    if (wl.state_id != st.state_id) continue;
+                    total_sent +|= wl.samples_sent;
+                    total_recv +|= wl.samples_received;
+                    total_bytes_sent +|= wl.bytes_sent;
+                    total_bytes_recv +|= wl.bytes_received;
+                    total_lost +|= wl.samples_lost;
+                    total_ooo +|= wl.samples_out_of_order;
+                    total_dup +|= wl.samples_duplicate;
+                    total_corrupt +|= wl.payload_corrupt;
+                    if (wl.duration_ns > max_dur_ns) max_dur_ns = wl.duration_ns;
+                    if (wl.catchup_first_ns) |v| catchup_first_hist.recordUnsigned(v);
+                    if (wl.catchup_complete_ns) |v| catchup_complete_hist.recordUnsigned(v);
+                    if (wl.rtt_valid_count > 0 or wl.rtt_invalid_count > 0 or wl.rtt_overflow_count > 0) {
+                        rtt_hist.mergeSparse(
+                            wl.rtt_valid_count,
+                            wl.rtt_invalid_count,
+                            wl.rtt_overflow_count,
+                            .{
+                                .count = wl.rtt_valid_count,
+                                .min_ns = wl.rtt_min_ns,
+                                .max_ns = wl.rtt_max_ns,
+                                .mean = wl.rtt_mean_ns,
+                                .m2 = wl.rtt_m2,
+                            },
+                            wl.rtt_bins,
+                        );
+                    }
+                }
+            }
+        }
+
+        const dur_s: f64 = if (max_dur_ns > 0) @as(f64, @floatFromInt(max_dur_ns)) / 1_000_000_000.0 else 0.0;
+        const rate_samples: u64 = if (total_recv > 0) total_recv else total_sent;
+        const rate_bytes: u64 = if (total_bytes_recv > 0) total_bytes_recv else total_bytes_sent;
+        const samples_per_sec: f64 = if (dur_s > 0.0) @as(f64, @floatFromInt(rate_samples)) / dur_s else 0.0;
+        const mib_per_sec: f64 = if (dur_s > 0.0) (@as(f64, @floatFromInt(rate_bytes)) / (1024.0 * 1024.0)) / dur_s else 0.0;
+
+        rep.workloads.append(.{
+            .state_id = st.state_id,
+            .state_name = makeStr(128, st.name),
+            .workload_kind = makeStr(32, @tagName(st.workload.kind)),
+            .payload_bytes = st.workload.payload_bytes,
+            .duration_ns = max_dur_ns,
+            .samples_sent = total_sent,
+            .samples_received = total_recv,
+            .bytes_sent = total_bytes_sent,
+            .bytes_received = total_bytes_recv,
+            .samples_lost = total_lost,
+            .samples_out_of_order = total_ooo,
+            .samples_duplicate = total_dup,
+            .payload_corrupt = total_corrupt,
+            .samples_per_sec = samples_per_sec,
+            .mebibytes_per_sec = mib_per_sec,
+        }) catch {};
+
+        if (rtt_hist.valid_count > 0) {
+            rep.metrics.append(summaryToMetricReport("rtt_ns", st.name, rtt_hist.summarize())) catch {};
+        }
+        if (catchup_first_hist.valid_count > 0) {
+            rep.metrics.append(summaryToMetricReport("catchup_first_ns", st.name, catchup_first_hist.summarize())) catch {};
+        }
+        if (catchup_complete_hist.valid_count > 0) {
+            rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize())) catch {};
+        }
+        if (total_corrupt > 0) {
+            rep.measurement_valid = false;
+            rep.overall_pass = false;
+        }
+    }
+
     return rep;
 }
 
@@ -353,8 +448,18 @@ pub fn encodeCdr1V1(alloc: std.mem.Allocator, report: *const types.RunReportV1) 
     return alloc.dupe(u8, w.bytes());
 }
 
+/// Encodes a legacy v2 `RunReportV2` as CDR1-LE bytes (used by backward-compatibility tests).
+pub fn encodeCdr1V2(alloc: std.mem.Allocator, report: *const types.RunReportV2) ![]u8 {
+    const buf = try alloc.alloc(u8, MAX_REPORT_CDR_BYTES);
+    defer alloc.free(buf);
+    var w = Cdr1Writer.initFixed(buf, .xcdr1, .little);
+    try w.writeEncapHeader();
+    try types.RunReportV2.serialize(&w, report.*);
+    return alloc.dupe(u8, w.bytes());
+}
+
 /// Decodes and validates a canonical `RunReport` from CDR1-LE bytes.
-/// Supports both v2 (`SCHEMA_VERSION`) and v1 (`SCHEMA_VERSION_V1`, upgraded in-place).
+/// Supports v3 (`SCHEMA_VERSION`), v2 (`SCHEMA_VERSION_V2`), and v1 (`SCHEMA_VERSION_V1`).
 pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport {
     if (bytes.len < 8 or bytes.len > MAX_REPORT_CDR_BYTES) return error.InvalidReportSize;
     const out = try alloc.create(types.RunReport);
@@ -372,6 +477,16 @@ pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport
         if (out.schema_version != SCHEMA_VERSION) return error.UnsupportedReportSchema;
         return out;
     }
+    if (raw_ver == SCHEMA_VERSION_V2) {
+        const v2 = try alloc.create(types.RunReportV2);
+        defer alloc.destroy(v2);
+        v2.* = .{};
+        try types.RunReportV2.deserializeValidated(v2, &r, fba.allocator());
+        if (r.pos != bytes.len) return error.TrailingBytes;
+        if (v2.schema_version != SCHEMA_VERSION_V2) return error.UnsupportedReportSchema;
+        upgradeV2ToCurrent(out, v2);
+        return out;
+    }
     if (raw_ver == SCHEMA_VERSION_V1) {
         const v1 = try alloc.create(types.RunReportV1);
         defer alloc.destroy(v1);
@@ -379,13 +494,52 @@ pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport
         try types.RunReportV1.deserializeValidated(v1, &r, fba.allocator());
         if (r.pos != bytes.len) return error.TrailingBytes;
         if (v1.schema_version != SCHEMA_VERSION_V1) return error.UnsupportedReportSchema;
-        upgradeV1ToV2(out, v1);
+        upgradeV1ToCurrent(out, v1);
         return out;
     }
     return error.UnsupportedReportSchema;
 }
 
-fn upgradeV1ToV2(out: *types.RunReport, v1: *const types.RunReportV1) void {
+fn upgradeV2ToCurrent(out: *types.RunReport, v2: *const types.RunReportV2) void {
+    out.* = .{
+        .schema_version = SCHEMA_VERSION,
+        .histogram_scheme = v2.histogram_scheme,
+        .histogram_scheme_version = v2.histogram_scheme_version,
+        .histogram_subdivisions = v2.histogram_subdivisions,
+        .run_id = v2.run_id,
+        .plan_hash = v2.plan_hash,
+        .scenario_name = v2.scenario_name,
+        .control_zzdds_pin = v2.control_zzdds_pin,
+        .control_zidl_pin = v2.control_zidl_pin,
+        .build_mode = v2.build_mode,
+        .discovery_mode = v2.discovery_mode,
+        .event_buffer_bytes_per_worker = v2.event_buffer_bytes_per_worker,
+        .probe_enabled = v2.probe_enabled,
+        .dry_run = v2.dry_run,
+        .repetitions = v2.repetitions,
+        .candidate_domain_id = v2.candidate_domain_id,
+        .execution_ok = v2.execution_ok,
+        .topology_ok = v2.topology_ok,
+        .measurement_valid = v2.measurement_valid,
+        .threshold_configured = v2.threshold_configured,
+        .threshold_ok = v2.threshold_ok,
+        .overall_pass = v2.overall_pass,
+        .failure_class = v2.failure_class,
+        .workers_expected = v2.workers_expected,
+        .workers_reported = v2.workers_reported,
+        .dropped_events = v2.dropped_events,
+        .underflow_anomalies = v2.underflow_anomalies,
+        .probe_sent = v2.probe_sent,
+        .probe_received = v2.probe_received,
+        .probe_failed_workers = v2.probe_failed_workers,
+        .incumbent_guid_violations = v2.incumbent_guid_violations,
+        .states = v2.states,
+        .metrics = v2.metrics,
+        .nodes = v2.nodes,
+    };
+}
+
+fn upgradeV1ToCurrent(out: *types.RunReport, v1: *const types.RunReportV1) void {
     out.* = .{
         .schema_version = SCHEMA_VERSION,
         .histogram_scheme = v1.histogram_scheme,
@@ -659,6 +813,33 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
         try writeOptU64StrField(w, "      ", "services_peak_rss_bytes", n.has_services_peak_rss, n.services_peak_rss_bytes, false);
         try w.writeAll("    }");
     }
+    try w.writeAll("\n  ],\n");
+
+    try w.writeAll("  \"workloads\": [\n");
+    for (report.workloads.slice(), 0..) |wl, i| {
+        if (i > 0) try w.writeAll(",\n");
+        try w.writeAll("    {\n");
+        try w.print("      \"state_id\": {d},\n", .{wl.state_id});
+        try w.writeAll("      \"state_name\": ");
+        try writeJsonStr(w, wl.state_name.slice());
+        try w.writeAll(",\n");
+        try w.writeAll("      \"workload_kind\": ");
+        try writeJsonStr(w, wl.workload_kind.slice());
+        try w.writeAll(",\n");
+        try w.print("      \"payload_bytes\": {d},\n", .{wl.payload_bytes});
+        try w.print("      \"duration_ns\": \"{d}\",\n", .{wl.duration_ns});
+        try w.print("      \"samples_sent\": \"{d}\",\n", .{wl.samples_sent});
+        try w.print("      \"samples_received\": \"{d}\",\n", .{wl.samples_received});
+        try w.print("      \"bytes_sent\": \"{d}\",\n", .{wl.bytes_sent});
+        try w.print("      \"bytes_received\": \"{d}\",\n", .{wl.bytes_received});
+        try w.print("      \"samples_lost\": \"{d}\",\n", .{wl.samples_lost});
+        try w.print("      \"samples_out_of_order\": \"{d}\",\n", .{wl.samples_out_of_order});
+        try w.print("      \"samples_duplicate\": \"{d}\",\n", .{wl.samples_duplicate});
+        try w.print("      \"payload_corrupt\": \"{d}\",\n", .{wl.payload_corrupt});
+        try w.print("      \"samples_per_sec\": {d:.3},\n", .{wl.samples_per_sec});
+        try w.print("      \"mebibytes_per_sec\": {d:.3}\n", .{wl.mebibytes_per_sec});
+        try w.writeAll("    }");
+    }
     try w.writeAll("\n  ]\n}\n");
 
     return out.toOwnedSlice();
@@ -834,6 +1015,29 @@ pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
             } else {
                 try w.writeAll(" peak_rss=unavailable\n");
             }
+        }
+    }
+
+    if (report.workloads.len > 0) {
+        try w.writeAll("\nData-Plane Workloads:\n");
+        for (report.workloads.slice()) |wl| {
+            try w.print(
+                "  [{d}] {s} ({s}, payload={d}B): sent={d} recv={d} lost={d} ooo={d} dup={d} corrupt={d} rate={d:.1} samples/s ({d:.3} MiB/s)\n",
+                .{
+                    wl.state_id,
+                    wl.state_name.slice(),
+                    wl.workload_kind.slice(),
+                    wl.payload_bytes,
+                    wl.samples_sent,
+                    wl.samples_received,
+                    wl.samples_lost,
+                    wl.samples_out_of_order,
+                    wl.samples_duplicate,
+                    wl.payload_corrupt,
+                    wl.samples_per_sec,
+                    wl.mebibytes_per_sec,
+                },
+            );
         }
     }
 

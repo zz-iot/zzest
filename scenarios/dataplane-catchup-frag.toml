@@ -1,0 +1,55 @@
+schema_version = 1
+name = "dataplane-catchup-frag"
+resource_files = ["dataplane-resources.toml"]
+state_order = ["prepopulate", "late_join"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."DataPlane::Bench"]
+allocation = "reserved_per_run"
+
+[roles.writers]
+application_ref = "DataPlane::CatchupWriter"
+count = 1
+node = "writers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.late_readers]
+application_ref = "DataPlane::CatchupReader"
+count = 2
+node = "readers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.prepopulate]
+members = ["writers"]
+entry = [{ operation = "create_and_enable", roles = ["writers"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+
+[states.prepopulate.workload]
+kind = "transient_local_prepopulate"
+payload_bytes = 16384
+sample_count = 20
+
+[states.late_join]
+members = ["writers", "late_readers"]
+entry = [{ operation = "create_and_enable", roles = ["late_readers"] }]
+completion = "expected_graph_ready"
+timeout = "20s"
+measure_entry = true
+
+[states.late_join.workload]
+kind = "transient_local_catchup"
+payload_bytes = 16384
+sample_count = 20

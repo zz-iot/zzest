@@ -925,7 +925,10 @@ fn toOverlay(
 }
 
 pub fn isSupportedTypeRef(type_ref: []const u8) bool {
-    return std.mem.eql(u8, type_ref, "zzest_types::Probe") or std.mem.eql(u8, type_ref, "zzest::Probe");
+    return std.mem.eql(u8, type_ref, "zzest_types::Probe") or
+        std.mem.eql(u8, type_ref, "zzest::Probe") or
+        std.mem.eql(u8, type_ref, "zzest_types::WorkloadSample") or
+        std.mem.eql(u8, type_ref, "zzest::WorkloadSample");
 }
 
 pub fn isValidSimpleName(name: []const u8) bool {
