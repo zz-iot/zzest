@@ -8,12 +8,18 @@ pub fn build(b: *std.Build) void {
         "candidate-label",
         "Human-readable candidate zzdds build identifier recorded in HELLO/WorkerReport",
     ) orelse "zzdds-v0.4.3-zig.0.17.1";
+    const sanitize_thread = b.option(
+        bool,
+        "sanitize-thread",
+        "Enable ThreadSanitizer for zzest-worker and candidate zzdds",
+    ) orelse false;
 
     // Worker obtains all DDS and zidl runtime modules strictly from its own
     // candidate zzdds dependency (spec §3).
     const zzdds_dep = b.dependency("zzdds", .{
         .target = target,
         .optimize = optimize,
+        .@"sanitize-thread" = sanitize_thread,
     });
     const zzdds_mod = zzdds_dep.module("zzdds");
     const zzdds_gen = zzdds_dep.module("zzdds_generated");
@@ -47,6 +53,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = ipc_gen_dir.path(b, "zzest_ipc.zig"),
         .target = target,
         .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
         .imports = &.{
             .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
             .{ .name = "zidl_bindings", .module = zidl_bindings_mod },
@@ -66,6 +73,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = probe_gen_dir.path(b, "zzest_probe_zzdds.zig"),
         .target = target,
         .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
         .imports = &.{
             .{ .name = "zzdds", .module = zzdds_mod },
             .{ .name = "zidl_cdr", .module = zidl_cdr_mod },
@@ -91,10 +99,12 @@ pub fn build(b: *std.Build) void {
 
     const worker_exe = b.addExecutable(.{
         .name = "zzest-worker",
+        .use_llvm = if (sanitize_thread) true else null,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = sanitize_thread,
             .link_libc = true,
             .imports = worker_imports,
         }),
@@ -103,10 +113,12 @@ pub fn build(b: *std.Build) void {
 
     // Testing src/main.zig pulls in event_log.zig, ipc_codec.zig, and CLI parsing tests.
     const worker_tests = b.addTest(.{
+        .use_llvm = if (sanitize_thread) true else null,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = sanitize_thread,
             .link_libc = true,
             .imports = worker_imports,
         }),
@@ -121,6 +133,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = sanitize_thread,
             .link_libc = true,
             .imports = worker_imports,
         }),

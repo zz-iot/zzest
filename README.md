@@ -2,7 +2,10 @@
 
 DDS performance and discovery testing framework for `zzdds`, implemented in Zig.
 
-See [docs/zzest-v1-spec.md](docs/zzest-v1-spec.md) for the v1 specification.
+See [docs/zzest-v1-spec.md](docs/zzest-v1-spec.md) for the v1 specification and
+[docs/debugging-and-profiling.md](docs/debugging-and-profiling.md) for running candidate
+workers and brokers under Valgrind, ThreadSanitizer (`-Dsanitize-thread=true`),
+Callgrind, or `mutrace`/`LD_PRELOAD` with `--capture-logs`.
 
 ## Repository Layout (Separate Build Roots)
 

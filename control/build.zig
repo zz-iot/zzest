@@ -271,6 +271,18 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const m7_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m7_logs_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
     const node_daemon_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/node_daemon.zig"),
@@ -280,7 +292,7 @@ pub fn build(b: *std.Build) void {
             .imports = shared_imports,
         }),
     });
-    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, M2 protocol/management, M3 discovery, M4 report, M5 broker, and M6 workload tests");
+    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1 config, M2 protocol/management, M3 discovery, M4 report, M5 broker, M6 workload, and M7 log capture tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
     test_step.dependOn(&b.addRunArtifact(m2_tests).step);
@@ -289,6 +301,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(m4_tests).step);
     test_step.dependOn(&b.addRunArtifact(m5_tests).step);
     test_step.dependOn(&b.addRunArtifact(m6_tests).step);
+    test_step.dependOn(&b.addRunArtifact(m7_tests).step);
     test_step.dependOn(&b.addRunArtifact(node_daemon_tests).step);
 
     const m0_tests_llvm = b.addTest(.{
@@ -403,6 +416,20 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const m7_tests_llvm = b.addTest(.{
+        .name = "zzest-control-m7-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m7_logs_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
     const node_daemon_tests_llvm = b.addTest(.{
         .name = "zzest-control-node-daemon-tests",
         .use_llvm = true,
@@ -437,6 +464,9 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(m6_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+    emit_llvm_step.dependOn(&b.addInstallArtifact(m7_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(node_daemon_tests_llvm, .{
