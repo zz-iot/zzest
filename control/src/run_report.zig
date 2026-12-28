@@ -309,6 +309,7 @@ pub fn buildRunReport(
         var total_dup: u64 = 0;
         var total_corrupt: u64 = 0;
         var max_dur_ns: u64 = 0;
+        var rtt_truncated = false;
 
         var rtt_hist = try common.stats.Histogram.init(alloc);
         defer rtt_hist.deinit();
@@ -332,6 +333,7 @@ pub fn buildRunReport(
                     if (wl.duration_ns > max_dur_ns) max_dur_ns = wl.duration_ns;
                     if (wl.catchup_first_ns) |v| catchup_first_hist.recordUnsigned(v);
                     if (wl.catchup_complete_ns) |v| catchup_complete_hist.recordUnsigned(v);
+                    if (wl.rtt_bins_truncated) rtt_truncated = true;
                     if (wl.rtt_valid_count > 0 or wl.rtt_invalid_count > 0 or wl.rtt_overflow_count > 0) {
                         rtt_hist.mergeSparse(
                             wl.rtt_valid_count,
@@ -351,13 +353,28 @@ pub fn buildRunReport(
             }
         }
 
+        // Account for trailing dropped samples (not exposed as mid-stream gaps).
+        const unique_recv: u64 = total_recv -| total_dup;
+        if (st.workload.kind == .throughput and st.active_readers > 0 and total_sent > 0) {
+            const expected_deliveries = std.math.mul(u64, total_sent, st.active_readers) catch std.math.maxInt(u64);
+            const tail_lost = expected_deliveries -| unique_recv;
+            if (tail_lost > total_lost) total_lost = tail_lost;
+        } else if (st.workload.kind == .transient_local_catchup and st.expected_pairs > 0) {
+            const expected_deliveries = std.math.mul(u64, st.workload.sample_count, st.expected_pairs) catch std.math.maxInt(u64);
+            const tail_lost = expected_deliveries -| unique_recv;
+            if (tail_lost > total_lost) total_lost = tail_lost;
+        }
+
         const dur_s: f64 = if (max_dur_ns > 0) @as(f64, @floatFromInt(max_dur_ns)) / 1_000_000_000.0 else 0.0;
-        const rate_samples: u64 = if (total_recv > 0) total_recv else total_sent;
-        const rate_bytes: u64 = if (total_bytes_recv > 0) total_bytes_recv else total_bytes_sent;
+        // Only intentionally sender-only workloads report send rate; workloads
+        // with readers always report achieved receive rate (0 if delivery failed).
+        const sender_only = st.workload.kind == .transient_local_prepopulate;
+        const rate_samples: u64 = if (sender_only) total_sent else total_recv;
+        const rate_bytes: u64 = if (sender_only) total_bytes_sent else total_bytes_recv;
         const samples_per_sec: f64 = if (dur_s > 0.0) @as(f64, @floatFromInt(rate_samples)) / dur_s else 0.0;
         const mib_per_sec: f64 = if (dur_s > 0.0) (@as(f64, @floatFromInt(rate_bytes)) / (1024.0 * 1024.0)) / dur_s else 0.0;
 
-        rep.workloads.append(.{
+        try rep.workloads.append(.{
             .state_id = st.state_id,
             .state_name = makeStr(128, st.name),
             .workload_kind = makeStr(32, @tagName(st.workload.kind)),
@@ -373,16 +390,21 @@ pub fn buildRunReport(
             .payload_corrupt = total_corrupt,
             .samples_per_sec = samples_per_sec,
             .mebibytes_per_sec = mib_per_sec,
-        }) catch {};
+        });
 
-        if (rtt_hist.valid_count > 0) {
-            rep.metrics.append(summaryToMetricReport("rtt_ns", st.name, rtt_hist.summarize())) catch {};
+        if (rtt_truncated) {
+            rtt_hist.counter_overflow = true;
+            rep.measurement_valid = false;
+            rep.overall_pass = false;
+        }
+        if (rtt_hist.valid_count > 0 or rtt_truncated) {
+            try rep.metrics.append(summaryToMetricReport("rtt_ns", st.name, rtt_hist.summarize()));
         }
         if (catchup_first_hist.valid_count > 0) {
-            rep.metrics.append(summaryToMetricReport("catchup_first_ns", st.name, catchup_first_hist.summarize())) catch {};
+            try rep.metrics.append(summaryToMetricReport("catchup_first_ns", st.name, catchup_first_hist.summarize()));
         }
         if (catchup_complete_hist.valid_count > 0) {
-            rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize())) catch {};
+            try rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize()));
         }
         if (total_corrupt > 0) {
             rep.measurement_valid = false;

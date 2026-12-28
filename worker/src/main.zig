@@ -400,12 +400,12 @@ pub fn main(init: std.process.Init) !u8 {
                 phase = .applied;
                 try sendAck(&conn, frame_buf, cmd.header, .ACK_APPLIED, io, "applied", hard_deadline_ns);
 
-                // Wait for this state's local completion condition, clamped to hard_deadline_ns.
-                var ok = awaitStateCompletion(io, &log, &entities, cmd, hard_deadline_ns);
-                resolveAllPending(&entities, &log);
-
-                // Execute optional M6 data-plane workload after graph readiness.
-                if (ok and cmd.workload_kind != workload.WORKLOAD_NONE) {
+                // For TRANSIENT_LOCAL catch-up readers, observe samples immediately
+                // after entity creation so catchup_first_ns/catchup_complete_ns are
+                // not delayed by awaitStateCompletion's 10ms readiness polling.
+                var ok = true;
+                const is_catchup_reader = cmd.workload_kind == workload.WORKLOAD_TL_CATCHUP and args.role == .reader;
+                if (is_catchup_reader) {
                     if (entities) |*active| {
                         const wl_deadline = @min(
                             std.math.add(u64, apply_start_ns, @as(u64, cmd.timeout_ms) * std.time.ns_per_ms) catch hard_deadline_ns,
@@ -420,8 +420,39 @@ pub fn main(init: std.process.Init) !u8 {
                                 .payload_bytes = cmd.workload_payload_bytes,
                             },
                         };
-                        recorded_workloads.append(outcome.result) catch {};
+                        recorded_workloads.append(outcome.result) catch {
+                            ok = false;
+                        };
                         if (!outcome.ok) ok = false;
+                    }
+                    if (!awaitStateCompletion(io, &log, &entities, cmd, hard_deadline_ns)) ok = false;
+                    resolveAllPending(&entities, &log);
+                } else {
+                    // Wait for this state's local completion condition, clamped to hard_deadline_ns.
+                    ok = awaitStateCompletion(io, &log, &entities, cmd, hard_deadline_ns);
+                    resolveAllPending(&entities, &log);
+
+                    // Execute optional M6 data-plane workload after graph readiness.
+                    if (ok and cmd.workload_kind != workload.WORKLOAD_NONE) {
+                        if (entities) |*active| {
+                            const wl_deadline = @min(
+                                std.math.add(u64, apply_start_ns, @as(u64, cmd.timeout_ms) * std.time.ns_per_ms) catch hard_deadline_ns,
+                                hard_deadline_ns,
+                            );
+                            const outcome: workload.RunOutcome = executeWorkloadState(io, alloc, active, args.process_id, apply_start_ns, cmd, wl_deadline) catch .{
+                                .ok = false,
+                                .result = .{
+                                    .state_id = cmd.header.state_id,
+                                    .occurrence_epoch = cmd.header.occurrence_epoch,
+                                    .workload_kind = cmd.workload_kind,
+                                    .payload_bytes = cmd.workload_payload_bytes,
+                                },
+                            };
+                            recorded_workloads.append(outcome.result) catch {
+                                ok = false;
+                            };
+                            if (!outcome.ok) ok = false;
+                        }
                     }
                 }
 
@@ -858,7 +889,7 @@ fn executeWorkloadState(
     cmd: ipc.Command,
     deadline_ns: u64,
 ) !workload.RunOutcome {
-    if (active.endpoints.len == 0) return error.NoEndpoints;
+    if (active.endpoints.len != 1) return error.UnsupportedWorkloadLayout;
     const ep = &active.endpoints[0];
     switch (cmd.workload_kind) {
         workload.WORKLOAD_THROUGHPUT => switch (active.role) {
@@ -946,6 +977,15 @@ fn executeProbeExchange(
                 if (ep.probe_writer) |*pw| {
                     pw.write(.{ .seq = 1 }, DDS.HANDLE_NIL) catch continue;
                     sent += 1;
+                } else if (ep.wl_writer) |*ww| {
+                    ww.write(.{
+                        .seq = 1,
+                        .sender_id = 0,
+                        .send_ns = 0,
+                        .payload_crc = std.hash.Crc32.hash(&.{}),
+                        .payload = .{},
+                    }, DDS.HANDLE_NIL) catch continue;
+                    sent += 1;
                 }
             }
             // Brief settle so reliable readers on peer processes/hosts can receive
@@ -963,6 +1003,15 @@ fn executeProbeExchange(
                         while (true) {
                             const got = pr.take_next_sample(&sample, &info) catch break;
                             if (!got) break;
+                            if (info.valid_data) received += 1;
+                        }
+                    } else if (ep.wl_reader) |*wr| {
+                        var sample: probe_gen.zzest.WorkloadSample = .{};
+                        var info: DDS.SampleInfo = undefined;
+                        while (true) {
+                            const got = wr.take_next_sample(&sample, &info) catch break;
+                            if (!got) break;
+                            defer sample.deinit(active.alloc);
                             if (info.valid_data) received += 1;
                         }
                     }

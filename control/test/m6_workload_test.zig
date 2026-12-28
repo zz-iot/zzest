@@ -366,3 +366,143 @@ test "M6: planner rejects invalid workloads and RunReportV2 upgrades cleanly to 
     try testing.expectEqualStrings("broker-tcp", up.discovery_mode.slice());
     try testing.expectEqual(@as(usize, 0), up.workloads.len);
 }
+
+test "M6: sub-millisecond workload duration rejected, trailing loss & zero-delivery rate & rtt truncation handled" {
+    const alloc = testing.allocator;
+
+    // Sub-millisecond duration on a workload state must be rejected.
+    const sub_ms_scen =
+        \\schema_version = 1
+        \\name = "sub-ms-wl"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\seed = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.writers]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "node_a"
+        \\processes = "one_per_instance"
+        \\initial_entities = "absent"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\retain_event_timestamps = true
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["writers"]
+        \\entry = [{ operation = "create_and_enable", roles = ["writers"] }]
+        \\completion = "duration"
+        \\duration = "500us"
+        \\timeout = "10s"
+        \\[states.s1.workload]
+        \\kind = "throughput"
+        \\payload_bytes = 64
+    ;
+    var diag: planner.Diagnostic = .{};
+    try testing.expectError(
+        error.InvalidWorkload,
+        planner.planFromMemory(
+            alloc,
+            .{ .source_name = "sub_ms.toml", .bytes = sub_ms_scen },
+            &.{.{ .source_name = "res.toml", .bytes = WL_RESOURCES }},
+            .{},
+            &diag,
+        ),
+    );
+
+    // Trailing drops (sent=100, recv=90, in-stream lost=0) -> samples_lost=10;
+    // zero delivery (sent=50, recv=0) -> rate=0.0;
+    // rtt_bins_truncated=true -> measurement_valid=false, overall_pass=false.
+    var plan = try planner.planFromMemory(
+        alloc,
+        .{ .source_name = "wl.toml", .bytes = WL_SCENARIO },
+        &.{.{ .source_name = "res.toml", .bytes = WL_RESOURCES }},
+        .{},
+        &diag,
+    );
+    defer plan.deinit();
+
+    const wls = [_]node_plan.WorkloadArtifact{
+        .{
+            .state_id = 2,
+            .occurrence_epoch = 2,
+            .workload_kind = .throughput,
+            .payload_bytes = 65536,
+            .duration_ns = 1_000_000_000,
+            .samples_sent = 100,
+            .samples_received = 90,
+            .bytes_sent = 6_553_600,
+            .bytes_received = 5_898_240,
+            .samples_lost = 0,
+            .samples_out_of_order = 0,
+            .samples_duplicate = 0,
+            .payload_corrupt = 0,
+        },
+        .{
+            .state_id = 3,
+            .occurrence_epoch = 3,
+            .workload_kind = .rtt_echo,
+            .payload_bytes = 16384,
+            .duration_ns = 1_000_000_000,
+            .samples_sent = 50,
+            .samples_received = 0,
+            .bytes_sent = 819200,
+            .bytes_received = 0,
+            .samples_lost = 50,
+            .samples_out_of_order = 0,
+            .samples_duplicate = 0,
+            .payload_corrupt = 0,
+            .rtt_valid_count = 600,
+            .rtt_bins_truncated = true,
+        },
+    };
+    const na = node_plan.NodeArtifact{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .node_label = "node_a",
+        .node_incarnation = @splat(0xaa),
+        .os_arch = "linux-x86_64",
+        .worker_version = "zzdds-v0.4.3",
+        .worker_binary_sha256 = @splat(0xbb),
+        .run_id = @splat(0x11),
+        .plan_hash = plan.plan_hash,
+        .candidate_domain_id = 77,
+        .states_executed = 5,
+        .workers = &.{.{
+            .process_id = 1,
+            .role_index = 0,
+            .candidate_version = "zzdds-v0.4.3",
+            .clock_source = "CLOCK_MONOTONIC",
+            .clock_resolution_ns = 1,
+            .wall_start_unix_ns = 0,
+            .dropped_events = 0,
+            .underflow_anomalies = 0,
+            .probe_sent = 0,
+            .probe_received = 0,
+            .entities = &.{},
+            .events = &.{},
+            .workloads = &wls,
+        }},
+    };
+    var recon = try reconcile.reconcileRun(alloc, &plan, &.{na}, false);
+    defer recon.deinit();
+    const rep = try run_report.buildRunReport(alloc, &plan, &.{na}, &recon, .{
+        .run_id = @splat(0x11),
+        .candidate_domain_id = 77,
+        .repetitions = 1,
+        .probe_enabled = false,
+        .dry_run = false,
+    });
+    defer alloc.destroy(rep);
+
+    // State 2 (throughput): trailing 10 dropped samples must be counted.
+    try testing.expectEqual(@as(u64, 10), rep.workloads.slice()[0].samples_lost);
+    // State 3 (rtt_echo): zero received must produce 0.0 rate (not send rate) and invalid measurement due to truncation.
+    try testing.expectEqual(@as(f64, 0.0), rep.workloads.slice()[1].samples_per_sec);
+    try testing.expect(!rep.measurement_valid);
+    try testing.expect(!rep.overall_pass);
+}
