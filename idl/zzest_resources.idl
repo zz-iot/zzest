@@ -24,6 +24,44 @@ enum DataRepresentationKind {
     XCDR2_DATA_REPRESENTATION
 };
 
+enum DiscoveryKind {
+    DISCOVERY_SPDP,
+    DISCOVERY_BROKER
+};
+
+enum BrokerViewPolicy {
+    BROKER_VIEW_ALL,
+    BROKER_VIEW_TOPIC_CANDIDATES,
+    BROKER_VIEW_TOPIC_PARTITION_CANDIDATES
+};
+
+enum BrokerStartupPolicy {
+    BROKER_ALLOW_DEGRADED,
+    BROKER_REQUIRE_READY
+};
+
+struct BrokerDiscoveryConfig {
+    @optional boolean enabled;
+    @optional sequence<string> addresses;
+    @optional BrokerViewPolicy view;
+    @optional BrokerStartupPolicy startup;
+};
+
+struct DiscoveryConfig {
+    @optional DiscoveryKind kind;
+    @optional boolean peer_discovery_enabled;
+    @optional boolean multicast_enabled;
+    BrokerDiscoveryConfig broker;
+};
+
+struct ParticipantTuningConfig {
+    @optional unsigned long lease_duration_ms;
+    @optional unsigned long announcement_period_ms;
+    @optional unsigned long initial_burst_extra_count;
+    @optional unsigned long initial_burst_period_ms;
+    @optional string domain_tag;
+};
+
 struct ReliabilityQos {
     @optional ReliabilityKind kind;
 };
@@ -119,6 +157,8 @@ struct SubscriberDef {
 struct DomainParticipantDef {
     string name;
     string domain_ref;
+    DiscoveryConfig discovery;
+    ParticipantTuningConfig participant;
     sequence<PublisherDef> publisher;
     sequence<SubscriberDef> subscriber;
 };

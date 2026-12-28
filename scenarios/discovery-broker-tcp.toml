@@ -1,0 +1,89 @@
+# Same-host loopback example: `listen` uses 127.0.0.1 so `population` and `arrival`
+# run on the same host. For multi-host runs, replace 127.0.0.1 with the broker host's
+# reachable LAN IP address.
+schema_version = 1
+name = "discovery-broker-tcp"
+resource_files = ["discovery-broker-resources.toml"]
+state_order = ["establish", "baseline", "join", "expanded", "leave", "recovery"]
+
+[run]
+timeout = "120s"
+repetitions = 1
+seed = 42
+
+[domain_bindings."Discovery::Test"]
+allocation = "reserved_per_run"
+
+[services.broker-main]
+kind = "zzdds_broker"
+node = "population"
+listen = "tcp://127.0.0.1:7500"
+domain_binding = "Discovery::Test"
+max_clients = 128
+
+[roles.writers]
+application_ref = "Broker::Writer"
+count = 8
+node = "population"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.observer]
+application_ref = "Broker::Reader"
+count = 1
+node = "arrival"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.joiners]
+application_ref = "Broker::Reader"
+count = 2
+node = "arrival"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "all_expected_matches", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 1048576
+resource_sample_period = "1s"
+
+[states.establish]
+members = ["writers", "observer"]
+entry = [{ operation = "create_and_enable", roles = ["writers", "observer"] }]
+completion = "expected_graph_ready"
+timeout = "30s"
+measure_entry = true
+
+[states.baseline]
+members = ["writers", "observer"]
+completion = "duration"
+duration = "1s"
+timeout = "5s"
+
+[states.join]
+members = ["writers", "observer", "joiners"]
+entry = [{ operation = "create_and_enable", roles = ["joiners"] }]
+completion = "expected_graph_ready"
+timeout = "30s"
+measure_entry = true
+
+[states.expanded]
+members = ["writers", "observer", "joiners"]
+completion = "duration"
+duration = "1s"
+timeout = "5s"
+
+[states.leave]
+members = ["writers", "observer", "joiners"]
+entry = [{ operation = "delete_application_entities", roles = ["joiners"] }]
+completion = "expected_graph_remaining"
+timeout = "30s"
+measure_entry = true
+
+[states.recovery]
+members = ["writers", "observer"]
+completion = "duration"
+duration = "1s"
+timeout = "5s"

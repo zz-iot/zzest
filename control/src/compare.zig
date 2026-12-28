@@ -234,6 +234,9 @@ pub fn compareReports(
     if (!std.mem.eql(u8, base.build_mode.slice(), cand.build_mode.slice())) {
         try incomp.append(a, try std.fmt.allocPrint(a, "build_mode mismatch: '{s}' vs '{s}'", .{ base.build_mode.slice(), cand.build_mode.slice() }));
     }
+    if (!std.mem.eql(u8, base.discovery_mode.slice(), cand.discovery_mode.slice())) {
+        try incomp.append(a, try std.fmt.allocPrint(a, "discovery_mode mismatch: '{s}' vs '{s}'", .{ base.discovery_mode.slice(), cand.discovery_mode.slice() }));
+    }
     if (!std.mem.eql(u8, base.control_zzdds_pin.slice(), cand.control_zzdds_pin.slice()) or
         !std.mem.eql(u8, base.control_zidl_pin.slice(), cand.control_zidl_pin.slice()))
     {
