@@ -50,6 +50,7 @@ pub fn main(init: std.process.Init) !u8 {
         var artifact_dir: ?[]const u8 = null;
         var dry_run = false;
         var enable_probe = false;
+        var command_timeout_ms: u64 = 15_000;
         var rep_override: ?u32 = null;
         var node_bindings: std.ArrayList(controller_run.NodeBinding) = .empty;
         defer node_bindings.deinit(alloc);
@@ -69,6 +70,9 @@ pub fn main(init: std.process.Init) !u8 {
                 dry_run = true;
             } else if (std.mem.eql(u8, arg, "--probe")) {
                 enable_probe = true;
+            } else if (std.mem.eql(u8, arg, "--command-timeout-ms")) {
+                const v = args.next() orelse return error.MissingArgument;
+                command_timeout_ms = try std.fmt.parseInt(u64, v, 10);
             } else if (std.mem.eql(u8, arg, "--node")) {
                 const kv = args.next() orelse return error.MissingArgument;
                 const eq = std.mem.indexOfScalar(u8, kv, '=') orelse {
@@ -131,6 +135,7 @@ pub fn main(init: std.process.Init) !u8 {
             .artifact_dir = artifact_dir,
             .dry_run = dry_run,
             .enable_probe = enable_probe,
+            .command_timeout_ms = command_timeout_ms,
         });
         const run_hex = common.guid.formatHex(res.run_id);
         const prefix = if (dry_run)

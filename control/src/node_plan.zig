@@ -22,7 +22,10 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
 const PLAN_FORMAT_VERSION: u16 = 3;
-const ARTIFACT_FORMAT_VERSION: u16 = 4;
+const ARTIFACT_FORMAT_VERSION: u16 = 5;
+
+pub const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
+pub const MAX_PROCESS_LOGS: usize = 256;
 
 pub const WorkloadKind = enum(u8) {
     none = 0,
@@ -650,6 +653,12 @@ pub const WorkerArtifact = struct {
     workloads: []const WorkloadArtifact = &.{},
 };
 
+pub const ProcessLog = struct {
+    name: []const u8,
+    truncated: bool = false,
+    data: []const u8,
+};
+
 pub const NodeArtifact = struct {
     arena: std.heap.ArenaAllocator,
     node_label: []const u8,
@@ -671,6 +680,7 @@ pub const NodeArtifact = struct {
     services_wall_ns: ?u64 = null,
     services_peak_rss_bytes: ?u64 = null,
     workers: []const WorkerArtifact,
+    logs: []const ProcessLog = &.{},
 
     pub fn deinit(self: *NodeArtifact) void {
         self.arena.deinit();
@@ -775,6 +785,14 @@ pub const NodeArtifact = struct {
                     try writeInt(&buf, alloc, u64, b.count);
                 }
             }
+        }
+
+        try writeInt(&buf, alloc, u32, @intCast(self.logs.len));
+        for (self.logs) |lg| {
+            try writeStr(&buf, alloc, lg.name);
+            try buf.append(alloc, @intFromBool(lg.truncated));
+            try writeInt(&buf, alloc, u32, @intCast(lg.data.len));
+            try buf.appendSlice(alloc, lg.data);
         }
 
         return buf.toOwnedSlice(alloc);
@@ -923,6 +941,21 @@ pub const NodeArtifact = struct {
                 w.workloads = &.{};
             }
         }
+
+        const logs: []ProcessLog = if (ver >= 5) blk: {
+            const log_count = try r.readInt(u32);
+            if (log_count > MAX_PROCESS_LOGS) return error.TooManyLogs;
+            const out_logs = try a.alloc(ProcessLog, log_count);
+            for (out_logs) |*lg| {
+                lg.name = try a.dupe(u8, try r.readStr(64));
+                lg.truncated = try r.readBool();
+                const data_len = try r.readInt(u32);
+                if (data_len > MAX_PROCESS_LOG_BYTES * 2) return error.LogTooLarge;
+                lg.data = try a.dupe(u8, try r.readBytes(data_len));
+            }
+            break :blk out_logs;
+        } else &.{};
+
         if (r.pos != bytes.len) return error.TrailingBytes;
 
         return .{
@@ -946,6 +979,7 @@ pub const NodeArtifact = struct {
             .services_wall_ns = services_wall_ns,
             .services_peak_rss_bytes = services_peak_rss_bytes,
             .workers = workers,
+            .logs = logs,
         };
     }
 };
