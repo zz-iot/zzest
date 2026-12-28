@@ -128,6 +128,15 @@ pub const RolePairEdge = struct {
     reliable: bool,
 };
 
+pub const WorkloadPlan = struct {
+    kind: schema.WorkloadKind = .none,
+    payload_bytes: u32 = 64,
+    rate_hz: u32 = 0,
+    sample_count: u32 = 0,
+    reply_topic: []const u8 = "",
+    sequence_tracking: schema.SequenceTrackingMode = .exact,
+};
+
 pub const StatePlan = struct {
     state_id: u32,
     name: []const u8,
@@ -137,6 +146,7 @@ pub const StatePlan = struct {
     timeout_ns: u64,
     duration_ns: ?u64,
     measure_entry: bool,
+    workload: WorkloadPlan = .{},
     active_participants: u64,
     active_writers: u64,
     active_readers: u64,
@@ -283,6 +293,7 @@ pub const Error = std.mem.Allocator.Error || resources.ResolveError || duration.
     UnexpectedDuration,
     InvalidStateCompletion,
     InvalidService,
+    InvalidWorkload,
     BudgetExceeded,
     ArithmeticOverflow,
 };
@@ -865,6 +876,7 @@ fn planDecoded(
 
     const states = try a.alloc(StatePlan, raw_order.len);
     var peak_expected_pairs: u64 = 0;
+    var workload_state_count: usize = 0;
     var total_graph_edges: u64 = 0;
     const base_state_overhead: u64 = 4096 + @as(u64, raw_order.len) * 256;
 
@@ -990,6 +1002,62 @@ fn planDecoded(
                 }
             },
             else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "completion" }),
+        }
+
+        // Validate optional data-plane workload config (M6).
+        var workload_plan: WorkloadPlan = .{};
+        if (st.workload) |wl| {
+            const payload_bytes = wl.payload_bytes orelse 64;
+            if (payload_bytes > 4 * 1024 * 1024) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "payload_bytes" });
+            }
+            const rate_hz = wl.rate_hz orelse 0;
+            const sample_count = wl.sample_count orelse 0;
+            const reply_topic = wl.reply_topic orelse "";
+            if (reply_topic.len > 128) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "reply_topic" });
+            }
+            if (wl.kind != .none) {
+                workload_state_count += 1;
+                if (workload_state_count > 16) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.BudgetExceeded, &.{ "states", sk, "workload" });
+                }
+                if (duration_ns) |d_ns| {
+                    if (d_ns < std.time.ns_per_ms or d_ns / std.time.ns_per_ms > std.math.maxInt(u32)) {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "duration" });
+                    }
+                }
+            }
+            switch (wl.kind) {
+                .none => {},
+                .throughput, .rtt_echo => {
+                    if (duration_ns == null and sample_count == 0) {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload" });
+                    }
+                },
+                .transient_local_prepopulate, .transient_local_catchup => {
+                    if (sample_count == 0) {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "sample_count" });
+                    }
+                },
+                else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "kind" }),
+            }
+            const seq_tracking = wl.sequence_tracking orelse .exact;
+            switch (seq_tracking) {
+                .exact, .window64 => {},
+                else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "sequence_tracking" }),
+            }
+            if (seq_tracking == .exact and sample_count > 16_000_000) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "sample_count" });
+            }
+            workload_plan = .{
+                .kind = wl.kind,
+                .payload_bytes = payload_bytes,
+                .rate_hz = rate_hz,
+                .sample_count = sample_count,
+                .reply_topic = try a.dupe(u8, reply_topic),
+                .sequence_tracking = seq_tracking,
+            };
         }
 
         // Compute active entity counts and expected associations via checked 64-bit math.
@@ -1136,6 +1204,7 @@ fn planDecoded(
             .timeout_ns = timeout_ns,
             .duration_ns = duration_ns,
             .measure_entry = st.measure_entry orelse false,
+            .workload = workload_plan,
             .active_participants = active_parts,
             .active_writers = active_writers,
             .active_readers = active_readers,
@@ -1529,6 +1598,12 @@ fn computePlanHash(
         hashInt(&h, st.timeout_ns);
         hashInt(&h, st.duration_ns orelse 0);
         hashInt(&h, @as(u8, @intFromBool(st.measure_entry)));
+        hashInt(&h, @as(u32, @backingInt(st.workload.kind)));
+        hashInt(&h, st.workload.payload_bytes);
+        hashInt(&h, st.workload.rate_hz);
+        hashInt(&h, st.workload.sample_count);
+        hashStr(&h, st.workload.reply_topic);
+        hashInt(&h, @as(u32, @backingInt(st.workload.sequence_tracking)));
         hashInt(&h, st.expected_pairs);
         hashInt(&h, st.expected_reliable_pairs);
     }

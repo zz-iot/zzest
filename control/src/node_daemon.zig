@@ -862,6 +862,14 @@ fn executeWorkerPhase(
                     .initial_burst_extra_count = w.plan_proc.discovery.initial_burst_extra_count orelse 0,
                     .initial_burst_period_ms = w.plan_proc.discovery.initial_burst_period_ms,
                     .domain_tag = try ipc_codec.makeBoundedStr(128, w.plan_proc.discovery.domain_tag),
+                    .use_workload_type = w.plan_proc.use_workload_type,
+                    .workload_kind = @backingInt(st.workload.kind),
+                    .workload_sequence_tracking = @backingInt(st.workload.sequence_tracking),
+                    .workload_payload_bytes = st.workload.payload_bytes,
+                    .workload_rate_hz = st.workload.rate_hz,
+                    .workload_sample_count = st.workload.sample_count,
+                    .workload_duration_ms = @intCast(@min(st.duration_ms, std.math.maxInt(u32))),
+                    .workload_reply_topic = try ipc_codec.makeBoundedStr(128, st.workload.reply_topic),
                 };
                 try ipc_codec.send(&w.conn.?, io, frame_buf, .command, ipc.Command, &c, common.clock.remainingMs(io, deadline_ns));
             }
@@ -1360,6 +1368,40 @@ fn stageLiveNodeArtifact(
                 .peer_guid_known = ev.peer_guid_known,
             };
         }
+        const wls = try a.alloc(node_plan.WorkloadArtifact, rep.workloads.len);
+        for (rep.workloads.slice(), 0..) |wl, wli| {
+            const bins = try a.alloc(common.stats.Histogram.SparseBin, wl.rtt_bins.len);
+            for (wl.rtt_bins.slice(), 0..) |b, bi| {
+                bins[bi] = .{ .bin = b.bin, .count = b.count };
+            }
+            wls[wli] = .{
+                .state_id = wl.state_id,
+                .occurrence_epoch = wl.occurrence_epoch,
+                .workload_kind = node_plan.WorkloadKind.fromByte(wl.workload_kind) catch .none,
+                .payload_bytes = wl.payload_bytes,
+                .duration_ns = wl.duration_ns,
+                .samples_sent = wl.samples_sent,
+                .samples_received = wl.samples_received,
+                .bytes_sent = wl.bytes_sent,
+                .bytes_received = wl.bytes_received,
+                .samples_lost = wl.samples_lost,
+                .samples_out_of_order = wl.samples_out_of_order,
+                .samples_duplicate = wl.samples_duplicate,
+                .payload_corrupt = wl.payload_corrupt,
+                .catchup_first_ns = if (wl.has_catchup_first) wl.catchup_first_ns else null,
+                .catchup_complete_ns = if (wl.has_catchup_complete) wl.catchup_complete_ns else null,
+                .rtt_valid_count = wl.rtt_valid_count,
+                .rtt_invalid_count = wl.rtt_invalid_count,
+                .rtt_overflow_count = wl.rtt_overflow_count,
+                .rtt_min_ns = wl.rtt_min_ns,
+                .rtt_max_ns = wl.rtt_max_ns,
+                .rtt_mean_ns = wl.rtt_mean_ns,
+                .rtt_m2 = wl.rtt_m2,
+                .rtt_bins_truncated = wl.rtt_bins_truncated,
+                .seq_tracking_overflow = wl.seq_tracking_overflow,
+                .rtt_bins = bins,
+            };
+        }
         const w_cpu_delta: ?u64 = if (w.resource_start.cpu_time_ns != null and w.resource_end.cpu_time_ns != null)
             w.resource_end.cpu_time_ns.? -| w.resource_start.cpu_time_ns.?
         else
@@ -1387,6 +1429,7 @@ fn stageLiveNodeArtifact(
             .worker_peak_rss_bytes = w.peak_rss_bytes orelse w.resource_end.peak_rss_bytes,
             .entities = ents,
             .events = evs,
+            .workloads = wls,
         };
     }
 
@@ -1752,12 +1795,57 @@ test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining,
         s.terminateAndCleanup(io, alloc);
     }
 
+    // Attach a synthetic worker report containing a WorkloadStateResult to exercise
+    // workload + sparse RTT bin forwarding in stageLiveNodeArtifact.
+    const synth_rep = try alloc.create(ipc.WorkerReport);
+    synth_rep.* = .{
+        .candidate_version = try ipc_codec.makeBoundedStr(128, "zzdds-test"),
+        .worker_build_mode = try ipc_codec.makeBoundedStr(32, "debug"),
+        .clock_source = try ipc_codec.makeBoundedStr(64, "CLOCK_MONOTONIC"),
+    };
+    var synth_wl = ipc.WorkloadStateResult{
+        .state_id = 1,
+        .occurrence_epoch = 1,
+        .workload_kind = 2,
+        .payload_bytes = 64,
+        .duration_ns = 1_000_000,
+        .samples_sent = 1,
+        .samples_received = 1,
+        .has_catchup_first = true,
+        .catchup_first_ns = 100,
+        .has_catchup_complete = true,
+        .catchup_complete_ns = 200,
+        .rtt_valid_count = 1,
+    };
+    try synth_wl.rtt_bins.append(.{ .bin = 10, .count = 1 });
+    try synth_rep.workloads.append(synth_wl);
+
+    run.workers = try alloc.alloc(ManagedWorker, 1);
+    run.workers[0] = .{
+        .plan_proc = .{
+            .process_id = 1,
+            .role_index = 0,
+            .role = .writer,
+            .participant_count = 1,
+            .entity_count = 1,
+            .entity_id_base = 1,
+            .best_effort = false,
+            .transient_local = false,
+            .history_depth = 1,
+            .topic_name = "Stream",
+        },
+        .report = synth_rep,
+    };
+
     try stageLiveNodeArtifact(io, alloc, cfg, node_inc, @splat(0xbb), &run);
     try std.testing.expect(run.artifact_bytes != null);
 
     var decoded = try node_plan.NodeArtifact.decode(alloc, run.artifact_bytes.?);
     defer decoded.deinit();
     try std.testing.expectEqual(@as(u32, 2), decoded.service_count);
+    try std.testing.expectEqual(@as(usize, 1), decoded.workers.len);
+    try std.testing.expectEqual(@as(usize, 1), decoded.workers[0].workloads.len);
+    try std.testing.expectEqual(@as(usize, 1), decoded.workers[0].workloads[0].rtt_bins.len);
     try std.testing.expect(decoded.services_wall_ns != null);
     try std.testing.expect(decoded.services_peak_rss_bytes != null);
 

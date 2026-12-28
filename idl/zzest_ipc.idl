@@ -107,6 +107,14 @@ module zzest_ipc {
         unsigned long      initial_burst_extra_count;
         unsigned long      initial_burst_period_ms;
         string<128>        domain_tag;
+        boolean            use_workload_type;
+        octet              workload_kind;
+        octet              workload_sequence_tracking;
+        unsigned long      workload_payload_bytes;
+        unsigned long      workload_rate_hz;
+        unsigned long      workload_sample_count;
+        unsigned long      workload_duration_ms;
+        string<128>        workload_reply_topic;
     };
 
     @final
@@ -155,18 +163,60 @@ module zzest_ipc {
     typedef sequence<EventRecord, 512>   EventRecordSeq;
 
     @final
+    struct HistBinCount {
+        unsigned short     bin;
+        unsigned long long count;
+    };
+
+    typedef sequence<HistBinCount, 512> HistBinCountSeq;
+
+    @final
+    struct WorkloadStateResult {
+        unsigned long      state_id;
+        unsigned long long occurrence_epoch;
+        octet              workload_kind;
+        unsigned long      payload_bytes;
+        unsigned long long duration_ns;
+        unsigned long long samples_sent;
+        unsigned long long samples_received;
+        unsigned long long bytes_sent;
+        unsigned long long bytes_received;
+        unsigned long long samples_lost;
+        unsigned long long samples_out_of_order;
+        unsigned long long samples_duplicate;
+        unsigned long long payload_corrupt;
+        boolean            has_catchup_first;
+        unsigned long long catchup_first_ns;
+        boolean            has_catchup_complete;
+        unsigned long long catchup_complete_ns;
+        unsigned long long rtt_valid_count;
+        unsigned long long rtt_invalid_count;
+        unsigned long long rtt_overflow_count;
+        unsigned long long rtt_min_ns;
+        unsigned long long rtt_max_ns;
+        double             rtt_mean_ns;
+        double             rtt_m2;
+        boolean            rtt_bins_truncated;
+        boolean            seq_tracking_overflow;
+        HistBinCountSeq    rtt_bins;
+    };
+
+    typedef sequence<WorkloadStateResult, 16> WorkloadStateResultSeq;
+
+    @final
     struct WorkerReport {
-        MessageHeader      header;
-        string<128>        candidate_version;
-        string<32>         worker_build_mode;
-        string<64>         clock_source;
-        unsigned long long clock_resolution_ns;
-        long long          wall_start_unix_ns;
-        unsigned long long dropped_events;
-        unsigned long long underflow_anomalies;
-        unsigned long      probe_sent;
-        unsigned long      probe_received;
-        EntityIdentitySeq  entities;
-        EventRecordSeq     events;
+        MessageHeader          header;
+        string<128>            candidate_version;
+        string<32>             worker_build_mode;
+        string<64>             clock_source;
+        unsigned long long     clock_resolution_ns;
+        long long              wall_start_unix_ns;
+        unsigned long long     dropped_events;
+        unsigned long long     underflow_anomalies;
+        unsigned long          probe_sent;
+        unsigned long          probe_received;
+        EntityIdentitySeq      entities;
+        EventRecordSeq         events;
+        WorkloadStateResultSeq workloads;
     };
 };

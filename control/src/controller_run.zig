@@ -343,16 +343,20 @@ fn executeSingleRepetition(
         }, &next_cmd_id);
 
         if (st.duration_ns) |dur_ns| {
-            // Honor the full declared state duration while still enforcing run_deadline_ns.
-            const target_ns = std.math.add(u64, common.clock.monotonicNs(io), dur_ns) catch std.math.maxInt(u64);
-            while (true) {
-                const cur_ns = common.clock.monotonicNs(io);
-                if (cur_ns >= run_deadline_ns) return error.RunTimeout;
-                if (cur_ns >= target_ns) break;
-                const rem = @min(target_ns - cur_ns, run_deadline_ns - cur_ns);
-                const step = @min(rem, 50 * std.time.ns_per_ms);
-                const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = @intCast(step) }, .clock = .awake };
-                d.sleep(io) catch {};
+            // Only sleep on the controller for pure dwell states (or dry-run);
+            // workload states execute their duration inside CMD_APPLY on workers.
+            if (st.workload.kind == .none or opts.dry_run) {
+                // Honor the full declared state duration while still enforcing run_deadline_ns.
+                const target_ns = std.math.add(u64, common.clock.monotonicNs(io), dur_ns) catch std.math.maxInt(u64);
+                while (true) {
+                    const cur_ns = common.clock.monotonicNs(io);
+                    if (cur_ns >= run_deadline_ns) return error.RunTimeout;
+                    if (cur_ns >= target_ns) break;
+                    const rem = @min(target_ns - cur_ns, run_deadline_ns - cur_ns);
+                    const step = @min(rem, 50 * std.time.ns_per_ms);
+                    const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = @intCast(step) }, .clock = .awake };
+                    d.sleep(io) catch {};
+                }
             }
         }
 

@@ -21,8 +21,49 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
-const PLAN_FORMAT_VERSION: u16 = 2;
-const ARTIFACT_FORMAT_VERSION: u16 = 3;
+const PLAN_FORMAT_VERSION: u16 = 3;
+const ARTIFACT_FORMAT_VERSION: u16 = 4;
+
+pub const WorkloadKind = enum(u8) {
+    none = 0,
+    throughput = 1,
+    rtt_echo = 2,
+    transient_local_prepopulate = 3,
+    transient_local_catchup = 4,
+
+    pub fn fromByte(b: u8) error{InvalidWorkloadKind}!WorkloadKind {
+        return switch (b) {
+            0 => .none,
+            1 => .throughput,
+            2 => .rtt_echo,
+            3 => .transient_local_prepopulate,
+            4 => .transient_local_catchup,
+            else => error.InvalidWorkloadKind,
+        };
+    }
+};
+
+pub const SequenceTrackingMode = enum(u8) {
+    exact = 0,
+    window64 = 1,
+
+    pub fn fromByte(b: u8) error{InvalidSequenceTrackingMode}!SequenceTrackingMode {
+        return switch (b) {
+            0 => .exact,
+            1 => .window64,
+            else => error.InvalidSequenceTrackingMode,
+        };
+    }
+};
+
+pub const NodeWorkloadPlan = struct {
+    kind: WorkloadKind = .none,
+    payload_bytes: u32 = 64,
+    rate_hz: u32 = 0,
+    sample_count: u32 = 0,
+    reply_topic: []const u8 = "",
+    sequence_tracking: SequenceTrackingMode = .exact,
+};
 
 pub const ServiceKind = enum(u8) {
     zzdds_broker = 1,
@@ -58,6 +99,7 @@ pub const NodeProcessPlan = struct {
     transient_local: bool,
     history_depth: u32,
     topic_name: []const u8,
+    use_workload_type: bool = false,
     discovery: resources.ParticipantDiscovery = .{},
 };
 
@@ -77,6 +119,7 @@ pub const NodeStatePlan = struct {
     timeout_ms: u32,
     duration_ms: u64,
     completion: CompletionMode,
+    workload: NodeWorkloadPlan = .{},
     actions: []const NodeProcessAction,
 };
 
@@ -121,11 +164,23 @@ pub const NodePlan = struct {
             });
         }
 
+        var any_workload_state = false;
+        for (plan.states) |st| {
+            if (st.workload.kind != .none) {
+                any_workload_state = true;
+                break;
+            }
+        }
+
         var procs: std.ArrayList(NodeProcessPlan) = .empty;
         for (plan.processes) |pp| {
             if (!std.mem.eql(u8, pp.node, plan_label)) continue;
             if (pp.entities.len == 0) return error.EmptyProcessEntities;
+            if (any_workload_state and pp.entities.len != 1) return error.UnsupportedProcessLayout;
             const first = pp.entities[0];
+            const use_wl = any_workload_state or
+                std.mem.eql(u8, first.type_ref, "zzest_types::WorkloadSample") or
+                std.mem.eql(u8, first.type_ref, "zzest::WorkloadSample");
             const p_count: usize = @max(pp.participant_ids.len, 1);
             // Validate that every entity in this process matches the single-worker
             // homogeneous layout (role, topic, QoS, contiguous entity IDs, and
@@ -161,6 +216,7 @@ pub const NodePlan = struct {
                 .transient_local = first.qos.durability == .TRANSIENT_LOCAL_DURABILITY_QOS,
                 .history_depth = @intCast(@max(first.qos.history_depth, 1)),
                 .topic_name = try a.dupe(u8, first.topic_name),
+                .use_workload_type = use_wl,
                 .discovery = .{
                     .kind = pp.discovery.kind,
                     .peer_discovery_enabled = pp.discovery.peer_discovery_enabled,
@@ -238,6 +294,21 @@ pub const NodePlan = struct {
                 else => return error.InvalidCompletionMode,
             };
 
+            const wl_kind: WorkloadKind = switch (st.workload.kind) {
+                .none => .none,
+                .throughput => .throughput,
+                .rtt_echo => .rtt_echo,
+                .transient_local_prepopulate => .transient_local_prepopulate,
+                .transient_local_catchup => .transient_local_catchup,
+                else => .none,
+            };
+
+            const seq_mode: SequenceTrackingMode = switch (st.workload.sequence_tracking) {
+                .exact => .exact,
+                .window64 => .window64,
+                else => .exact,
+            };
+
             try states.append(a, .{
                 .state_id = st.state_id,
                 .occurrence_epoch = @intCast(si + 1),
@@ -245,6 +316,14 @@ pub const NodePlan = struct {
                 .timeout_ms = @intCast(@max(st.timeout_ns / std.time.ns_per_ms, 1_000)),
                 .duration_ms = if (st.duration_ns) |d| d / std.time.ns_per_ms else 0,
                 .completion = comp_mode,
+                .workload = .{
+                    .kind = wl_kind,
+                    .payload_bytes = st.workload.payload_bytes,
+                    .rate_hz = st.workload.rate_hz,
+                    .sample_count = st.workload.sample_count,
+                    .reply_topic = try a.dupe(u8, st.workload.reply_topic),
+                    .sequence_tracking = seq_mode,
+                },
                 .actions = try actions.toOwnedSlice(a),
             });
         }
@@ -288,6 +367,7 @@ pub const NodePlan = struct {
             try buf.append(alloc, @intFromBool(p.transient_local));
             try writeInt(&buf, alloc, u32, p.history_depth);
             try writeStr(&buf, alloc, p.topic_name);
+            try buf.append(alloc, @intFromBool(p.use_workload_type));
             try buf.append(alloc, @intCast(@backingInt(p.discovery.kind)));
             try writeOptBool(&buf, alloc, p.discovery.peer_discovery_enabled);
             try writeOptBool(&buf, alloc, p.discovery.multicast_enabled);
@@ -319,6 +399,12 @@ pub const NodePlan = struct {
             try writeInt(&buf, alloc, u32, st.timeout_ms);
             try writeInt(&buf, alloc, u64, st.duration_ms);
             try buf.append(alloc, @backingInt(st.completion));
+            try buf.append(alloc, @backingInt(st.workload.kind));
+            try writeInt(&buf, alloc, u32, st.workload.payload_bytes);
+            try writeInt(&buf, alloc, u32, st.workload.rate_hz);
+            try writeInt(&buf, alloc, u32, st.workload.sample_count);
+            try writeStr(&buf, alloc, st.workload.reply_topic);
+            try buf.append(alloc, @backingInt(st.workload.sequence_tracking));
             try writeInt(&buf, alloc, u32, @intCast(st.actions.len));
             for (st.actions) |act| {
                 try writeInt(&buf, alloc, u32, act.process_id);
@@ -338,7 +424,7 @@ pub const NodePlan = struct {
         const magic = try r.readBytes(4);
         if (!std.mem.eql(u8, magic, &PLAN_MAGIC)) return error.InvalidPlanMagic;
         const ver = try r.readInt(u16);
-        if (ver != 1 and ver != PLAN_FORMAT_VERSION) return error.UnsupportedPlanVersion;
+        if (ver < 1 or ver > PLAN_FORMAT_VERSION) return error.UnsupportedPlanVersion;
 
         var arena = std.heap.ArenaAllocator.init(backing_alloc);
         errdefer arena.deinit();
@@ -370,6 +456,7 @@ pub const NodePlan = struct {
             p.transient_local = try r.readBool();
             p.history_depth = try r.readInt(u32);
             p.topic_name = try a.dupe(u8, try r.readStr(128));
+            p.use_workload_type = if (ver >= 3) try r.readBool() else false;
             if (ver >= 2) {
                 const dk_raw = try r.readByte();
                 const dk: resources.schema.DiscoveryKind = switch (dk_raw) {
@@ -450,6 +537,18 @@ pub const NodePlan = struct {
                 3 => .duration,
                 else => return error.InvalidCompletionMode,
             };
+            if (ver >= 3) {
+                st.workload = .{
+                    .kind = try WorkloadKind.fromByte(try r.readByte()),
+                    .payload_bytes = try r.readInt(u32),
+                    .rate_hz = try r.readInt(u32),
+                    .sample_count = try r.readInt(u32),
+                    .reply_topic = try a.dupe(u8, try r.readStr(128)),
+                    .sequence_tracking = try SequenceTrackingMode.fromByte(try r.readByte()),
+                };
+            } else {
+                st.workload = .{};
+            }
             const act_count = try r.readInt(u32);
             if (act_count > 4096) return error.TooManyActions;
             const acts = try a.alloc(NodeProcessAction, act_count);
@@ -501,6 +600,34 @@ pub const EventEntry = struct {
     peer_guid_known: bool,
 };
 
+pub const WorkloadArtifact = struct {
+    state_id: u32,
+    occurrence_epoch: u64,
+    workload_kind: WorkloadKind,
+    payload_bytes: u32,
+    duration_ns: u64,
+    samples_sent: u64,
+    samples_received: u64,
+    bytes_sent: u64,
+    bytes_received: u64,
+    samples_lost: u64,
+    samples_out_of_order: u64,
+    samples_duplicate: u64,
+    payload_corrupt: u64,
+    catchup_first_ns: ?u64 = null,
+    catchup_complete_ns: ?u64 = null,
+    rtt_valid_count: u64 = 0,
+    rtt_invalid_count: u64 = 0,
+    rtt_overflow_count: u64 = 0,
+    rtt_min_ns: u64 = 0,
+    rtt_max_ns: u64 = 0,
+    rtt_mean_ns: f64 = 0.0,
+    rtt_m2: f64 = 0.0,
+    rtt_bins_truncated: bool = false,
+    seq_tracking_overflow: bool = false,
+    rtt_bins: []const common.stats.Histogram.SparseBin = &.{},
+};
+
 pub const WorkerArtifact = struct {
     process_id: u32,
     role_index: u32,
@@ -520,6 +647,7 @@ pub const WorkerArtifact = struct {
     worker_peak_rss_bytes: ?u64 = null,
     entities: []const EntityRecord,
     events: []const EventEntry,
+    workloads: []const WorkloadArtifact = &.{},
 };
 
 pub const NodeArtifact = struct {
@@ -613,6 +741,39 @@ pub const NodeArtifact = struct {
                 try writeInt(&buf, alloc, u64, ev.local_monotonic_ns);
                 try buf.appendSlice(alloc, &ev.peer_guid);
                 try buf.append(alloc, @intFromBool(ev.peer_guid_known));
+            }
+
+            try writeInt(&buf, alloc, u32, @intCast(w.workloads.len));
+            for (w.workloads) |wl| {
+                try writeInt(&buf, alloc, u32, wl.state_id);
+                try writeInt(&buf, alloc, u64, wl.occurrence_epoch);
+                try buf.append(alloc, @backingInt(wl.workload_kind));
+                try writeInt(&buf, alloc, u32, wl.payload_bytes);
+                try writeInt(&buf, alloc, u64, wl.duration_ns);
+                try writeInt(&buf, alloc, u64, wl.samples_sent);
+                try writeInt(&buf, alloc, u64, wl.samples_received);
+                try writeInt(&buf, alloc, u64, wl.bytes_sent);
+                try writeInt(&buf, alloc, u64, wl.bytes_received);
+                try writeInt(&buf, alloc, u64, wl.samples_lost);
+                try writeInt(&buf, alloc, u64, wl.samples_out_of_order);
+                try writeInt(&buf, alloc, u64, wl.samples_duplicate);
+                try writeInt(&buf, alloc, u64, wl.payload_corrupt);
+                try writeOptU64(&buf, alloc, wl.catchup_first_ns);
+                try writeOptU64(&buf, alloc, wl.catchup_complete_ns);
+                try writeInt(&buf, alloc, u64, wl.rtt_valid_count);
+                try writeInt(&buf, alloc, u64, wl.rtt_invalid_count);
+                try writeInt(&buf, alloc, u64, wl.rtt_overflow_count);
+                try writeInt(&buf, alloc, u64, wl.rtt_min_ns);
+                try writeInt(&buf, alloc, u64, wl.rtt_max_ns);
+                try writeInt(&buf, alloc, u64, @bitCast(wl.rtt_mean_ns));
+                try writeInt(&buf, alloc, u64, @bitCast(wl.rtt_m2));
+                try buf.append(alloc, @intFromBool(wl.rtt_bins_truncated));
+                try buf.append(alloc, @intFromBool(wl.seq_tracking_overflow));
+                try writeInt(&buf, alloc, u32, @intCast(wl.rtt_bins.len));
+                for (wl.rtt_bins) |b| {
+                    try writeInt(&buf, alloc, u16, b.bin);
+                    try writeInt(&buf, alloc, u64, b.count);
+                }
             }
         }
 
@@ -718,6 +879,49 @@ pub const NodeArtifact = struct {
                 ev.peer_guid_known = try r.readBool();
             }
             w.events = evs;
+
+            if (ver >= 4) {
+                const wl_count = try r.readInt(u32);
+                if (wl_count > 64) return error.TooManyWorkloads;
+                const wls = try a.alloc(WorkloadArtifact, wl_count);
+                for (wls) |*wl| {
+                    wl.state_id = try r.readInt(u32);
+                    wl.occurrence_epoch = try r.readInt(u64);
+                    wl.workload_kind = try WorkloadKind.fromByte(try r.readByte());
+                    wl.payload_bytes = try r.readInt(u32);
+                    wl.duration_ns = try r.readInt(u64);
+                    wl.samples_sent = try r.readInt(u64);
+                    wl.samples_received = try r.readInt(u64);
+                    wl.bytes_sent = try r.readInt(u64);
+                    wl.bytes_received = try r.readInt(u64);
+                    wl.samples_lost = try r.readInt(u64);
+                    wl.samples_out_of_order = try r.readInt(u64);
+                    wl.samples_duplicate = try r.readInt(u64);
+                    wl.payload_corrupt = try r.readInt(u64);
+                    wl.catchup_first_ns = try r.readOptU64();
+                    wl.catchup_complete_ns = try r.readOptU64();
+                    wl.rtt_valid_count = try r.readInt(u64);
+                    wl.rtt_invalid_count = try r.readInt(u64);
+                    wl.rtt_overflow_count = try r.readInt(u64);
+                    wl.rtt_min_ns = try r.readInt(u64);
+                    wl.rtt_max_ns = try r.readInt(u64);
+                    wl.rtt_mean_ns = @bitCast(try r.readInt(u64));
+                    wl.rtt_m2 = @bitCast(try r.readInt(u64));
+                    wl.rtt_bins_truncated = try r.readBool();
+                    wl.seq_tracking_overflow = try r.readBool();
+                    const bin_count = try r.readInt(u32);
+                    if (bin_count > 1024) return error.TooManyHistogramBins;
+                    const bins = try a.alloc(common.stats.Histogram.SparseBin, bin_count);
+                    for (bins) |*b| {
+                        b.bin = try r.readInt(u16);
+                        b.count = try r.readInt(u64);
+                    }
+                    wl.rtt_bins = bins;
+                }
+                w.workloads = wls;
+            } else {
+                w.workloads = &.{};
+            }
         }
         if (r.pos != bytes.len) return error.TrailingBytes;
 
