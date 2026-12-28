@@ -135,13 +135,18 @@ const ManagedService = struct {
             self.drainLogs(io, alloc, capture);
             ch.sendGracefulTerm();
             const deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), @as(u64, grace) * std.time.ns_per_ms) catch std.math.maxInt(u64);
-            while (ch.tryPollExit(io) == null) {
+            var gone = false;
+            while (true) {
                 self.drainLogs(io, alloc, capture);
+                if (ch.tryPollGroupGone(io)) {
+                    gone = true;
+                    break;
+                }
                 if (common.clock.monotonicNs(io) >= deadline_ns) break;
                 const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
                 d.sleep(io) catch {};
             }
-            if (!ch.reaped) {
+            if (!gone) {
                 _ = ch.terminateBounded(io, 0, 1_000);
             }
             self.drainLogs(io, alloc, capture);
@@ -210,14 +215,19 @@ const ManagedWorker = struct {
             const grace: u32 = @intCast(@min(grace_ms, std.math.maxInt(u32)));
             self.drainLogs(io, alloc, capture);
             const deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), @as(u64, grace) * std.time.ns_per_ms) catch std.math.maxInt(u64);
-            while (ch.tryPollExit(io) == null) {
+            var gone = false;
+            while (true) {
                 self.drainLogs(io, alloc, capture);
-                if (common.clock.monotonicNs(io) >= deadline_ns) {
-                    ch.kill(io);
+                if (ch.tryPollGroupGone(io)) {
+                    gone = true;
                     break;
                 }
+                if (common.clock.monotonicNs(io) >= deadline_ns) break;
                 const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
                 d.sleep(io) catch {};
+            }
+            if (!gone) {
+                ch.kill(io);
             }
             self.drainLogs(io, alloc, capture);
             self.closePipes(io);
@@ -232,13 +242,18 @@ const ManagedWorker = struct {
             self.drainLogs(io, alloc, capture);
             ch.sendGracefulTerm();
             const deadline_ns = std.math.add(u64, common.clock.monotonicNs(io), @as(u64, grace) * std.time.ns_per_ms) catch std.math.maxInt(u64);
-            while (ch.tryPollExit(io) == null) {
+            var gone = false;
+            while (true) {
                 self.drainLogs(io, alloc, capture);
+                if (ch.tryPollGroupGone(io)) {
+                    gone = true;
+                    break;
+                }
                 if (common.clock.monotonicNs(io) >= deadline_ns) break;
                 const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
                 d.sleep(io) catch {};
             }
-            if (!ch.reaped) {
+            if (!gone) {
                 _ = ch.terminateBounded(io, 0, 1_000);
             }
             self.drainLogs(io, alloc, capture);
@@ -1654,7 +1669,7 @@ fn stageLiveNodeArtifact(
             const safe_svc = sanitizeLogComponent(a, s.plan_svc.name) catch null;
             if (s.stdout_log.slice().len > 0) {
                 const lname = if (safe_svc) |sn|
-                    try std.fmt.allocPrint(a, "svc_{s}_stdout", .{sn})
+                    try std.fmt.allocPrint(a, "svc_{d}_{s}_stdout", .{ si, sn })
                 else
                     try std.fmt.allocPrint(a, "svc_{d}_stdout", .{si});
                 try proc_logs.append(a, .{
@@ -1665,7 +1680,7 @@ fn stageLiveNodeArtifact(
             }
             if (s.stderr_log.slice().len > 0) {
                 const lname = if (safe_svc) |sn|
-                    try std.fmt.allocPrint(a, "svc_{s}_stderr", .{sn})
+                    try std.fmt.allocPrint(a, "svc_{d}_{s}_stderr", .{ si, sn })
                 else
                     try std.fmt.allocPrint(a, "svc_{d}_stderr", .{si});
                 try proc_logs.append(a, .{
@@ -1820,7 +1835,7 @@ fn sendEvent(
 
 fn sanitizeLogComponent(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
     if (raw.len == 0) return error.EmptyName;
-    const cap = @min(raw.len, 32);
+    const cap = @min(raw.len, 24);
     const out = try alloc.alloc(u8, cap);
     for (raw[0..cap], 0..) |ch, i| {
         const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '-';
@@ -2243,9 +2258,9 @@ test "node_daemon: M7 capture_logs captures worker and broker stdout/stderr into
             saw_w_out = std.mem.indexOf(u8, lg.data, "worker-out-line") != null;
         } else if (std.mem.eql(u8, lg.name, "worker_1_stderr")) {
             saw_w_err = std.mem.indexOf(u8, lg.data, "worker-err-line") != null;
-        } else if (std.mem.eql(u8, lg.name, "svc_broker-main_stdout")) {
+        } else if (std.mem.eql(u8, lg.name, "svc_0_broker-main_stdout")) {
             saw_s_out = std.mem.indexOf(u8, lg.data, "broker-stdout-ready") != null;
-        } else if (std.mem.eql(u8, lg.name, "svc_broker-main_stderr")) {
+        } else if (std.mem.eql(u8, lg.name, "svc_0_broker-main_stderr")) {
             saw_s_err = (std.mem.indexOf(u8, lg.data, "zzdds-broker listening on ") != null) and
                 (std.mem.indexOf(u8, lg.data, "broker-stderr-shutdown") != null);
         }

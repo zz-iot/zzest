@@ -25,7 +25,8 @@ const PLAN_FORMAT_VERSION: u16 = 3;
 const ARTIFACT_FORMAT_VERSION: u16 = 5;
 
 pub const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
-pub const MAX_PROCESS_LOGS: usize = 256;
+/// Up to 2 streams (stdout + stderr) for every supported worker (4096) and managed service (64).
+pub const MAX_PROCESS_LOGS: usize = (4096 + 64) * 2;
 
 pub const WorkloadKind = enum(u8) {
     none = 0,
@@ -787,6 +788,7 @@ pub const NodeArtifact = struct {
             }
         }
 
+        if (self.logs.len > MAX_PROCESS_LOGS) return error.TooManyLogs;
         try writeInt(&buf, alloc, u32, @intCast(self.logs.len));
         for (self.logs) |lg| {
             try writeStr(&buf, alloc, lg.name);
