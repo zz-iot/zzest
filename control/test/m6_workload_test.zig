@@ -427,7 +427,7 @@ test "M6: sub-millisecond workload duration rejected, trailing loss & zero-deliv
     );
     defer plan.deinit();
 
-    const wls = [_]node_plan.WorkloadArtifact{
+    const w_wls = [_]node_plan.WorkloadArtifact{
         .{
             .state_id = 2,
             .occurrence_epoch = 2,
@@ -435,9 +435,9 @@ test "M6: sub-millisecond workload duration rejected, trailing loss & zero-deliv
             .payload_bytes = 65536,
             .duration_ns = 1_000_000_000,
             .samples_sent = 100,
-            .samples_received = 90,
+            .samples_received = 0,
             .bytes_sent = 6_553_600,
-            .bytes_received = 5_898_240,
+            .bytes_received = 0,
             .samples_lost = 0,
             .samples_out_of_order = 0,
             .samples_duplicate = 0,
@@ -461,6 +461,23 @@ test "M6: sub-millisecond workload duration rejected, trailing loss & zero-deliv
             .rtt_bins_truncated = true,
         },
     };
+    const r_wls = [_]node_plan.WorkloadArtifact{
+        .{
+            .state_id = 2,
+            .occurrence_epoch = 2,
+            .workload_kind = .throughput,
+            .payload_bytes = 65536,
+            .duration_ns = 1_000_000_000,
+            .samples_sent = 0,
+            .samples_received = 90,
+            .bytes_sent = 0,
+            .bytes_received = 5_898_240,
+            .samples_lost = 0,
+            .samples_out_of_order = 0,
+            .samples_duplicate = 0,
+            .payload_corrupt = 0,
+        },
+    };
     const na = node_plan.NodeArtifact{
         .arena = std.heap.ArenaAllocator.init(alloc),
         .node_label = "node_a",
@@ -472,21 +489,38 @@ test "M6: sub-millisecond workload duration rejected, trailing loss & zero-deliv
         .plan_hash = plan.plan_hash,
         .candidate_domain_id = 77,
         .states_executed = 5,
-        .workers = &.{.{
-            .process_id = 1,
-            .role_index = 0,
-            .candidate_version = "zzdds-v0.4.3",
-            .clock_source = "CLOCK_MONOTONIC",
-            .clock_resolution_ns = 1,
-            .wall_start_unix_ns = 0,
-            .dropped_events = 0,
-            .underflow_anomalies = 0,
-            .probe_sent = 0,
-            .probe_received = 0,
-            .entities = &.{},
-            .events = &.{},
-            .workloads = &wls,
-        }},
+        .workers = &.{
+            .{
+                .process_id = 1,
+                .role_index = 1, // writers (sorted after readers)
+                .candidate_version = "zzdds-v0.4.3",
+                .clock_source = "CLOCK_MONOTONIC",
+                .clock_resolution_ns = 1,
+                .wall_start_unix_ns = 0,
+                .dropped_events = 0,
+                .underflow_anomalies = 0,
+                .probe_sent = 0,
+                .probe_received = 0,
+                .entities = &.{},
+                .events = &.{},
+                .workloads = &w_wls,
+            },
+            .{
+                .process_id = 2,
+                .role_index = 0, // readers
+                .candidate_version = "zzdds-v0.4.3",
+                .clock_source = "CLOCK_MONOTONIC",
+                .clock_resolution_ns = 1,
+                .wall_start_unix_ns = 0,
+                .dropped_events = 0,
+                .underflow_anomalies = 0,
+                .probe_sent = 0,
+                .probe_received = 0,
+                .entities = &.{},
+                .events = &.{},
+                .workloads = &r_wls,
+            },
+        },
     };
     var recon = try reconcile.reconcileRun(alloc, &plan, &.{na}, false);
     defer recon.deinit();

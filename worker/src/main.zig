@@ -995,12 +995,12 @@ fn executeProbeExchange(
         },
         .reader => {
             var received: u32 = 0;
-            while (true) {
+            while (common.clock.monotonicNs(io) < deadline) {
                 for (active.endpoints) |*ep| {
                     if (ep.probe_reader) |*pr| {
                         var sample: probe_gen.zzest.Probe = .{ .seq = 0 };
                         var info: DDS.SampleInfo = undefined;
-                        while (true) {
+                        while (common.clock.monotonicNs(io) < deadline) {
                             const got = pr.take_next_sample(&sample, &info) catch break;
                             if (!got) break;
                             if (info.valid_data) received += 1;
@@ -1008,7 +1008,7 @@ fn executeProbeExchange(
                     } else if (ep.wl_reader) |*wr| {
                         var sample: probe_gen.zzest.WorkloadSample = .{};
                         var info: DDS.SampleInfo = undefined;
-                        while (true) {
+                        while (common.clock.monotonicNs(io) < deadline) {
                             const got = wr.take_next_sample(&sample, &info) catch break;
                             if (!got) break;
                             defer sample.deinit(active.alloc);
@@ -1017,9 +1017,10 @@ fn executeProbeExchange(
                     }
                 }
                 if (received > 0) return .{ .ok = true, .sent = 0, .received = received };
-                if (common.clock.monotonicNs(io) >= deadline) return .{ .ok = false, .sent = 0, .received = 0 };
+                if (common.clock.monotonicNs(io) >= deadline) break;
                 common.clock.sleepNs(io, 10 * std.time.ns_per_ms);
             }
+            return .{ .ok = received > 0, .sent = 0, .received = received };
         },
     }
 }
