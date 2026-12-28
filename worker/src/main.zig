@@ -168,10 +168,7 @@ const ActiveEntities = struct {
             ep.cb_ctx.quiesceBeforeDestroy();
         }
         for (self.participants) |dp| {
-            if (dp.ptr != zzdds.dcps.NIL_PTR) {
-                _ = dp.delete_contained_entities();
-                _ = self.dpf.delete_participant(dp);
-            }
+            destroyParticipantHandle(self.dpf, dp);
         }
         for (self.endpoints) |ep| {
             self.alloc.destroy(ep.cb_ctx);
@@ -181,6 +178,13 @@ const ActiveEntities = struct {
         self.factory.deinit();
     }
 };
+
+fn destroyParticipantHandle(dpf: DDS.DomainParticipantFactory, dp: DDS.DomainParticipant) void {
+    if (dp.ptr != zzdds.dcps.NIL_PTR) {
+        _ = dp.delete_contained_entities();
+        _ = dpf.delete_participant(dp);
+    }
+}
 
 fn resolveAllPending(entities: *?ActiveEntities, log: *event_log.EventLog) void {
     const active = if (entities.*) |*e| e else return;
@@ -724,10 +728,7 @@ fn createCandidateEntities(
         }
 
         pub fn destroyParticipant(self: *@This(), dp: DDS.DomainParticipant) void {
-            if (dp.ptr != zzdds.dcps.NIL_PTR) {
-                _ = dp.delete_contained_entities();
-                _ = self.dpf.delete_participant(dp);
-            }
+            destroyParticipantHandle(self.dpf, dp);
         }
     };
 
