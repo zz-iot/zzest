@@ -353,16 +353,56 @@ pub fn buildRunReport(
             }
         }
 
-        // Account for trailing dropped samples (not exposed as mid-stream gaps).
-        const unique_recv: u64 = total_recv -| total_dup;
-        if (st.workload.kind == .throughput and st.active_readers > 0 and total_sent > 0) {
-            const expected_deliveries = std.math.mul(u64, total_sent, st.active_readers) catch std.math.maxInt(u64);
-            const tail_lost = expected_deliveries -| unique_recv;
-            if (tail_lost > total_lost) total_lost = tail_lost;
-        } else if (st.workload.kind == .transient_local_catchup and st.expected_pairs > 0) {
-            const expected_deliveries = std.math.mul(u64, st.workload.sample_count, st.expected_pairs) catch std.math.maxInt(u64);
-            const tail_lost = expected_deliveries -| unique_recv;
-            if (tail_lost > total_lost) total_lost = tail_lost;
+        // Account for trailing dropped samples per matched reader worker using
+        // the exact role-pair edges in `st.edges` (handles multi-topic states
+        // and prevents one reader's extra/duplicate samples masking another's loss).
+        if (st.workload.kind == .throughput or st.workload.kind == .transient_local_catchup) {
+            const sent_by_role = try alloc.alloc(u64, plan.roles.len);
+            defer alloc.free(sent_by_role);
+            @memset(sent_by_role, 0);
+            for (artifacts) |na| {
+                for (na.workers) |w| {
+                    if (w.role_index >= sent_by_role.len) continue;
+                    for (w.workloads) |wl| {
+                        if (wl.state_id != st.state_id) continue;
+                        sent_by_role[w.role_index] +|= wl.samples_sent;
+                    }
+                }
+            }
+
+            const expected_per_reader_role = try alloc.alloc(u64, plan.roles.len);
+            defer alloc.free(expected_per_reader_role);
+            @memset(expected_per_reader_role, 0);
+            for (st.edges) |edge| {
+                if (edge.reader_role_index >= expected_per_reader_role.len or edge.writer_role_index >= sent_by_role.len) continue;
+                const exp_from_edge: u64 = if (st.workload.kind == .throughput)
+                    sent_by_role[edge.writer_role_index]
+                else
+                    std.math.mul(u64, st.workload.sample_count, plan.roles[edge.writer_role_index].count) catch std.math.maxInt(u64);
+                expected_per_reader_role[edge.reader_role_index] +|= exp_from_edge;
+            }
+
+            var reader_lost_sum: u64 = 0;
+            for (artifacts) |na| {
+                for (na.workers) |w| {
+                    if (w.role_index >= expected_per_reader_role.len) continue;
+                    const expected_for_reader = expected_per_reader_role[w.role_index];
+                    if (expected_for_reader == 0) continue;
+                    var w_recv: u64 = 0;
+                    var w_dup: u64 = 0;
+                    var w_lost: u64 = 0;
+                    for (w.workloads) |wl| {
+                        if (wl.state_id != st.state_id) continue;
+                        w_recv +|= wl.samples_received;
+                        w_dup +|= wl.samples_duplicate;
+                        w_lost +|= wl.samples_lost;
+                    }
+                    const unique_for_reader = w_recv -| w_dup;
+                    const tail_lost = expected_for_reader -| unique_for_reader;
+                    reader_lost_sum +|= @max(w_lost, tail_lost);
+                }
+            }
+            if (reader_lost_sum > total_lost) total_lost = reader_lost_sum;
         }
 
         const dur_s: f64 = if (max_dur_ns > 0) @as(f64, @floatFromInt(max_dur_ns)) / 1_000_000_000.0 else 0.0;
