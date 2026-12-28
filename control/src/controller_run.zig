@@ -423,7 +423,11 @@ fn executeSingleRepetition(
             _ = try w.writeArtifact(io, art_id, data);
         }
         if (!opts.dry_run) {
-            try decoded_artifacts.append(alloc, try node_plan.NodeArtifact.decode(alloc, data));
+            const da = try node_plan.NodeArtifact.decode(alloc, data);
+            try decoded_artifacts.append(alloc, da);
+            if (bw) |*w| {
+                try writeCapturedLogsToBundle(io, alloc, w, node.node_incarnation, da.logs);
+            }
         }
         artifacts_collected += 1;
     }
@@ -504,6 +508,44 @@ fn executeSingleRepetition(
         .total_probe_received = total_probe_received,
         .stats = ep.stats,
     };
+}
+
+/// Writes captured per-process logs from a decoded `NodeArtifact` into the run
+/// bundle as flat, manifest-hashed `.log` files.
+pub fn writeCapturedLogsToBundle(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    bw: *bundle.BundleWriter,
+    node_incarnation: [16]u8,
+    logs: []const node_plan.ProcessLog,
+) !void {
+    if (logs.len == 0) return;
+    const node_hex = common.guid.formatHex(node_incarnation);
+    var safe_buf: [64]u8 = undefined;
+    for (logs, 0..) |lg, idx| {
+        const safe_len = @min(lg.name.len, safe_buf.len);
+        for (lg.name[0..safe_len], 0..) |ch, i| {
+            const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '-';
+            safe_buf[i] = if (ok) ch else '_';
+        }
+        const fname = if (safe_len > 0)
+            try std.fmt.allocPrint(alloc, "log_{s}_{s}.log", .{ node_hex[0..8], safe_buf[0..safe_len] })
+        else
+            try std.fmt.allocPrint(alloc, "log_{s}_proc_{d}.log", .{ node_hex[0..8], idx });
+        defer alloc.free(fname);
+
+        if (lg.truncated) {
+            const body = try std.fmt.allocPrint(
+                alloc,
+                "[zzest: log truncated to last {d} bytes]\n{s}",
+                .{ node_plan.MAX_PROCESS_LOG_BYTES, lg.data },
+            );
+            defer alloc.free(body);
+            _ = try bw.writeArtifact(io, fname, body);
+        } else {
+            _ = try bw.writeArtifact(io, fname, lg.data);
+        }
+    }
 }
 
 const PhaseParams = struct {

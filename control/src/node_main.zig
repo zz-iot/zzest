@@ -51,6 +51,9 @@ pub fn main(init: std.process.Init) !u8 {
         var dry_run = false;
         var once = false;
         var max_lifetime_ms: u64 = 0;
+        var capture_logs = false;
+        var exit_grace_ms: ?u64 = null;
+        var broker_ready_timeout_ms: u64 = 5_000;
 
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--label")) {
@@ -71,6 +74,14 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, arg, "--max-lifetime-ms")) {
                 const v = args.next() orelse return error.MissingArgument;
                 max_lifetime_ms = try std.fmt.parseInt(u64, v, 10);
+            } else if (std.mem.eql(u8, arg, "--capture-logs")) {
+                capture_logs = true;
+            } else if (std.mem.eql(u8, arg, "--exit-grace-ms")) {
+                const v = args.next() orelse return error.MissingArgument;
+                exit_grace_ms = try std.fmt.parseInt(u64, v, 10);
+            } else if (std.mem.eql(u8, arg, "--broker-ready-timeout-ms")) {
+                const v = args.next() orelse return error.MissingArgument;
+                broker_ready_timeout_ms = try std.fmt.parseInt(u64, v, 10);
             } else {
                 std.debug.print("zzest-node serve: unknown flag '{s}'\n", .{arg});
                 return 2;
@@ -78,11 +89,11 @@ pub fn main(init: std.process.Init) !u8 {
         }
 
         const lbl = label orelse {
-            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--broker <path>] [--mgmt-domain <id>] [--once]\n", .{});
+            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--broker <path>] [--mgmt-domain <id>] [--capture-logs] [--exit-grace-ms <ms>] [--broker-ready-timeout-ms <ms>] [--once]\n", .{});
             return 2;
         };
         const bin = worker_bin orelse {
-            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--broker <path>] [--mgmt-domain <id>] [--once]\n", .{});
+            std.debug.print("usage: zzest-node serve --label <name> --worker <path> [--broker <path>] [--mgmt-domain <id>] [--capture-logs] [--exit-grace-ms <ms>] [--broker-ready-timeout-ms <ms>] [--once]\n", .{});
             return 2;
         };
 
@@ -95,6 +106,9 @@ pub fn main(init: std.process.Init) !u8 {
             .dry_run = dry_run,
             .once = once,
             .max_lifetime_ms = max_lifetime_ms,
+            .capture_logs = capture_logs,
+            .exit_grace_ms = exit_grace_ms,
+            .broker_ready_timeout_ms = broker_ready_timeout_ms,
         });
         return 0;
     }

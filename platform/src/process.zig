@@ -143,6 +143,62 @@ pub const ManagedChild = struct {
         return null;
     }
 
+    /// Non-blocking check for full process-group exit (or direct child exit on
+    /// Windows). Unlike `waitBounded`, this does NOT force-kill surviving
+    /// process-group descendants when the direct child exits, preserving the
+    /// caller's grace period (e.g. for shell wrappers that launch a candidate
+    /// process without `exec`).
+    pub fn tryPollGroupGone(self: *ManagedChild, io: std.Io) bool {
+        if (comptime is_windows) {
+            if (self.reaped) return true;
+            const h = self.child.id orelse {
+                self.finishCleanup();
+                self.last_term = .{ .exited = 0 };
+                return true;
+            };
+            const rc = win.WaitForSingleObject(h, 0);
+            if (rc == win.WAIT_OBJECT_0) {
+                const term: std.process.Child.Term = self.child.wait(io) catch .{ .unknown = 1 };
+                self.finishCleanup();
+                self.last_term = term;
+                return true;
+            }
+            return false;
+        } else {
+            if (!self.reaped) {
+                if (self.child.id) |pid| {
+                    var status: c_int = 0;
+                    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+                    if (rc == pid) {
+                        self.child.id = null;
+                        self.reaped = true;
+                        self.last_term = decodePosixStatus(status);
+                    } else if (rc < 0 and std.posix.errno(rc) != .INTR) {
+                        self.child.id = null;
+                        self.reaped = true;
+                    }
+                } else {
+                    self.reaped = true;
+                }
+            }
+            if (self.reaped and !self.posixGroupAlive()) {
+                self.pgid = 0;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// Sends a graceful termination signal (`SIGTERM` to `-pgid` on POSIX;
+    /// no-op on Windows) without waiting or force-killing.
+    pub fn sendGracefulTerm(self: *ManagedChild) void {
+        if (comptime !is_windows) {
+            if (self.pgid > 0) {
+                _ = std.c.kill(-self.pgid, std.posix.SIG.TERM);
+            }
+        }
+    }
+
     /// Waits for clean exit up to `timeout_ms`; if the child has not exited
     /// within the bound, forcibly kills its process tree and returns `error.ExitTimeout`.
     pub fn waitBounded(self: *ManagedChild, io: std.Io, timeout_ms: u32) !std.process.Child.Term {
@@ -203,7 +259,10 @@ pub const ManagedChild = struct {
             self.kill(io);
             return false;
         } else {
-            if (self.reaped) return true;
+            if (self.reaped and !self.posixGroupAlive()) {
+                self.pgid = 0;
+                return true;
+            }
 
             if (self.pgid > 0) {
                 _ = std.c.kill(-self.pgid, std.posix.SIG.TERM);
@@ -228,8 +287,8 @@ pub const ManagedChild = struct {
     }
 
     pub fn kill(self: *ManagedChild, io: std.Io) void {
-        if (self.reaped) return;
         if (comptime is_windows) {
+            if (self.reaped) return;
             if (self.job_handle) |h_job| {
                 _ = win.TerminateJobObject(h_job, 1);
             }
@@ -238,10 +297,13 @@ pub const ManagedChild = struct {
         } else {
             if (self.pgid > 0) {
                 _ = std.c.kill(-self.pgid, std.posix.SIG.KILL);
+                _ = self.waitPosixGroupGone(io, 1_000);
                 self.pgid = 0;
             }
-            self.child.kill(io);
-            self.reaped = true;
+            if (!self.reaped) {
+                self.child.kill(io);
+                self.reaped = true;
+            }
         }
         self.last_term = .{ .unknown = 1 };
     }
@@ -440,4 +502,59 @@ test "A09: ManagedChild terminateBounded cleans up descendant process tree" {
         const probe = std.c.kill(-pgid, @fromBackingInt(0));
         try std.testing.expect(probe != 0 and std.posix.errno(probe) == .SRCH);
     }
+}
+
+test "ManagedChild tryPollGroupGone and sendGracefulTerm preserve descendant grace" {
+    if (comptime is_windows) return;
+    const io = std.testing.io;
+
+    // Shell spawns a short-lived background child and exits immediately;
+    // tryPollGroupGone must wait for the descendant rather than force-killing it.
+    var ch = try ManagedChild.spawnWithOptions(
+        io,
+        &.{ "/bin/sh", "-c", "(sleep 0.15) & exit 0" },
+        .{ .stdout = .ignore, .stderr = .ignore },
+    );
+    defer ch.kill(io);
+
+    try std.testing.expect(!ch.tryPollGroupGone(io));
+
+    const deadline_ns = std.math.add(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds), 2 * std.time.ns_per_s) catch std.math.maxInt(u64);
+    var gone = false;
+    while (true) {
+        if (ch.tryPollGroupGone(io)) {
+            gone = true;
+            break;
+        }
+        if (@as(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds)) >= deadline_ns) break;
+        const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+        d.sleep(io) catch {};
+    }
+    try std.testing.expect(gone);
+    try std.testing.expect(ch.reaped);
+    try std.testing.expectEqual(@as(std.posix.pid_t, 0), ch.pgid);
+
+    // sendGracefulTerm stops a sleeping process cleanly via tryPollGroupGone.
+    var sleeper = try ManagedChild.spawnWithOptions(
+        io,
+        &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .{ .stdout = .ignore, .stderr = .ignore },
+    );
+    defer sleeper.kill(io);
+
+    try std.testing.expect(!sleeper.tryPollGroupGone(io));
+    sleeper.sendGracefulTerm();
+    const s_deadline = std.math.add(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds), 2 * std.time.ns_per_s) catch std.math.maxInt(u64);
+    var s_gone = false;
+    while (true) {
+        if (sleeper.tryPollGroupGone(io)) {
+            s_gone = true;
+            break;
+        }
+        if (@as(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds)) >= s_deadline) break;
+        const d = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+        d.sleep(io) catch {};
+    }
+    try std.testing.expect(s_gone);
+    try std.testing.expect(sleeper.reaped);
 }
