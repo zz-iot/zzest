@@ -2269,4 +2269,55 @@ test "node_daemon: M7 capture_logs captures worker and broker stdout/stderr into
     try std.testing.expect(saw_w_err);
     try std.testing.expect(saw_s_out);
     try std.testing.expect(saw_s_err);
+
+    // Exercise ManagedWorker.terminateAndCleanup (both graceful exit and forced
+    // grace-expiry paths), ManagedWorker.waitAndReap timeout kill, and
+    // ManagedService.terminateAndCleanup forced kill while draining pipes.
+    var w_graceful = ManagedWorker{
+        .plan_proc = run.workers[0].plan_proc,
+        .child = try platform.process.ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "echo grace-out; exec sleep 30" },
+            .{ .stdout = .pipe, .stderr = .pipe },
+        ),
+    };
+    defer w_graceful.deinitLogs(alloc);
+    w_graceful.terminateAndCleanup(io, alloc, true, 1_500);
+    try std.testing.expect(w_graceful.child == null);
+
+    var w_forced = ManagedWorker{
+        .plan_proc = run.workers[0].plan_proc,
+        .child = try platform.process.ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 30" },
+            .{ .stdout = .pipe, .stderr = .pipe },
+        ),
+    };
+    defer w_forced.deinitLogs(alloc);
+    w_forced.terminateAndCleanup(io, alloc, true, 40);
+    try std.testing.expect(w_forced.child == null);
+
+    var w_reap_kill = ManagedWorker{
+        .plan_proc = run.workers[0].plan_proc,
+        .child = try platform.process.ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "exec sleep 30" },
+            .{ .stdout = .pipe, .stderr = .pipe },
+        ),
+    };
+    defer w_reap_kill.deinitLogs(alloc);
+    w_reap_kill.waitAndReap(io, alloc, true, 40);
+    try std.testing.expect(w_reap_kill.child == null);
+
+    var svc_forced = ManagedService{
+        .plan_svc = svcs[0],
+        .child = try platform.process.ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 30" },
+            .{ .stdout = .pipe, .stderr = .pipe },
+        ),
+    };
+    defer svc_forced.deinitLogs(alloc);
+    svc_forced.terminateAndCleanup(io, alloc, true, 40);
+    try std.testing.expect(svc_forced.child == null);
 }
