@@ -102,6 +102,7 @@ const ManagedService = struct {
     resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     peak_rss_bytes: ?u64 = null,
+    stopped: bool = false,
     stdout_log: LogBuffer = .{},
     stderr_log: LogBuffer = .{},
 
@@ -173,6 +174,7 @@ const ManagedWorker = struct {
     hello: ?ipc.Hello = null,
     report: ?*ipc.WorkerReport = null,
     probe_failed: bool = false,
+    intentionally_killed: bool = false,
     resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     peak_rss_bytes: ?u64 = null,
@@ -208,6 +210,27 @@ const ManagedWorker = struct {
                 ch.child.stderr = null;
             }
         }
+    }
+
+    fn killAbruptly(self: *ManagedWorker, io: std.Io, alloc: std.mem.Allocator, capture: bool) void {
+        if (self.child) |*ch| {
+            if (ch.osPid()) |pid| {
+                const ws = platform.resource.samplePid(io, pid, common.clock.monotonicNs(io));
+                self.resource_end = ws;
+                if (ws.peak_rss_bytes orelse ws.rss_bytes) |rss| {
+                    self.peak_rss_bytes = if (self.peak_rss_bytes) |prev| @max(prev, rss) else rss;
+                }
+            }
+            self.drainLogs(io, alloc, capture);
+            self.closeConn();
+            ch.kill(io);
+            self.drainLogs(io, alloc, capture);
+            self.closePipes(io);
+            self.child = null;
+        } else {
+            self.closeConn();
+        }
+        self.intentionally_killed = true;
     }
 
     fn waitAndReap(self: *ManagedWorker, io: std.Io, alloc: std.mem.Allocator, capture: bool, grace_ms: u64) void {
@@ -990,10 +1013,22 @@ fn executeWorkerPhase(
                 else => unreachable,
             };
 
-            // Fan out IPC command to all local workers before awaiting acks so
+            // On CMD_APPLY, execute any node-local managed service lifecycle
+            // operations (stop_service / restart_service) before worker actions
+            // so newly created/reconnecting workers see the updated service state.
+            if (cmd.kind == .CMD_APPLY and st.service_actions.len > 0) {
+                try applyServiceActions(io, alloc, cfg, node_inc, run, np, st.service_actions, deadline_ns);
+            }
+
+            // Fan out IPC command to all live local workers before awaiting acks so
             // concurrent discovery across workers is not serialized.
             for (run.workers) |*w| {
+                if (w.intentionally_killed) continue;
                 const act = findAction(st, w.plan_proc.process_id) orelse return error.MissingWorkerAction;
+                if (cmd.kind == .CMD_APPLY and act.kill_worker) {
+                    w.killAbruptly(io, alloc, run.capture_logs);
+                    continue;
+                }
                 const c = ipc.Command{
                     .header = .{
                         .protocol_major = common.frame.PROTOCOL_MAJOR,
@@ -1013,7 +1048,7 @@ fn executeWorkerPhase(
                     .timeout_ms = st.timeout_ms,
                     .expected_peers = act.expected_peers,
                     .expected_ready_peers = act.expected_ready_peers,
-                    .mutate = act.mutate,
+                    .mutate = if (act.kill_worker) false else act.mutate,
                     .delete_entities = act.delete_entities,
                     .wait_for_departure = act.wait_for_departure,
                     .best_effort = w.plan_proc.best_effort,
@@ -1052,6 +1087,7 @@ fn executeWorkerPhase(
             run.next_ipc_cmd_id += 1;
 
             for (run.workers) |*w| {
+                if (w.intentionally_killed) continue;
                 var ack: ipc.CommandAck = .{};
                 try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &w.conn.?, frame_buf, .command_ack, ipc.CommandAck, &ack, deadline_ns, preempted, released);
                 if (ack.status != .ACK_APPLIED) return error.WorkerCommandRejected;
@@ -1060,6 +1096,7 @@ fn executeWorkerPhase(
             if (cmd.kind == .CMD_APPLY) {
                 var all_ok = true;
                 for (run.workers) |*w| {
+                    if (w.intentionally_killed) continue;
                     var comp: ipc.StateComplete = .{};
                     try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &w.conn.?, frame_buf, .state_complete, ipc.StateComplete, &comp, deadline_ns, preempted, released);
                     if (!comp.ok) all_ok = false;
@@ -1081,7 +1118,7 @@ fn executeWorkerPhase(
                 // Writers send first, then readers receive.
                 for ([_]node_plan.WorkerRoleKind{ .writer, .reader }) |target_role| {
                     for (run.workers) |*w| {
-                        if (w.plan_proc.role != target_role) continue;
+                        if (w.intentionally_killed or w.plan_proc.role != target_role) continue;
                         const pcmd = ipc.Command{
                             .header = .{
                                 .protocol_major = common.frame.PROTOCOL_MAJOR,
@@ -1103,7 +1140,7 @@ fn executeWorkerPhase(
                     }
                     run.next_ipc_cmd_id += 1;
                     for (run.workers) |*w| {
-                        if (w.plan_proc.role != target_role) continue;
+                        if (w.intentionally_killed or w.plan_proc.role != target_role) continue;
                         var ack: ipc.CommandAck = .{};
                         try recvWorkerInterruptible(io, alloc, ep, node_inc, run, &w.conn.?, frame_buf, .command_ack, ipc.CommandAck, &ack, deadline_ns, preempted, released);
                         if (ack.status != .ACK_APPLIED) {
@@ -1113,8 +1150,9 @@ fn executeWorkerPhase(
                 }
             }
 
-            // Finalize all workers and collect WorkerReports.
+            // Finalize all surviving workers and collect WorkerReports.
             for (run.workers) |*w| {
+                if (w.intentionally_killed) continue;
                 const fcmd = ipc.Command{
                     .header = .{
                         .protocol_major = common.frame.PROTOCOL_MAJOR,
@@ -1138,6 +1176,7 @@ fn executeWorkerPhase(
 
             run.total_dropped_events = 0;
             for (run.workers) |*w| {
+                if (w.intentionally_killed) continue;
                 const rep = try alloc.create(ipc.WorkerReport);
                 errdefer alloc.destroy(rep);
                 rep.* = .{};
@@ -1154,6 +1193,98 @@ fn executeWorkerPhase(
             }
         },
         else => {},
+    }
+}
+
+fn startManagedService(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cfg: ServeConfig,
+    broker_bin: []const u8,
+    node_inc: [16]u8,
+    run: *ActiveRun,
+    np: *const node_plan.NodePlan,
+    s: *ManagedService,
+    idx: usize,
+    deadline_ns: u64,
+) !void {
+    const run_id_hex = common.guid.formatHex(run.run_id);
+    const node_hex = common.guid.formatHex(node_inc);
+    var nonce: [4]u8 = undefined;
+    io.random(&nonce);
+    const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+    const cfg_path = try std.fmt.allocPrint(alloc, "{s}zzest_broker_{s}_{s}_{s}_{d}.toml", .{
+        if (comptime builtin.os.tag == .windows) "" else "/tmp/",
+        run_id_hex[0..12],
+        node_hex[0..8],
+        nonce_hex,
+        idx,
+    });
+    s.config_path = cfg_path;
+
+    const toml_text = try formatBrokerConfigToml(alloc, s.plan_svc.listen, np.candidate_domain_id, s.plan_svc.domain_tag, s.plan_svc.max_clients);
+    defer alloc.free(toml_text);
+
+    const f = try std.Io.Dir.cwd().createFile(io, cfg_path, .{ .exclusive = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, toml_text);
+
+    const argv = [_][]const u8{ broker_bin, "--config", cfg_path };
+    s.child = try platform.process.ManagedChild.spawnWithOptions(io, &argv, .{
+        .stdout = if (cfg.capture_logs) .pipe else .ignore,
+        .stderr = .pipe,
+    });
+    s.stopped = false;
+
+    // Wait for `zzdds-broker` startup log line ("zzdds-broker listening on ")
+    // bounded by min(broker_ready_timeout_ms, remaining deadline).
+    const ready_timeout_ns = std.math.mul(u64, cfg.broker_ready_timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+    const ready_deadline = @min(
+        deadline_ns,
+        std.math.add(u64, common.clock.monotonicNs(io), ready_timeout_ns) catch std.math.maxInt(u64),
+    );
+    try waitBrokerReady(
+        io,
+        alloc,
+        &s.child.?,
+        s.plan_svc.listen,
+        ready_deadline,
+        if (cfg.capture_logs) &s.stderr_log else null,
+        if (cfg.capture_logs) &s.stdout_log else null,
+    );
+}
+
+fn applyServiceActions(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cfg: ServeConfig,
+    node_inc: [16]u8,
+    run: *ActiveRun,
+    np: *const node_plan.NodePlan,
+    actions: []const node_plan.NodeServiceAction,
+    deadline_ns: u64,
+) !void {
+    for (actions) |sa| {
+        var matched_idx: ?usize = null;
+        for (run.services, 0..) |*s, idx| {
+            if (std.mem.eql(u8, s.plan_svc.name, sa.service_name)) {
+                matched_idx = idx;
+                break;
+            }
+        }
+        const idx = matched_idx orelse return error.UnknownService;
+        const s = &run.services[idx];
+        switch (sa.action) {
+            .stop_service => {
+                s.terminateAndCleanup(io, alloc, run.capture_logs, run.exit_grace_ms);
+                s.stopped = true;
+            },
+            .restart_service => {
+                const broker_bin = cfg.broker_bin orelse return error.BrokerBinaryNotConfigured;
+                s.terminateAndCleanup(io, alloc, run.capture_logs, run.exit_grace_ms);
+                try startManagedService(io, alloc, cfg, broker_bin, node_inc, run, np, s, idx, deadline_ns);
+            },
+        }
     }
 }
 
@@ -1175,50 +1306,8 @@ fn launchLocalServices(
     }
     errdefer run.teardownServices(io, alloc);
 
-    const run_id_hex = common.guid.formatHex(run.run_id);
-    const node_hex = common.guid.formatHex(node_inc);
     for (run.services, 0..) |*s, idx| {
-        var nonce: [4]u8 = undefined;
-        io.random(&nonce);
-        const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
-        const cfg_path = try std.fmt.allocPrint(alloc, "{s}zzest_broker_{s}_{s}_{s}_{d}.toml", .{
-            if (comptime builtin.os.tag == .windows) "" else "/tmp/",
-            run_id_hex[0..12],
-            node_hex[0..8],
-            nonce_hex,
-            idx,
-        });
-        s.config_path = cfg_path;
-
-        const toml_text = try formatBrokerConfigToml(alloc, s.plan_svc.listen, np.candidate_domain_id, s.plan_svc.domain_tag, s.plan_svc.max_clients);
-        defer alloc.free(toml_text);
-
-        const f = try std.Io.Dir.cwd().createFile(io, cfg_path, .{ .exclusive = true });
-        defer f.close(io);
-        try f.writeStreamingAll(io, toml_text);
-
-        const argv = [_][]const u8{ broker_bin, "--config", cfg_path };
-        s.child = try platform.process.ManagedChild.spawnWithOptions(io, &argv, .{
-            .stdout = if (cfg.capture_logs) .pipe else .ignore,
-            .stderr = .pipe,
-        });
-
-        // Wait for `zzdds-broker` startup log line ("zzdds-broker listening on ")
-        // bounded by min(broker_ready_timeout_ms, remaining deadline).
-        const ready_timeout_ns = std.math.mul(u64, cfg.broker_ready_timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
-        const ready_deadline = @min(
-            deadline_ns,
-            std.math.add(u64, common.clock.monotonicNs(io), ready_timeout_ns) catch std.math.maxInt(u64),
-        );
-        try waitBrokerReady(
-            io,
-            alloc,
-            &s.child.?,
-            s.plan_svc.listen,
-            ready_deadline,
-            if (cfg.capture_logs) &s.stderr_log else null,
-            if (cfg.capture_logs) &s.stdout_log else null,
-        );
+        try startManagedService(io, alloc, cfg, broker_bin, node_inc, run, np, s, idx, deadline_ns);
     }
 }
 
@@ -1527,8 +1616,14 @@ fn stageLiveNodeArtifact(
     else
         null;
 
-    const w_arts = try a.alloc(node_plan.WorkerArtifact, run.workers.len);
-    for (run.workers, 0..) |*w, i| {
+    var live_workers: usize = 0;
+    for (run.workers) |*w| {
+        if (!w.intentionally_killed) live_workers += 1;
+    }
+    const w_arts = try a.alloc(node_plan.WorkerArtifact, live_workers);
+    var out_wi: usize = 0;
+    for (run.workers) |*w| {
+        if (w.intentionally_killed) continue;
         const rep = w.report orelse return error.MissingWorkerReport;
         const ents = try a.alloc(node_plan.EntityRecord, rep.entities.len);
         for (rep.entities.slice(), 0..) |e, ei| {
@@ -1597,7 +1692,7 @@ fn stageLiveNodeArtifact(
             w.resource_end.timestamp_ns - w.resource_start.timestamp_ns
         else
             null;
-        w_arts[i] = .{
+        w_arts[out_wi] = .{
             .process_id = w.plan_proc.process_id,
             .role_index = w.plan_proc.role_index,
             .candidate_version = rep.candidate_version.slice(),
@@ -1618,6 +1713,7 @@ fn stageLiveNodeArtifact(
             .events = evs,
             .workloads = wls,
         };
+        out_wi += 1;
     }
 
     var svc_cpu_sum: u64 = 0;
@@ -2320,4 +2416,141 @@ test "node_daemon: M7 capture_logs captures worker and broker stdout/stderr into
     defer svc_forced.deinitLogs(alloc);
     svc_forced.terminateAndCleanup(io, alloc, true, 40);
     try std.testing.expect(svc_forced.child == null);
+}
+
+test "node_daemon: M8 applyServiceActions stop/restart and ManagedWorker.killAbruptly" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const broker_script =
+        \\#!/usr/bin/env python3
+        \\import signal, sys, time
+        \\print("zzdds-broker listening on udp://127.0.0.1:0", file=sys.stderr, flush=True)
+        \\signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+        \\time.sleep(30)
+    ;
+    const f_b = try tmp.dir.createFile(io, "mock_broker_m8.py", .{ .permissions = .executable_file });
+    try f_b.writeStreamingAll(io, broker_script);
+    f_b.close(io);
+
+    const broker_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/mock_broker_m8.py", .{tmp.sub_path});
+    defer alloc.free(broker_path);
+
+    const node_inc: [16]u8 = @splat(0x8a);
+    const run_id: [16]u8 = @splat(0x8b);
+    const deadline_ns = common.clock.monotonicNs(io) + 15 * std.time.ns_per_s;
+
+    const svcs = [_]node_plan.NodeServicePlan{
+        .{ .name = "broker-main", .kind = .zzdds_broker, .listen = "udp://127.0.0.1:0", .domain_tag = "", .max_clients = 32 },
+    };
+    const cfg = ServeConfig{
+        .node_label = "fault_node",
+        .worker_bin = broker_path,
+        .broker_bin = broker_path,
+        .capture_logs = true,
+        .exit_grace_ms = 1_500,
+        .broker_ready_timeout_ms = 5_000,
+    };
+
+    var run = ActiveRun{
+        .controller_incarnation = @splat(0x8c),
+        .run_id = run_id,
+        .reservation_deadline_ns = deadline_ns,
+        .reserve_cmd_id = 1,
+        .reserve_payload_hash = @splat(0),
+        .capture_logs = cfg.capture_logs,
+        .exit_grace_ms = cfg.exit_grace_ms,
+        .target = proto.TargetProtocol.init(.{
+            .controller_incarnation = @splat(0x8c),
+            .run_id = run_id,
+            .node_incarnation = node_inc,
+            .process_id = 0,
+            .plan_hash = @splat(0x8d),
+            .run_deadline_ns = deadline_ns,
+        }),
+        .parsed_plan = .{
+            .arena = std.heap.ArenaAllocator.init(alloc),
+            .plan_hash = @splat(0x8d),
+            .candidate_domain_id = 89,
+            .event_buffer_bytes_per_worker = 65536,
+            .max_artifact_bytes_per_worker = 4 * 1024 * 1024,
+            .run_timeout_ms = 30_000,
+            .enable_probe = false,
+            .processes = &.{},
+            .services = &svcs,
+            .states = &.{},
+        },
+    };
+    defer run.deinit(io, alloc);
+
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+    const pid_before = run.services[0].child.?.osPid().?;
+
+    // stop_service terminates the broker and marks stopped = true.
+    try applyServiceActions(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, &.{
+        .{ .service_name = "broker-main", .action = .stop_service },
+    }, deadline_ns);
+    try std.testing.expect(run.services[0].stopped);
+    try std.testing.expect(run.services[0].child == null);
+
+    // restart_service brings the broker back up with a fresh process.
+    try applyServiceActions(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, &.{
+        .{ .service_name = "broker-main", .action = .restart_service },
+    }, deadline_ns);
+    try std.testing.expect(!run.services[0].stopped);
+    try std.testing.expect(run.services[0].child != null);
+    try std.testing.expect(run.services[0].child.?.osPid().? != pid_before);
+
+    // Unknown service name fails cleanly.
+    try std.testing.expectError(error.UnknownService, applyServiceActions(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, &.{
+        .{ .service_name = "missing", .action = .stop_service },
+    }, deadline_ns));
+
+    // Abruptly kill a worker and verify stageLiveNodeArtifact omits it from
+    // workers[] while preserving its captured stderr log.
+    run.workers = try alloc.alloc(ManagedWorker, 1);
+    run.workers[0] = .{
+        .plan_proc = .{
+            .process_id = 7,
+            .role_index = 0,
+            .role = .reader,
+            .participant_count = 1,
+            .entity_count = 1,
+            .entity_id_base = 1,
+            .best_effort = false,
+            .transient_local = false,
+            .history_depth = 1,
+            .topic_name = "Announcement",
+        },
+        .child = try platform.process.ManagedChild.spawnWithOptions(
+            io,
+            &.{ "/bin/sh", "-c", "echo doomed-before-kill >&2; exec sleep 30" },
+            .{ .stdout = .pipe, .stderr = .pipe },
+        ),
+    };
+    const brief = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 40 * std.time.ns_per_ms }, .clock = .awake };
+    brief.sleep(io) catch {};
+    run.workers[0].killAbruptly(io, alloc, true);
+    try std.testing.expect(run.workers[0].intentionally_killed);
+    try std.testing.expect(run.workers[0].child == null);
+
+    for (run.services) |*s| {
+        s.terminateAndCleanup(io, alloc, run.capture_logs, run.exit_grace_ms);
+    }
+    try stageLiveNodeArtifact(io, alloc, cfg, node_inc, @splat(0xef), &run);
+    var decoded = try node_plan.NodeArtifact.decode(alloc, run.artifact_bytes.?);
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(usize, 0), decoded.workers.len);
+    var saw_killed_log = false;
+    for (decoded.logs) |lg| {
+        if (std.mem.eql(u8, lg.name, "worker_7_stderr") and std.mem.indexOf(u8, lg.data, "doomed-before-kill") != null) {
+            saw_killed_log = true;
+        }
+    }
+    try std.testing.expect(saw_killed_log);
 }
