@@ -1321,7 +1321,6 @@ test "participant slot error cleanup skips untouched zeroed slots and releases c
         fail_post_at: ?usize = null,
         destroyed: [8]usize = @splat(0),
         destroyed_count: usize = 0,
-        saw_invalid_destroy: bool = false,
 
         pub fn createParticipant(self: *@This(), pi: usize) !Participant {
             if (self.fail_create_at) |at| {
@@ -1337,10 +1336,7 @@ test "participant slot error cleanup skips untouched zeroed slots and releases c
         }
 
         pub fn destroyParticipant(self: *@This(), dp: Participant) void {
-            if (dp.handle == 0) {
-                self.saw_invalid_destroy = true;
-                return;
-            }
+            std.debug.assert(dp.handle != 0);
             self.destroyed[self.destroyed_count] = dp.handle;
             self.destroyed_count += 1;
         }
@@ -1355,7 +1351,6 @@ test "participant slot error cleanup skips untouched zeroed slots and releases c
         try testing.expectError(error.CreateParticipantFailed, res);
         try testing.expectEqual(@as(usize, 0), created_dps);
         destroyParticipantSlots(MockBackend, &backend, &slots, created_dps);
-        try testing.expect(!backend.saw_invalid_destroy);
         try testing.expectEqual(@as(usize, 0), backend.destroyed_count);
     }
 
@@ -1368,7 +1363,6 @@ test "participant slot error cleanup skips untouched zeroed slots and releases c
         try testing.expectError(error.CreateParticipantFailed, res);
         try testing.expectEqual(@as(usize, 2), created_dps);
         destroyParticipantSlots(MockBackend, &backend, &slots, created_dps);
-        try testing.expect(!backend.saw_invalid_destroy);
         try testing.expectEqual(@as(usize, 2), backend.destroyed_count);
         try testing.expectEqual(@as(usize, 1), backend.destroyed[0]);
         try testing.expectEqual(@as(usize, 2), backend.destroyed[1]);
@@ -1384,7 +1378,6 @@ test "participant slot error cleanup skips untouched zeroed slots and releases c
         try testing.expectError(error.CreateTopicFailed, res);
         try testing.expectEqual(@as(usize, 2), created_dps);
         destroyParticipantSlots(MockBackend, &backend, &slots, created_dps);
-        try testing.expect(!backend.saw_invalid_destroy);
         try testing.expectEqual(@as(usize, 2), backend.destroyed_count);
         try testing.expectEqual(@as(usize, 1), backend.destroyed[0]);
         try testing.expectEqual(@as(usize, 2), backend.destroyed[1]);
@@ -1435,6 +1428,8 @@ test "createCandidateEntities cleans up safely on participant creation failure" 
         .multicast_enabled = false,
         .has_broker_enabled = true,
         .broker_enabled = false,
+        .broker_view = 1,
+        .broker_address = try codec.makeBoundedStr(256, "tcp://127.0.0.1:7599"),
         .lease_duration_ms = 5_000,
         .announcement_period_ms = 1_000,
         .has_initial_burst_extra_count = true,
