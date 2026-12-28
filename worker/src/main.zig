@@ -1422,6 +1422,38 @@ test "createCandidateEntities cleans up safely on participant creation failure" 
         error.InvalidBrokerStartup,
         createCandidateEntities(io, alloc, 62, .writer, 1, 1, cmd_bad_kind, &log),
     );
+
+    // Valid custom-config + workload-type creation and clean teardown (covers
+    // RealParticipantBackend create/postCreate/destroy on both paths).
+    const cmd_ok = ipc.Command{
+        .participant_count = 1,
+        .entity_count = 1,
+        .use_workload_type = true,
+        .has_peer_discovery = true,
+        .peer_discovery_enabled = true,
+        .has_multicast = true,
+        .multicast_enabled = false,
+        .has_broker_enabled = true,
+        .broker_enabled = false,
+        .lease_duration_ms = 5_000,
+        .announcement_period_ms = 1_000,
+        .has_initial_burst_extra_count = true,
+        .initial_burst_extra_count = 0,
+        .initial_burst_period_ms = 100,
+        .domain_tag = try codec.makeBoundedStr(128, "m8_cleanup_test"),
+    };
+    var active_opt: ?ActiveEntities = try createCandidateEntities(io, alloc, 63, .writer, 1, 1, cmd_ok, &log);
+    teardownEntities(&active_opt, &log, io, false);
+    try testing.expect(active_opt == null);
+
+    // Default SPDP + Probe type path.
+    const cmd_default = ipc.Command{
+        .participant_count = 1,
+        .entity_count = 1,
+    };
+    var active_def: ?ActiveEntities = try createCandidateEntities(io, alloc, 64, .reader, 2, 1, cmd_default, &log);
+    teardownEntities(&active_def, &log, io, false);
+    try testing.expect(active_def == null);
 }
 
 test {
