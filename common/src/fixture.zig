@@ -211,7 +211,7 @@ pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
     // domain_tag = "" (length 1 + NUL)
     0x01, 0x00, 0x00, 0x00,
     0x00,
-    // use_workload_type=false, workload_kind=0 + 1B pad before u32
+    // use_workload_type=false, workload_kind=0, workload_sequence_tracking=0 (aligned to 4B before u32)
     0x00, 0x00, 0x00,
     // workload_payload_bytes=0, workload_rate_hz=0, workload_sample_count=0, workload_duration_ms=0
     0x00, 0x00, 0x00, 0x00,

@@ -43,12 +43,26 @@ pub const WorkloadKind = enum(u8) {
     }
 };
 
+pub const SequenceTrackingMode = enum(u8) {
+    exact = 0,
+    window64 = 1,
+
+    pub fn fromByte(b: u8) error{InvalidSequenceTrackingMode}!SequenceTrackingMode {
+        return switch (b) {
+            0 => .exact,
+            1 => .window64,
+            else => error.InvalidSequenceTrackingMode,
+        };
+    }
+};
+
 pub const NodeWorkloadPlan = struct {
     kind: WorkloadKind = .none,
     payload_bytes: u32 = 64,
     rate_hz: u32 = 0,
     sample_count: u32 = 0,
     reply_topic: []const u8 = "",
+    sequence_tracking: SequenceTrackingMode = .exact,
 };
 
 pub const ServiceKind = enum(u8) {
@@ -289,6 +303,12 @@ pub const NodePlan = struct {
                 else => .none,
             };
 
+            const seq_mode: SequenceTrackingMode = switch (st.workload.sequence_tracking) {
+                .exact => .exact,
+                .window64 => .window64,
+                else => .exact,
+            };
+
             try states.append(a, .{
                 .state_id = st.state_id,
                 .occurrence_epoch = @intCast(si + 1),
@@ -302,6 +322,7 @@ pub const NodePlan = struct {
                     .rate_hz = st.workload.rate_hz,
                     .sample_count = st.workload.sample_count,
                     .reply_topic = try a.dupe(u8, st.workload.reply_topic),
+                    .sequence_tracking = seq_mode,
                 },
                 .actions = try actions.toOwnedSlice(a),
             });
@@ -383,6 +404,7 @@ pub const NodePlan = struct {
             try writeInt(&buf, alloc, u32, st.workload.rate_hz);
             try writeInt(&buf, alloc, u32, st.workload.sample_count);
             try writeStr(&buf, alloc, st.workload.reply_topic);
+            try buf.append(alloc, @backingInt(st.workload.sequence_tracking));
             try writeInt(&buf, alloc, u32, @intCast(st.actions.len));
             for (st.actions) |act| {
                 try writeInt(&buf, alloc, u32, act.process_id);
@@ -522,6 +544,7 @@ pub const NodePlan = struct {
                     .rate_hz = try r.readInt(u32),
                     .sample_count = try r.readInt(u32),
                     .reply_topic = try a.dupe(u8, try r.readStr(128)),
+                    .sequence_tracking = try SequenceTrackingMode.fromByte(try r.readByte()),
                 };
             } else {
                 st.workload = .{};

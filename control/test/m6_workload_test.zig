@@ -79,6 +79,7 @@ const WL_SCENARIO =
     \\kind = "throughput"
     \\payload_bytes = 65536
     \\rate_hz = 100
+    \\sequence_tracking = "window64"
     \\
     \\[states.rtt_frag]
     \\members = ["writers", "readers"]
@@ -143,9 +144,12 @@ test "M6: planner, NodePlan v3, NodeArtifact v4, RunReport v3, and compare workl
     defer np_dec.deinit();
     try testing.expect(np_dec.processes[0].use_workload_type);
     try testing.expectEqual(node_plan.WorkloadKind.throughput, np_dec.states[1].workload.kind);
+    try testing.expectEqual(node_plan.SequenceTrackingMode.window64, np_dec.states[1].workload.sequence_tracking);
+    try testing.expectEqual(node_plan.SequenceTrackingMode.exact, np_dec.states[2].workload.sequence_tracking);
     try testing.expectEqual(@as(u32, 65536), np_dec.states[1].workload.payload_bytes);
     try testing.expectEqualStrings("Pong", np_dec.states[2].workload.reply_topic);
     try testing.expectError(error.InvalidWorkloadKind, node_plan.WorkloadKind.fromByte(99));
+    try testing.expectError(error.InvalidSequenceTrackingMode, node_plan.SequenceTrackingMode.fromByte(99));
 
     // Build a synthetic NodeArtifact v4 containing throughput, RTT histogram, and catchup workloads.
     var h = try common.stats.Histogram.init(alloc);

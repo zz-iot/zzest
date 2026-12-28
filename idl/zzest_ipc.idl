@@ -109,6 +109,7 @@ module zzest_ipc {
         string<128>        domain_tag;
         boolean            use_workload_type;
         octet              workload_kind;
+        octet              workload_sequence_tracking;
         unsigned long      workload_payload_bytes;
         unsigned long      workload_rate_hz;
         unsigned long      workload_sample_count;

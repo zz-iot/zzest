@@ -18,6 +18,9 @@ pub const WORKLOAD_RTT_ECHO: u8 = 2;
 pub const WORKLOAD_TL_PREPOPULATE: u8 = 3;
 pub const WORKLOAD_TL_CATCHUP: u8 = 4;
 
+pub const SEQ_TRACKING_EXACT: u8 = 0;
+pub const SEQ_TRACKING_WINDOW64: u8 = 1;
+
 /// Stamps deterministic boundary markers (first 8B and last 8B so both the
 /// first and final fragments of a `DATA_FRAG` sample are uniquely verified)
 /// and returns the CRC-32 of the entire payload buffer.
@@ -51,25 +54,73 @@ pub fn verifyPayload(sample: *const probe_gen.zzest.WorkloadSample, expected_byt
     return std.hash.Crc32.hash(slice) == sample.payload_crc;
 }
 
-/// Tracks per-sender sequence numbers with a 64-entry sliding window so
-/// out-of-order deliveries are distinguished from true packet loss and duplicates.
+/// Tracks per-sender sequence numbers in either:
+/// - `.exact` (default): per-sender `DynamicBitSetUnmanaged` for exact deduplication
+///   at any reordering depth (bounded at `MAX_EXACT_BITS` per sender).
+/// - `.window64`: zero-allocation 64-entry sliding window for raw hot-path runs;
+///   conservatively treats arrivals >63 behind `last_seq` as non-unique duplicates
+///   so trailing loss is never undercounted.
 pub const SenderTracker = struct {
     const MAX_SENDERS: usize = 64;
+    const MAX_EXACT_BITS: usize = 16_000_000;
+
+    pub const Mode = enum(u8) {
+        exact = SEQ_TRACKING_EXACT,
+        window64 = SEQ_TRACKING_WINDOW64,
+
+        pub fn fromByte(b: u8) Mode {
+            return if (b == SEQ_TRACKING_WINDOW64) .window64 else .exact;
+        }
+    };
 
     const Entry = struct {
         sender_id: u32 = 0,
         last_seq: u64 = 0,
         seen_mask: u64 = 0,
+        seen_bits: std.DynamicBitSetUnmanaged = .{},
+        exact_fallback: bool = false,
         active: bool = false,
     };
 
+    mode: Mode = .exact,
     entries: [MAX_SENDERS]Entry = @splat(.{}),
     samples_received: u64 = 0,
     samples_lost: u64 = 0,
     samples_out_of_order: u64 = 0,
     samples_duplicate: u64 = 0,
 
-    pub fn observe(self: *SenderTracker, sender_id: u32, seq: u64) void {
+    pub fn init(mode: Mode) SenderTracker {
+        return .{ .mode = mode };
+    }
+
+    pub fn deinit(self: *SenderTracker, alloc: std.mem.Allocator) void {
+        for (&self.entries) |*e| {
+            if (e.seen_bits.bit_length > 0) {
+                e.seen_bits.deinit(alloc);
+                e.seen_bits = .{};
+            }
+        }
+    }
+
+    fn ensureExactBit(e: *Entry, alloc: std.mem.Allocator, bit_idx: usize) bool {
+        if (bit_idx >= MAX_EXACT_BITS) {
+            e.exact_fallback = true;
+            return false;
+        }
+        if (bit_idx < e.seen_bits.bit_length) return true;
+        var new_cap: usize = if (e.seen_bits.bit_length == 0) 1024 else e.seen_bits.bit_length;
+        while (new_cap <= bit_idx) {
+            new_cap = @min(MAX_EXACT_BITS, new_cap * 2);
+            if (new_cap == MAX_EXACT_BITS) break;
+        }
+        e.seen_bits.resize(alloc, new_cap, false) catch {
+            e.exact_fallback = true;
+            return false;
+        };
+        return bit_idx < e.seen_bits.bit_length;
+    }
+
+    pub fn observe(self: *SenderTracker, alloc: std.mem.Allocator, sender_id: u32, seq: u64) void {
         self.samples_received += 1;
         if (seq == 0) return;
 
@@ -89,6 +140,12 @@ pub const SenderTracker = struct {
                         .seen_mask = 1,
                         .active = true,
                     };
+                    if (self.mode == .exact) {
+                        const bit_idx: usize = std.math.cast(usize, seq - 1) orelse MAX_EXACT_BITS;
+                        if (ensureExactBit(e, alloc, bit_idx)) {
+                            e.seen_bits.set(bit_idx);
+                        }
+                    }
                     if (seq > 1) {
                         self.samples_lost += seq - 1;
                     }
@@ -99,6 +156,7 @@ pub const SenderTracker = struct {
         }
 
         const e = slot.?;
+        const use_exact = self.mode == .exact and !e.exact_fallback;
         if (seq > e.last_seq) {
             const advance = seq - e.last_seq;
             if (advance > 1) {
@@ -109,9 +167,31 @@ pub const SenderTracker = struct {
             } else {
                 e.seen_mask = (e.seen_mask << @intCast(advance)) | 1;
             }
+            if (use_exact) {
+                const bit_idx: usize = std.math.cast(usize, seq - 1) orelse MAX_EXACT_BITS;
+                if (ensureExactBit(e, alloc, bit_idx)) {
+                    e.seen_bits.set(bit_idx);
+                }
+            }
             e.last_seq = seq;
         } else {
             const diff = e.last_seq - seq;
+            if (use_exact) {
+                const bit_idx: usize = std.math.cast(usize, seq - 1) orelse MAX_EXACT_BITS;
+                if (bit_idx < e.seen_bits.bit_length) {
+                    if (e.seen_bits.isSet(bit_idx)) {
+                        self.samples_duplicate += 1;
+                    } else {
+                        e.seen_bits.set(bit_idx);
+                        if (diff < 64) {
+                            e.seen_mask |= @as(u64, 1) << @intCast(diff);
+                        }
+                        self.samples_out_of_order += 1;
+                        self.samples_lost -|= 1;
+                    }
+                    return;
+                }
+            }
             if (diff < 64) {
                 const bit: u64 = @as(u64, 1) << @intCast(diff);
                 if ((e.seen_mask & bit) != 0) {
@@ -122,7 +202,10 @@ pub const SenderTracker = struct {
                     self.samples_lost -|= 1;
                 }
             } else {
+                // Conservative window64 fallback: do not count out-of-window
+                // arrivals as unique deliveries so trailing loss is never undercounted.
                 self.samples_out_of_order += 1;
+                self.samples_duplicate += 1;
             }
         }
     }
@@ -272,7 +355,8 @@ pub fn runThroughputReader(
     else
         0;
 
-    var tracker = SenderTracker{};
+    var tracker = SenderTracker.init(SenderTracker.Mode.fromByte(cmd.workload_sequence_tracking));
+    defer tracker.deinit(alloc);
     var bytes_received: u64 = 0;
     var payload_corrupt: u64 = 0;
 
@@ -286,7 +370,7 @@ pub fn runThroughputReader(
             defer sample.deinit(alloc);
             if (!info.valid_data) continue;
             got_any = true;
-            tracker.observe(sample.sender_id, sample.seq);
+            tracker.observe(alloc, sample.sender_id, sample.seq);
             bytes_received += sample.payload._length;
             if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
                 payload_corrupt += 1;
@@ -604,7 +688,8 @@ pub fn runTransientLocalCatchupReader(
 ) RunOutcome {
     const expected_total: u64 = @as(u64, cmd.workload_sample_count) * @as(u64, @max(cmd.expected_peers, 1));
 
-    var tracker = SenderTracker{};
+    var tracker = SenderTracker.init(SenderTracker.Mode.fromByte(cmd.workload_sequence_tracking));
+    defer tracker.deinit(alloc);
     var bytes_received: u64 = 0;
     var payload_corrupt: u64 = 0;
     var has_first = false;
@@ -627,7 +712,7 @@ pub fn runTransientLocalCatchupReader(
                 has_first = true;
                 first_ns = now_ns -| state_start_ns;
             }
-            tracker.observe(sample.sender_id, sample.seq);
+            tracker.observe(alloc, sample.sender_id, sample.seq);
             bytes_received += sample.payload._length;
             if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
                 payload_corrupt += 1;
@@ -698,20 +783,45 @@ test "workload: stampPayload and verifyPayload for DATA and DATA_FRAG sizes" {
     }
 }
 
-test "workload: SenderTracker tracks in-order, loss, out-of-order recovery, and duplicates" {
-    var t = SenderTracker{};
-    t.observe(1, 1);
-    t.observe(1, 2);
-    t.observe(1, 4); // gap at 3 -> lost=1
-    try std.testing.expectEqual(@as(u64, 1), t.samples_lost);
-    t.observe(1, 3); // fills gap -> lost=0, ooo=1
-    try std.testing.expectEqual(@as(u64, 0), t.samples_lost);
-    try std.testing.expectEqual(@as(u64, 1), t.samples_out_of_order);
-    t.observe(1, 4); // duplicate -> dup=1
-    try std.testing.expectEqual(@as(u64, 1), t.samples_duplicate);
-    t.observe(2, 3); // second sender starts at 3 -> lost += 2
-    try std.testing.expectEqual(@as(u64, 2), t.samples_lost);
-    try std.testing.expectEqual(@as(u64, 6), t.samples_received);
+test "workload: SenderTracker exact and conservative window64 modes" {
+    const alloc = std.testing.allocator;
+
+    // 1) Exact mode (default): distinguishes stale duplicates from genuinely late
+    //    arrivals even beyond 64 sequence numbers behind last_seq.
+    var exact = SenderTracker.init(.exact);
+    defer exact.deinit(alloc);
+    exact.observe(alloc, 1, 2); // missed 1 -> lost=1
+    for (3..81) |s| exact.observe(alloc, 1, @intCast(s));
+    try std.testing.expectEqual(@as(u64, 1), exact.samples_lost);
+    // Stale duplicate of seq 2 (>63 behind 80): must be duplicate, NOT reduce lost.
+    exact.observe(alloc, 1, 2);
+    try std.testing.expectEqual(@as(u64, 1), exact.samples_duplicate);
+    try std.testing.expectEqual(@as(u64, 1), exact.samples_lost);
+    // Very late first arrival of seq 1 (>63 behind 80): must be OOO and reduce lost to 0.
+    exact.observe(alloc, 1, 1);
+    try std.testing.expectEqual(@as(u64, 1), exact.samples_out_of_order);
+    try std.testing.expectEqual(@as(u64, 0), exact.samples_lost);
+
+    // 2) Conservative window64 mode: zero allocation; out-of-window arrivals
+    //    (>63 behind last_seq) are conservatively counted as non-unique duplicates
+    //    so trailing loss is never undercounted.
+    var win = SenderTracker.init(.window64);
+    defer win.deinit(alloc);
+    win.observe(alloc, 1, 1);
+    win.observe(alloc, 1, 2);
+    win.observe(alloc, 1, 4); // gap at 3 -> lost=1
+    try std.testing.expectEqual(@as(u64, 1), win.samples_lost);
+    win.observe(alloc, 1, 3); // fills in-window gap -> lost=0, ooo=1
+    try std.testing.expectEqual(@as(u64, 0), win.samples_lost);
+    try std.testing.expectEqual(@as(u64, 1), win.samples_out_of_order);
+    win.observe(alloc, 1, 4); // in-window duplicate -> dup=1
+    try std.testing.expectEqual(@as(u64, 1), win.samples_duplicate);
+    win.observe(alloc, 1, 80); // jump far ahead
+    win.observe(alloc, 1, 2); // stale duplicate outside 64-entry window -> conservatively dup+=1, ooo+=1
+    try std.testing.expectEqual(@as(u64, 2), win.samples_duplicate);
+    try std.testing.expectEqual(@as(u64, 2), win.samples_out_of_order);
+    win.observe(alloc, 2, 3); // second sender starts at 3 -> lost += 2
+    try std.testing.expectEqual(@as(u64, 8), win.samples_received);
 }
 
 test "workload: exportHistogramInto roundtrips into common.stats.Histogram.mergeSparse" {
