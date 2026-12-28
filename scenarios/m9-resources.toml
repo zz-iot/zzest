@@ -1,0 +1,128 @@
+schema_version = 1
+
+# Reusable QoS, domain, and application resources for M9 DDS feature and
+# transport coverage: partition QoS (including broker partition-scoped views),
+# shared-memory transport toggle, and keyed multi-instance workloads.
+
+[qos_library.M9.qos_profile.ReliableStream.datawriter_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.M9.qos_profile.ReliableStream.datawriter_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.M9.qos_profile.ReliableStream.datawriter_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.M9.qos_profile.ReliableStream.datawriter_qos.resource_limits]
+max_samples = 512
+max_samples_per_instance = 128
+
+[qos_library.M9.qos_profile.ReliableStream.datareader_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.M9.qos_profile.ReliableStream.datareader_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.M9.qos_profile.ReliableStream.datareader_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.M9.qos_profile.ReliableStream.datareader_qos.resource_limits]
+max_samples = 512
+max_samples_per_instance = 128
+
+[domain_library.M9.domain.Bench]
+domain_id = 0
+
+[domain_library.M9.domain.Bench.register_type.Probe]
+type_ref = "zzest_types::Probe"
+
+[domain_library.M9.domain.Bench.register_type.WorkloadSample]
+type_ref = "zzest_types::WorkloadSample"
+
+[domain_library.M9.domain.Bench.register_type.KeyedWorkloadSample]
+type_ref = "zzest_types::KeyedWorkloadSample"
+
+[domain_library.M9.domain.Bench.topic.PartAnnouncement]
+register_type_ref = "Probe"
+
+[domain_library.M9.domain.Bench.topic.ShmemStream]
+register_type_ref = "WorkloadSample"
+
+[domain_library.M9.domain.Bench.topic.KeyedStream]
+register_type_ref = "KeyedWorkloadSample"
+
+# ── Broker partition-scoped discovery applications ──
+[application_library.M9.application.BrokerPartAlphaWriter.domain_participant.main]
+domain_ref = "M9::Bench"
+[application_library.M9.application.BrokerPartAlphaWriter.domain_participant.main.discovery]
+kind = "DISCOVERY_BROKER"
+[application_library.M9.application.BrokerPartAlphaWriter.domain_participant.main.discovery.broker]
+addresses = ["service://broker-main"]
+view = "BROKER_VIEW_TOPIC_PARTITION_CANDIDATES"
+startup = "BROKER_REQUIRE_READY"
+[application_library.M9.application.BrokerPartAlphaWriter.domain_participant.main.publisher.pub.publisher_qos.partition]
+name = ["alpha"]
+[application_library.M9.application.BrokerPartAlphaWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "PartAnnouncement"
+[application_library.M9.application.BrokerPartAlphaWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "M9::ReliableStream"
+
+[application_library.M9.application.BrokerPartAlphaWildReader.domain_participant.main]
+domain_ref = "M9::Bench"
+[application_library.M9.application.BrokerPartAlphaWildReader.domain_participant.main.discovery]
+kind = "DISCOVERY_BROKER"
+[application_library.M9.application.BrokerPartAlphaWildReader.domain_participant.main.discovery.broker]
+addresses = ["service://broker-main"]
+view = "BROKER_VIEW_TOPIC_PARTITION_CANDIDATES"
+startup = "BROKER_REQUIRE_READY"
+[application_library.M9.application.BrokerPartAlphaWildReader.domain_participant.main.subscriber.sub.subscriber_qos.partition]
+name = ["a*"]
+[application_library.M9.application.BrokerPartAlphaWildReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "PartAnnouncement"
+[application_library.M9.application.BrokerPartAlphaWildReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M9::ReliableStream"
+
+[application_library.M9.application.BrokerPartBetaReader.domain_participant.main]
+domain_ref = "M9::Bench"
+[application_library.M9.application.BrokerPartBetaReader.domain_participant.main.discovery]
+kind = "DISCOVERY_BROKER"
+[application_library.M9.application.BrokerPartBetaReader.domain_participant.main.discovery.broker]
+addresses = ["service://broker-main"]
+view = "BROKER_VIEW_TOPIC_PARTITION_CANDIDATES"
+startup = "BROKER_REQUIRE_READY"
+[application_library.M9.application.BrokerPartBetaReader.domain_participant.main.subscriber.sub.subscriber_qos.partition]
+name = ["beta"]
+[application_library.M9.application.BrokerPartBetaReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "PartAnnouncement"
+[application_library.M9.application.BrokerPartBetaReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M9::ReliableStream"
+
+# ── Shared-memory transport applications ──
+[application_library.M9.application.ShmemWriter.domain_participant.main]
+domain_ref = "M9::Bench"
+[application_library.M9.application.ShmemWriter.domain_participant.main.participant]
+shmem_enabled = true
+[application_library.M9.application.ShmemWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "ShmemStream"
+[application_library.M9.application.ShmemWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "M9::ReliableStream"
+
+[application_library.M9.application.ShmemReader.domain_participant.main]
+domain_ref = "M9::Bench"
+[application_library.M9.application.ShmemReader.domain_participant.main.participant]
+shmem_enabled = true
+[application_library.M9.application.ShmemReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "ShmemStream"
+[application_library.M9.application.ShmemReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M9::ReliableStream"
+
+# ── Keyed multi-instance workload applications ──
+[application_library.M9.application.KeyedWriter.domain_participant.main]
+domain_ref = "M9::Bench"
+[application_library.M9.application.KeyedWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "KeyedStream"
+[application_library.M9.application.KeyedWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "M9::ReliableStream"
+
+[application_library.M9.application.KeyedReader.domain_participant.main]
+domain_ref = "M9::Bench"
+[application_library.M9.application.KeyedReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "KeyedStream"
+[application_library.M9.application.KeyedReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M9::ReliableStream"

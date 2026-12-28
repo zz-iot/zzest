@@ -150,6 +150,8 @@ const ActiveEndpoint = struct {
     probe_reader: ?probe_gen.zzest.ProbeDataReader = null,
     wl_writer: ?probe_gen.zzest.WorkloadSampleDataWriter = null,
     wl_reader: ?probe_gen.zzest.WorkloadSampleDataReader = null,
+    keyed_wl_writer: ?probe_gen.zzest.KeyedWorkloadSampleDataWriter = null,
+    keyed_wl_reader: ?probe_gen.zzest.KeyedWorkloadSampleDataReader = null,
 };
 
 const ActiveEntities = struct {
@@ -160,6 +162,7 @@ const ActiveEntities = struct {
     endpoints: []ActiveEndpoint,
     role: common.fixture.WorkerRole,
     use_workload_type: bool = false,
+    use_keyed_workload_type: bool = false,
     reply_writer: ?probe_gen.zzest.WorkloadSampleDataWriter = null,
     reply_reader: ?probe_gen.zzest.WorkloadSampleDataReader = null,
 
@@ -574,6 +577,34 @@ fn destroyParticipantSlots(
     }
 }
 
+fn populatePartitionQos(
+    raw_wire: []const u8,
+    zbuf: *[272]u8,
+    ptrs: *[16][*:0]const u8,
+) DDS.PartitionQosPolicy {
+    if (raw_wire.len == 0) return .{};
+    var count: usize = 0;
+    var off: usize = 0;
+    var it = std.mem.splitScalar(u8, raw_wire, '\n');
+    while (it.next()) |seg| {
+        if (count >= ptrs.len) break;
+        if (off + seg.len + 1 > zbuf.len) break;
+        @memcpy(zbuf[off .. off + seg.len], seg);
+        zbuf[off + seg.len] = 0;
+        ptrs[count] = @ptrCast(&zbuf[off]);
+        off += seg.len + 1;
+        count += 1;
+    }
+    return .{
+        .name = .{
+            ._maximum = @intCast(count),
+            ._length = @intCast(count),
+            ._buffer = if (count > 0) @ptrCast(ptrs) else null,
+            ._release = false,
+        },
+    };
+}
+
 fn createCandidateEntities(
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -624,6 +655,7 @@ fn createCandidateEntities(
         cmd.announcement_period_ms > 0 or
         cmd.has_initial_burst_extra_count or
         cmd.initial_burst_period_ms > 0 or
+        cmd.has_shmem_enabled or
         domain_tag.len > 0;
 
     const RealParticipantBackend = struct {
@@ -700,6 +732,7 @@ fn createCandidateEntities(
                 if (self.cmd.announcement_period_ms > 0) cfg.participant.announcement_period_ms = self.cmd.announcement_period_ms;
                 if (self.cmd.has_initial_burst_extra_count) cfg.participant.initial_burst_extra_count = self.cmd.initial_burst_extra_count;
                 if (self.cmd.initial_burst_period_ms > 0) cfg.participant.initial_burst_period_ms = self.cmd.initial_burst_period_ms;
+                if (self.cmd.has_shmem_enabled) cfg.transport.shmem.enabled = self.cmd.shmem_enabled;
 
                 break :blk self.zdpf.create_participant_ex(self.domain_id, .{}, null, 0, cfg);
             } else self.dpf.create_participant(self.domain_id, .{}, null, 0);
@@ -708,7 +741,14 @@ fn createCandidateEntities(
         }
 
         pub fn postCreateParticipant(self: *@This(), pi: usize, dp: DDS.DomainParticipant) !void {
-            if (self.cmd.use_workload_type) {
+            if (self.cmd.use_keyed_workload_type) {
+                if (!probe_gen.zzest.KeyedWorkloadSampleTypeSupport.register(dp, common.fixture.KEYED_WORKLOAD_TYPE_NAME, self.alloc)) {
+                    return error.RegisterTypeSupportFailed;
+                }
+                const topic = dp.create_topic(self.topic_name, common.fixture.KEYED_WORKLOAD_TYPE_NAME, .{}, null, 0);
+                if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
+                self.topics[pi] = topic;
+            } else if (self.cmd.use_workload_type) {
                 if (!probe_gen.zzest.WorkloadSampleTypeSupport.register(dp, common.fixture.WORKLOAD_TYPE_NAME, self.alloc)) {
                     return error.RegisterTypeSupportFailed;
                 }
@@ -762,15 +802,23 @@ fn createCandidateEntities(
     try initParticipantSlots(RealParticipantBackend, &dp_backend, participants, &created_dps);
 
     // Configure endpoint QoS through zzdds Layer 1 qos_profiles.
+    const inst_cap: i32 = @intCast(@min(@max(cmd.workload_instance_count, 1), 4096));
+    const per_inst_cap: i32 = @max(hist_depth * 2, 64);
+    const total_cap: i32 = @max(@max(per_inst_cap, inst_cap), @min(inst_cap *| hist_depth *| 2, 65536));
     const endpoint_qos = zzdds.qos_profiles.EndpointQos{
         .reliability = if (cmd.best_effort) .BEST_EFFORT_RELIABILITY_QOS else .RELIABLE_RELIABILITY_QOS,
         .durability = if (cmd.transient_local) .TRANSIENT_LOCAL_DURABILITY_QOS else .VOLATILE_DURABILITY_QOS,
         .history_kind = .KEEP_LAST_HISTORY_QOS,
         .history_depth = hist_depth,
-        .max_samples = @max(hist_depth * 2, 64),
-        .max_samples_per_instance = @max(hist_depth * 2, 64),
+        .max_samples = total_cap,
+        .max_instances = inst_cap,
+        .max_samples_per_instance = per_inst_cap,
     };
     try endpoint_qos.validate();
+
+    var part_zbuf: [272]u8 = undefined;
+    var part_ptrs: [16][*:0]const u8 = undefined;
+    const part_qos = populatePartitionQos(cmd.partitions.slice(), &part_zbuf, &part_ptrs);
 
     for (0..e_count) |ei| {
         const pi = ei % p_count;
@@ -796,10 +844,13 @@ fn createCandidateEntities(
         var probe_reader: ?probe_gen.zzest.ProbeDataReader = null;
         var wl_writer: ?probe_gen.zzest.WorkloadSampleDataWriter = null;
         var wl_reader: ?probe_gen.zzest.WorkloadSampleDataReader = null;
+        var keyed_wl_writer: ?probe_gen.zzest.KeyedWorkloadSampleDataWriter = null;
+        var keyed_wl_reader: ?probe_gen.zzest.KeyedWorkloadSampleDataReader = null;
 
         switch (role) {
             .writer => {
-                const pub_ = dp.create_publisher(.{}, null, 0);
+                const pub_qos: DDS.PublisherQos = .{ .partition = part_qos };
+                const pub_ = dp.create_publisher(pub_qos, null, 0);
                 if (pub_.ptr == zzdds.dcps.NIL_PTR) return error.CreatePublisherFailed;
                 const zpub = zzdds.asZzddsPublisher(pub_) orelse return error.PublisherExtensionUnavailable;
 
@@ -818,7 +869,9 @@ fn createCandidateEntities(
                 if (zdw.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetWriterGuidFailed;
                 cb_ctx.zdw = zdw;
                 cb_ctx.writer_ready.store(true, .release);
-                if (cmd.use_workload_type) {
+                if (cmd.use_keyed_workload_type) {
+                    keyed_wl_writer = probe_gen.zzest.KeyedWorkloadSampleDataWriter.init(dw, alloc);
+                } else if (cmd.use_workload_type) {
                     wl_writer = probe_gen.zzest.WorkloadSampleDataWriter.init(dw, alloc);
                 } else {
                     probe_writer = probe_gen.zzest.ProbeDataWriter.init(dw, alloc);
@@ -826,7 +879,8 @@ fn createCandidateEntities(
                 log.resolvePendingHandlesForEntity(eid, cb_ctx, CallbackCtx.lookupWriterPeer);
             },
             .reader => {
-                const sub = dp.create_subscriber(.{}, null, 0);
+                const sub_qos: DDS.SubscriberQos = .{ .partition = part_qos };
+                const sub = dp.create_subscriber(sub_qos, null, 0);
                 if (sub.ptr == zzdds.dcps.NIL_PTR) return error.CreateSubscriberFailed;
                 const zsub = zzdds.asZzddsSubscriber(sub) orelse return error.SubscriberExtensionUnavailable;
 
@@ -847,7 +901,9 @@ fn createCandidateEntities(
                 if (zdr.get_rtps_guid(&ep_guid) != DDS.RETCODE_OK) return error.GetReaderGuidFailed;
                 cb_ctx.zdr = zdr;
                 cb_ctx.reader_ready.store(true, .release);
-                if (cmd.use_workload_type) {
+                if (cmd.use_keyed_workload_type) {
+                    keyed_wl_reader = probe_gen.zzest.KeyedWorkloadSampleDataReader.init(dr, alloc);
+                } else if (cmd.use_workload_type) {
                     wl_reader = probe_gen.zzest.WorkloadSampleDataReader.init(dr, alloc);
                 } else {
                     probe_reader = probe_gen.zzest.ProbeDataReader.init(dr, alloc);
@@ -866,6 +922,8 @@ fn createCandidateEntities(
             .probe_reader = probe_reader,
             .wl_writer = wl_writer,
             .wl_reader = wl_reader,
+            .keyed_wl_writer = keyed_wl_writer,
+            .keyed_wl_reader = keyed_wl_reader,
         };
         created_eps += 1;
     }
@@ -878,6 +936,7 @@ fn createCandidateEntities(
         .endpoints = endpoints,
         .role = role,
         .use_workload_type = cmd.use_workload_type,
+        .use_keyed_workload_type = cmd.use_keyed_workload_type,
     };
 }
 
@@ -914,12 +973,16 @@ fn ensureReplyEndpoint(
     };
     try endpoint_qos.validate();
 
+    var part_zbuf: [272]u8 = undefined;
+    var part_ptrs: [16][*:0]const u8 = undefined;
+    const part_qos = populatePartitionQos(cmd.partitions.slice(), &part_zbuf, &part_ptrs);
+
     switch (active.role) {
         .writer => {
             if (active.reply_reader != null) return;
             const topic = dp.create_topic(reply_name, common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
             if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyTopicFailed;
-            const sub = dp.create_subscriber(.{}, null, 0);
+            const sub = dp.create_subscriber(.{ .partition = part_qos }, null, 0);
             if (sub.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplySubscriberFailed;
             var dr_qos: DDS.DataReaderQos = .{};
             endpoint_qos.apply(&dr_qos);
@@ -935,7 +998,7 @@ fn ensureReplyEndpoint(
             if (active.reply_writer != null) return;
             const topic = dp.create_topic(reply_name, common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
             if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyTopicFailed;
-            const pub_ = dp.create_publisher(.{}, null, 0);
+            const pub_ = dp.create_publisher(.{ .partition = part_qos }, null, 0);
             if (pub_.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyPublisherFailed;
             var dw_qos = zzdds.qos_profiles.defaultDataWriterQos();
             endpoint_qos.apply(&dw_qos);
@@ -962,10 +1025,16 @@ fn executeWorkloadState(
     switch (cmd.workload_kind) {
         workload.WORKLOAD_THROUGHPUT => switch (active.role) {
             .writer => {
+                if (ep.keyed_wl_writer) |*kw| {
+                    return workload.runKeyedThroughputWriter(io, alloc, kw, process_id, cmd, deadline_ns);
+                }
                 const w = &(ep.wl_writer orelse return error.MissingWorkloadWriter);
                 return workload.runThroughputWriter(io, alloc, w, process_id, cmd, deadline_ns);
             },
             .reader => {
+                if (ep.keyed_wl_reader) |*kr| {
+                    return workload.runKeyedThroughputReader(io, alloc, kr, cmd, deadline_ns);
+                }
                 const r = &(ep.wl_reader orelse return error.MissingWorkloadReader);
                 return workload.runThroughputReader(io, alloc, r, cmd, deadline_ns);
             },
@@ -987,6 +1056,9 @@ fn executeWorkloadState(
         },
         workload.WORKLOAD_TL_PREPOPULATE => switch (active.role) {
             .writer => {
+                if (ep.keyed_wl_writer) |*kw| {
+                    return workload.runKeyedTransientLocalPrepopulate(io, alloc, kw, process_id, cmd, deadline_ns);
+                }
                 const w = &(ep.wl_writer orelse return error.MissingWorkloadWriter);
                 return workload.runTransientLocalPrepopulate(io, alloc, w, process_id, cmd, deadline_ns);
             },
@@ -1011,6 +1083,9 @@ fn executeWorkloadState(
                 },
             },
             .reader => {
+                if (ep.keyed_wl_reader) |*kr| {
+                    return workload.runKeyedTransientLocalCatchupReader(io, alloc, kr, apply_start_ns, cmd, deadline_ns);
+                }
                 const r = &(ep.wl_reader orelse return error.MissingWorkloadReader);
                 return workload.runTransientLocalCatchupReader(io, alloc, r, apply_start_ns, cmd, deadline_ns);
             },
@@ -1045,6 +1120,16 @@ fn executeProbeExchange(
                 if (ep.probe_writer) |*pw| {
                     pw.write(.{ .seq = 1 }, DDS.HANDLE_NIL) catch continue;
                     sent += 1;
+                } else if (ep.keyed_wl_writer) |*kw| {
+                    kw.write(.{
+                        .instance_id = 1,
+                        .seq = 1,
+                        .sender_id = 0,
+                        .send_ns = 0,
+                        .payload_crc = std.hash.Crc32.hash(&.{}),
+                        .payload = .{},
+                    }, DDS.HANDLE_NIL) catch continue;
+                    sent += 1;
                 } else if (ep.wl_writer) |*ww| {
                     ww.write(.{
                         .seq = 1,
@@ -1071,6 +1156,15 @@ fn executeProbeExchange(
                         while (common.clock.monotonicNs(io) < deadline) {
                             const got = pr.take_next_sample(&sample, &info) catch break;
                             if (!got) break;
+                            if (info.valid_data) received += 1;
+                        }
+                    } else if (ep.keyed_wl_reader) |*kr| {
+                        var sample: probe_gen.zzest.KeyedWorkloadSample = .{};
+                        var info: DDS.SampleInfo = undefined;
+                        while (common.clock.monotonicNs(io) < deadline) {
+                            const got = kr.take_next_sample(&sample, &info) catch break;
+                            if (!got) break;
+                            defer sample.deinit(active.alloc);
                             if (info.valid_data) received += 1;
                         }
                     } else if (ep.wl_reader) |*wr| {

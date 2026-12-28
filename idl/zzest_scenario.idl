@@ -72,6 +72,7 @@ struct WorkloadDef {
     @optional unsigned long sample_count;
     @optional string reply_topic;
     @optional SequenceTrackingMode sequence_tracking;
+    @optional unsigned long instance_count;
 };
 
 struct ServiceDef {

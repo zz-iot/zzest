@@ -1,0 +1,62 @@
+# Partition-scoped broker discovery scenario: verifies that
+# `BROKER_VIEW_TOPIC_PARTITION_CANDIDATES` matches `alpha_writers` (["alpha"])
+# with `alpha_readers` (["a*"]) while isolating `beta_readers` (["beta"]).
+schema_version = 1
+name = "discovery-broker-partitions"
+resource_files = ["m9-resources.toml"]
+state_order = ["establish", "steady"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."M9::Bench"]
+allocation = "reserved_per_run"
+
+[services.broker-main]
+kind = "zzdds_broker"
+node = "broker_node"
+listen = "tcp://127.0.0.1:7525"
+domain_binding = "M9::Bench"
+max_clients = 64
+
+[roles.alpha_writers]
+application_ref = "M9::BrokerPartAlphaWriter"
+count = 1
+node = "broker_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.alpha_readers]
+application_ref = "M9::BrokerPartAlphaWildReader"
+count = 1
+node = "client_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.beta_readers]
+application_ref = "M9::BrokerPartBetaReader"
+count = 1
+node = "client_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "all_expected_matches", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish]
+members = ["alpha_writers", "alpha_readers", "beta_readers"]
+entry = [{ operation = "create_and_enable", roles = ["alpha_writers", "alpha_readers", "beta_readers"] }]
+completion = "expected_graph_ready"
+timeout = "20s"
+measure_entry = true
+
+[states.steady]
+members = ["alpha_writers", "alpha_readers", "beta_readers"]
+completion = "duration"
+duration = "500ms"
+timeout = "5s"
