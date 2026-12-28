@@ -44,8 +44,9 @@ pub fn initPayloadBuffer(buf: []u8, sender_id: u32) void {
     }
 }
 
-/// Verifies length (when `expected_bytes > 0`) and CRC-32 of a received sample.
-pub fn verifyPayload(sample: *const probe_gen.zzest.WorkloadSample, expected_bytes: u32) bool {
+/// Verifies length (when `expected_bytes > 0`) and CRC-32 of a received sample
+/// (works for both `WorkloadSample` and `KeyedWorkloadSample`).
+pub fn verifyPayload(sample: anytype, expected_bytes: u32) bool {
     const len = sample.payload._length;
     if (expected_bytes > 0 and len != expected_bytes) return false;
     if (len == 0) return sample.payload_crc == std.hash.Crc32.hash(&.{});
@@ -54,14 +55,14 @@ pub fn verifyPayload(sample: *const probe_gen.zzest.WorkloadSample, expected_byt
     return std.hash.Crc32.hash(slice) == sample.payload_crc;
 }
 
-/// Tracks per-sender sequence numbers in either:
-/// - `.exact` (default): per-sender `DynamicBitSetUnmanaged` for exact deduplication
-///   at any reordering depth (bounded at `MAX_EXACT_BITS` per sender).
+/// Tracks per-`(sender_id, instance_id)` sequence numbers in either:
+/// - `.exact` (default): per-stream `DynamicBitSetUnmanaged` for exact deduplication
+///   at any reordering depth (bounded at `MAX_EXACT_BITS` per stream).
 /// - `.window64`: zero-allocation 64-entry sliding window for raw hot-path runs;
 ///   conservatively treats arrivals >63 behind `last_seq` as non-unique duplicates
 ///   so trailing loss is never undercounted.
 pub const SenderTracker = struct {
-    const MAX_SENDERS: usize = 64;
+    const MAX_SENDERS: usize = 256;
     const MAX_EXACT_BITS: usize = 16_000_000;
 
     pub const Mode = enum(u8) {
@@ -74,7 +75,7 @@ pub const SenderTracker = struct {
     };
 
     const Entry = struct {
-        sender_id: u32 = 0,
+        stream_key: u64 = 0,
         last_seq: u64 = 0,
         seen_mask: u64 = 0,
         seen_bits: std.DynamicBitSetUnmanaged = .{},
@@ -124,12 +125,17 @@ pub const SenderTracker = struct {
     }
 
     pub fn observe(self: *SenderTracker, alloc: std.mem.Allocator, sender_id: u32, seq: u64) void {
+        self.observeStream(alloc, sender_id, 0, seq);
+    }
+
+    pub fn observeStream(self: *SenderTracker, alloc: std.mem.Allocator, sender_id: u32, instance_id: u32, seq: u64) void {
         self.samples_received += 1;
         if (seq == 0) return;
 
+        const stream_key: u64 = (@as(u64, sender_id) << 32) | @as(u64, instance_id);
         var slot: ?*Entry = null;
         for (&self.entries) |*e| {
-            if (e.active and e.sender_id == sender_id) {
+            if (e.active and e.stream_key == stream_key) {
                 slot = e;
                 break;
             }
@@ -138,7 +144,7 @@ pub const SenderTracker = struct {
             for (&self.entries) |*e| {
                 if (!e.active) {
                     e.* = .{
-                        .sender_id = sender_id,
+                        .stream_key = stream_key,
                         .last_seq = seq,
                         .seen_mask = 1,
                         .active = true,
@@ -243,14 +249,56 @@ pub const RunOutcome = struct {
     result: ipc.WorkloadStateResult,
 };
 
-pub fn runThroughputWriter(
+fn makeSample(
+    comptime SampleT: type,
+    instance_id: u32,
+    seq: u64,
+    sender_id: u32,
+    send_ns: u64,
+    crc: u32,
+    payload_buf: []u8,
+) SampleT {
+    const payload: @FieldType(SampleT, "payload") = .{
+        ._maximum = @as(u32, @intCast(payload_buf.len)),
+        ._length = @as(u32, @intCast(payload_buf.len)),
+        ._buffer = if (payload_buf.len > 0) payload_buf.ptr else null,
+        ._release = false,
+    };
+    if (SampleT == probe_gen.zzest.KeyedWorkloadSample) {
+        return .{
+            .instance_id = instance_id,
+            .seq = seq,
+            .sender_id = sender_id,
+            .send_ns = send_ns,
+            .payload_crc = crc,
+            .payload = payload,
+        };
+    }
+    return .{
+        .seq = seq,
+        .sender_id = sender_id,
+        .send_ns = send_ns,
+        .payload_crc = crc,
+        .payload = payload,
+    };
+}
+
+fn runThroughputWriterTyped(
+    comptime SampleT: type,
+    comptime WriterT: type,
     io: std.Io,
     alloc: std.mem.Allocator,
-    writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    writer: *WriterT,
     process_id: u32,
     cmd: ipc.Command,
     deadline_ns: u64,
 ) !RunOutcome {
+    const is_keyed = (SampleT == probe_gen.zzest.KeyedWorkloadSample);
+    const inst_count: u32 = if (is_keyed) @max(cmd.workload_instance_count, 1) else 1;
+    const inst_seqs = try alloc.alloc(u64, inst_count);
+    defer alloc.free(inst_seqs);
+    @memset(inst_seqs, 0);
+
     const payload_len: usize = cmd.workload_payload_bytes;
     const payload_buf = try alloc.alloc(u8, payload_len);
     defer alloc.free(payload_buf);
@@ -271,7 +319,6 @@ pub fn runThroughputWriter(
     else
         0;
 
-    var seq: u64 = 0;
     var samples_sent: u64 = 0;
     var bytes_sent: u64 = 0;
     var next_send_ns = start_ns;
@@ -287,27 +334,18 @@ pub fn runThroughputWriter(
             continue;
         }
 
-        const next_seq = seq + 1;
-        const crc = stampPayload(payload_buf, process_id, next_seq);
+        const inst_idx: usize = @intCast(samples_sent % inst_count);
+        const inst_id: u32 = if (is_keyed) @intCast(inst_idx + 1) else 0;
+        const next_seq = inst_seqs[inst_idx] + 1;
+        const crc = stampPayload(payload_buf, process_id ^ inst_id, next_seq);
         const send_ns = common.clock.monotonicNs(io);
-        const sample = probe_gen.zzest.WorkloadSample{
-            .seq = next_seq,
-            .sender_id = process_id,
-            .send_ns = send_ns,
-            .payload_crc = crc,
-            .payload = .{
-                ._maximum = @intCast(payload_buf.len),
-                ._length = @intCast(payload_buf.len),
-                ._buffer = if (payload_buf.len > 0) payload_buf.ptr else null,
-                ._release = false,
-            },
-        };
+        const sample = makeSample(SampleT, inst_id, next_seq, process_id, send_ns, crc, payload_buf);
         writer.write(sample, DDS.HANDLE_NIL) catch {
             // Brief backoff on transient send backpressure / queue full without advancing seq.
             common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
             continue;
         };
-        seq = next_seq;
+        inst_seqs[inst_idx] = next_seq;
         samples_sent += 1;
         bytes_sent += payload_len;
         if (period_ns > 0) {
@@ -335,13 +373,56 @@ pub fn runThroughputWriter(
     };
 }
 
-pub fn runThroughputReader(
+pub fn runThroughputWriter(
     io: std.Io,
     alloc: std.mem.Allocator,
-    reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    process_id: u32,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !RunOutcome {
+    return runThroughputWriterTyped(
+        probe_gen.zzest.WorkloadSample,
+        probe_gen.zzest.WorkloadSampleDataWriter,
+        io,
+        alloc,
+        writer,
+        process_id,
+        cmd,
+        deadline_ns,
+    );
+}
+
+pub fn runKeyedThroughputWriter(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    writer: *probe_gen.zzest.KeyedWorkloadSampleDataWriter,
+    process_id: u32,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !RunOutcome {
+    return runThroughputWriterTyped(
+        probe_gen.zzest.KeyedWorkloadSample,
+        probe_gen.zzest.KeyedWorkloadSampleDataWriter,
+        io,
+        alloc,
+        writer,
+        process_id,
+        cmd,
+        deadline_ns,
+    );
+}
+
+fn runThroughputReaderTyped(
+    comptime SampleT: type,
+    comptime ReaderT: type,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *ReaderT,
     cmd: ipc.Command,
     deadline_ns: u64,
 ) RunOutcome {
+    const is_keyed = (SampleT == probe_gen.zzest.KeyedWorkloadSample);
     const start_ns = common.clock.monotonicNs(io);
     const dur_ns: u64 = if (cmd.workload_duration_ms > 0)
         @as(u64, cmd.workload_duration_ms) * std.time.ns_per_ms
@@ -366,14 +447,15 @@ pub fn runThroughputReader(
     while (true) {
         var got_any = false;
         while (common.clock.monotonicNs(io) < stop_ns) {
-            var sample: probe_gen.zzest.WorkloadSample = .{};
+            var sample: SampleT = .{};
             var info: DDS.SampleInfo = undefined;
             const got = reader.take_next_sample(&sample, &info) catch break;
             if (!got) break;
             defer sample.deinit(alloc);
             if (!info.valid_data) continue;
             got_any = true;
-            tracker.observe(alloc, sample.sender_id, sample.seq);
+            const inst_id: u32 = if (is_keyed) sample.instance_id else 0;
+            tracker.observeStream(alloc, sample.sender_id, inst_id, sample.seq);
             bytes_received += sample.payload._length;
             if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
                 payload_corrupt += 1;
@@ -408,6 +490,42 @@ pub fn runThroughputReader(
             .seq_tracking_overflow = tracker.exact_overflow,
         },
     };
+}
+
+pub fn runThroughputReader(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) RunOutcome {
+    return runThroughputReaderTyped(
+        probe_gen.zzest.WorkloadSample,
+        probe_gen.zzest.WorkloadSampleDataReader,
+        io,
+        alloc,
+        reader,
+        cmd,
+        deadline_ns,
+    );
+}
+
+pub fn runKeyedThroughputReader(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *probe_gen.zzest.KeyedWorkloadSampleDataReader,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) RunOutcome {
+    return runThroughputReaderTyped(
+        probe_gen.zzest.KeyedWorkloadSample,
+        probe_gen.zzest.KeyedWorkloadSampleDataReader,
+        io,
+        alloc,
+        reader,
+        cmd,
+        deadline_ns,
+    );
 }
 
 pub fn runRttPing(
@@ -625,14 +743,22 @@ pub fn runRttEcho(
     };
 }
 
-pub fn runTransientLocalPrepopulate(
+fn runTransientLocalPrepopulateTyped(
+    comptime SampleT: type,
+    comptime WriterT: type,
     io: std.Io,
     alloc: std.mem.Allocator,
-    writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    writer: *WriterT,
     process_id: u32,
     cmd: ipc.Command,
     deadline_ns: u64,
 ) !RunOutcome {
+    const is_keyed = (SampleT == probe_gen.zzest.KeyedWorkloadSample);
+    const inst_count: u32 = if (is_keyed) @max(cmd.workload_instance_count, 1) else 1;
+    const inst_seqs = try alloc.alloc(u64, inst_count);
+    defer alloc.free(inst_seqs);
+    @memset(inst_seqs, 0);
+
     const payload_len: usize = cmd.workload_payload_bytes;
     const payload_buf = try alloc.alloc(u8, payload_len);
     defer alloc.free(payload_buf);
@@ -645,24 +771,16 @@ pub fn runTransientLocalPrepopulate(
 
     while (samples_sent < target) {
         if (common.clock.monotonicNs(io) >= deadline_ns) break;
-        const seq = samples_sent + 1;
-        const crc = stampPayload(payload_buf, process_id, seq);
-        const sample = probe_gen.zzest.WorkloadSample{
-            .seq = seq,
-            .sender_id = process_id,
-            .send_ns = common.clock.monotonicNs(io),
-            .payload_crc = crc,
-            .payload = .{
-                ._maximum = @intCast(payload_buf.len),
-                ._length = @intCast(payload_buf.len),
-                ._buffer = if (payload_buf.len > 0) payload_buf.ptr else null,
-                ._release = false,
-            },
-        };
+        const inst_idx: usize = @intCast(samples_sent % inst_count);
+        const inst_id: u32 = if (is_keyed) @intCast(inst_idx + 1) else 0;
+        const next_seq = inst_seqs[inst_idx] + 1;
+        const crc = stampPayload(payload_buf, process_id ^ inst_id, next_seq);
+        const sample = makeSample(SampleT, inst_id, next_seq, process_id, common.clock.monotonicNs(io), crc, payload_buf);
         writer.write(sample, DDS.HANDLE_NIL) catch {
             common.clock.sleepNs(io, 1 * std.time.ns_per_ms);
             continue;
         };
+        inst_seqs[inst_idx] = next_seq;
         samples_sent += 1;
         bytes_sent += payload_len;
     }
@@ -682,14 +800,57 @@ pub fn runTransientLocalPrepopulate(
     };
 }
 
-pub fn runTransientLocalCatchupReader(
+pub fn runTransientLocalPrepopulate(
     io: std.Io,
     alloc: std.mem.Allocator,
-    reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    writer: *probe_gen.zzest.WorkloadSampleDataWriter,
+    process_id: u32,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !RunOutcome {
+    return runTransientLocalPrepopulateTyped(
+        probe_gen.zzest.WorkloadSample,
+        probe_gen.zzest.WorkloadSampleDataWriter,
+        io,
+        alloc,
+        writer,
+        process_id,
+        cmd,
+        deadline_ns,
+    );
+}
+
+pub fn runKeyedTransientLocalPrepopulate(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    writer: *probe_gen.zzest.KeyedWorkloadSampleDataWriter,
+    process_id: u32,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) !RunOutcome {
+    return runTransientLocalPrepopulateTyped(
+        probe_gen.zzest.KeyedWorkloadSample,
+        probe_gen.zzest.KeyedWorkloadSampleDataWriter,
+        io,
+        alloc,
+        writer,
+        process_id,
+        cmd,
+        deadline_ns,
+    );
+}
+
+fn runTransientLocalCatchupReaderTyped(
+    comptime SampleT: type,
+    comptime ReaderT: type,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *ReaderT,
     state_start_ns: u64,
     cmd: ipc.Command,
     deadline_ns: u64,
 ) RunOutcome {
+    const is_keyed = (SampleT == probe_gen.zzest.KeyedWorkloadSample);
     const expected_total: u64 = @as(u64, cmd.workload_sample_count) * @as(u64, @max(cmd.expected_peers, 1));
 
     var tracker = SenderTracker.init(SenderTracker.Mode.fromByte(cmd.workload_sequence_tracking));
@@ -704,7 +865,7 @@ pub fn runTransientLocalCatchupReader(
     while (true) {
         var got_any = false;
         while (common.clock.monotonicNs(io) < deadline_ns) {
-            var sample: probe_gen.zzest.WorkloadSample = .{};
+            var sample: SampleT = .{};
             var info: DDS.SampleInfo = undefined;
             const got = reader.take_next_sample(&sample, &info) catch break;
             if (!got) break;
@@ -716,7 +877,8 @@ pub fn runTransientLocalCatchupReader(
                 has_first = true;
                 first_ns = now_ns -| state_start_ns;
             }
-            tracker.observe(alloc, sample.sender_id, sample.seq);
+            const inst_id: u32 = if (is_keyed) sample.instance_id else 0;
+            tracker.observeStream(alloc, sample.sender_id, inst_id, sample.seq);
             bytes_received += sample.payload._length;
             if (!verifyPayload(&sample, cmd.workload_payload_bytes)) {
                 payload_corrupt += 1;
@@ -754,6 +916,46 @@ pub fn runTransientLocalCatchupReader(
             .catchup_complete_ns = complete_ns,
         },
     };
+}
+
+pub fn runTransientLocalCatchupReader(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *probe_gen.zzest.WorkloadSampleDataReader,
+    state_start_ns: u64,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) RunOutcome {
+    return runTransientLocalCatchupReaderTyped(
+        probe_gen.zzest.WorkloadSample,
+        probe_gen.zzest.WorkloadSampleDataReader,
+        io,
+        alloc,
+        reader,
+        state_start_ns,
+        cmd,
+        deadline_ns,
+    );
+}
+
+pub fn runKeyedTransientLocalCatchupReader(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reader: *probe_gen.zzest.KeyedWorkloadSampleDataReader,
+    state_start_ns: u64,
+    cmd: ipc.Command,
+    deadline_ns: u64,
+) RunOutcome {
+    return runTransientLocalCatchupReaderTyped(
+        probe_gen.zzest.KeyedWorkloadSample,
+        probe_gen.zzest.KeyedWorkloadSampleDataReader,
+        io,
+        alloc,
+        reader,
+        state_start_ns,
+        cmd,
+        deadline_ns,
+    );
 }
 
 test "workload: stampPayload and verifyPayload for DATA and DATA_FRAG sizes" {
@@ -908,7 +1110,8 @@ test "workload: in-process loopback DDS throughput, rtt_echo, and transient_loca
         .durability = .TRANSIENT_LOCAL_DURABILITY_QOS,
         .history_kind = .KEEP_LAST_HISTORY_QOS,
         .history_depth = 32,
-        .max_samples = 64,
+        .max_samples = 128,
+        .max_instances = 8,
         .max_samples_per_instance = 64,
     };
     var dw_qos = zzdds.qos_profiles.defaultDataWriterQos();
@@ -995,4 +1198,70 @@ test "workload: in-process loopback DDS throughput, rtt_echo, and transient_loca
     try std.testing.expectEqual(@as(u64, 4), cu_out.result.samples_received);
     try std.testing.expect(cu_out.result.has_catchup_first);
     try std.testing.expect(cu_out.result.has_catchup_complete);
+
+    // 4. Keyed multi-instance throughput and TRANSIENT_LOCAL catch-up (M9).
+    try std.testing.expect(probe_gen.zzest.KeyedWorkloadSampleTypeSupport.register(dp_w, common.fixture.KEYED_WORKLOAD_TYPE_NAME, alloc));
+    try std.testing.expect(probe_gen.zzest.KeyedWorkloadSampleTypeSupport.register(dp_r, common.fixture.KEYED_WORKLOAD_TYPE_NAME, alloc));
+
+    const t_kw = dp_w.create_topic("WlKeyed", common.fixture.KEYED_WORKLOAD_TYPE_NAME, .{}, null, 0);
+    _ = dp_r.create_topic("WlKeyed", common.fixture.KEYED_WORKLOAD_TYPE_NAME, .{}, null, 0);
+    var kdw = probe_gen.zzest.KeyedWorkloadSampleDataWriter.init(pub_w.create_datawriter(t_kw, dw_qos, null, 0), alloc);
+    var kdr = probe_gen.zzest.KeyedWorkloadSampleDataReader.init(sub_r.create_datareader(dp_r.lookup_topicdescription("WlKeyed"), dr_qos, null, 0), alloc);
+
+    common.clock.sleepNs(io, 200 * std.time.ns_per_ms);
+    var kcmd = ipc.Command{
+        .expected_peers = 1,
+        .workload_kind = WORKLOAD_THROUGHPUT,
+        .workload_payload_bytes = 128,
+        .workload_rate_hz = 200,
+        .workload_sample_count = 16,
+        .workload_duration_ms = 0,
+        .use_keyed_workload_type = true,
+        .workload_instance_count = 4,
+    };
+    const ktp_w = try runKeyedThroughputWriter(io, alloc, &kdw, 3, kcmd, deadline);
+    try std.testing.expect(ktp_w.ok);
+    try std.testing.expectEqual(@as(u64, 16), ktp_w.result.samples_sent);
+    const ktp_r = runKeyedThroughputReader(io, alloc, &kdr, kcmd, deadline);
+    try std.testing.expect(ktp_r.ok);
+    try std.testing.expectEqual(@as(u64, 16), ktp_r.result.samples_received);
+    try std.testing.expectEqual(@as(u64, 0), ktp_r.result.samples_lost);
+    try std.testing.expectEqual(@as(u64, 0), ktp_r.result.payload_corrupt);
+
+    // Keyed TRANSIENT_LOCAL prepopulate + catchup across 4 instances.
+    const t_kcu_w = dp_w.create_topic("WlKeyedCatchup", common.fixture.KEYED_WORKLOAD_TYPE_NAME, .{}, null, 0);
+    var kcu_dw = probe_gen.zzest.KeyedWorkloadSampleDataWriter.init(pub_w.create_datawriter(t_kcu_w, dw_qos, null, 0), alloc);
+    kcmd.workload_kind = WORKLOAD_TL_PREPOPULATE;
+    kcmd.workload_sample_count = 8;
+    const kpre_out = try runKeyedTransientLocalPrepopulate(io, alloc, &kcu_dw, 4, kcmd, deadline);
+    try std.testing.expect(kpre_out.ok);
+    try std.testing.expectEqual(@as(u64, 8), kpre_out.result.samples_sent);
+
+    _ = dp_r.create_topic("WlKeyedCatchup", common.fixture.KEYED_WORKLOAD_TYPE_NAME, .{}, null, 0);
+    const kcu_start = common.clock.monotonicNs(io);
+    var kcu_dr = probe_gen.zzest.KeyedWorkloadSampleDataReader.init(sub_r.create_datareader(dp_r.lookup_topicdescription("WlKeyedCatchup"), dr_qos, null, 0), alloc);
+    kcmd.workload_kind = WORKLOAD_TL_CATCHUP;
+    const kcu_out = runKeyedTransientLocalCatchupReader(io, alloc, &kcu_dr, kcu_start, kcmd, deadline);
+    try std.testing.expect(kcu_out.ok);
+    try std.testing.expectEqual(@as(u64, 8), kcu_out.result.samples_received);
+    try std.testing.expectEqual(@as(u64, 0), kcu_out.result.samples_lost);
+}
+
+test "workload: SenderTracker tracks distinct (sender_id, instance_id) streams independently" {
+    const alloc = std.testing.allocator;
+    var tracker = SenderTracker.init(.exact);
+    defer tracker.deinit(alloc);
+
+    // Same sender_id=1 publishing seq 1..3 on instance 1 and instance 2 independently.
+    tracker.observeStream(alloc, 1, 1, 1);
+    tracker.observeStream(alloc, 1, 2, 1);
+    tracker.observeStream(alloc, 1, 1, 2);
+    tracker.observeStream(alloc, 1, 2, 3); // gap at seq 2 on instance 2 -> lost=1
+    try std.testing.expectEqual(@as(u64, 4), tracker.samples_received);
+    try std.testing.expectEqual(@as(u64, 1), tracker.samples_lost);
+    try std.testing.expectEqual(@as(u64, 0), tracker.samples_duplicate);
+
+    tracker.observeStream(alloc, 1, 2, 2); // fills gap on instance 2 -> lost=0, ooo=1
+    try std.testing.expectEqual(@as(u64, 0), tracker.samples_lost);
+    try std.testing.expectEqual(@as(u64, 1), tracker.samples_out_of_order);
 }

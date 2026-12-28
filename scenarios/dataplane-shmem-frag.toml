@@ -1,0 +1,53 @@
+# Same-host shared-memory transport throughput scenario with 64 KiB fragmented
+# payloads (`participant.shmem_enabled = true`).
+schema_version = 1
+name = "dataplane-shmem-frag"
+resource_files = ["m9-resources.toml"]
+state_order = ["establish", "stream_shmem_frag"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."M9::Bench"]
+allocation = "reserved_per_run"
+
+[roles.writers]
+application_ref = "M9::ShmemWriter"
+count = 1
+node = "host_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.readers]
+application_ref = "M9::ShmemReader"
+count = 1
+node = "host_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish]
+members = ["writers", "readers"]
+entry = [{ operation = "create_and_enable", roles = ["writers", "readers"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true
+
+[states.stream_shmem_frag]
+members = ["writers", "readers"]
+entry = []
+completion = "duration"
+duration = "2s"
+timeout = "20s"
+
+[states.stream_shmem_frag.workload]
+kind = "throughput"
+payload_bytes = 65536
+rate_hz = 50

@@ -13,4 +13,14 @@ module zzest {
         unsigned long      payload_crc;
         sequence<octet>    payload;
     };
+
+    @final
+    struct KeyedWorkloadSample {
+        @key unsigned long instance_id;
+        unsigned long long seq;
+        unsigned long      sender_id;
+        unsigned long long send_ns;
+        unsigned long      payload_crc;
+        sequence<octet>    payload;
+    };
 };

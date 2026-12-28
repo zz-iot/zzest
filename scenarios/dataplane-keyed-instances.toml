@@ -1,0 +1,54 @@
+# Keyed multi-instance throughput scenario using `zzest::KeyedWorkloadSample`
+# with 8 distinct key instances round-robined per writer.
+schema_version = 1
+name = "dataplane-keyed-instances"
+resource_files = ["m9-resources.toml"]
+state_order = ["establish", "stream_keyed"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."M9::Bench"]
+allocation = "reserved_per_run"
+
+[roles.writers]
+application_ref = "M9::KeyedWriter"
+count = 1
+node = "writers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.readers]
+application_ref = "M9::KeyedReader"
+count = 1
+node = "readers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish]
+members = ["writers", "readers"]
+entry = [{ operation = "create_and_enable", roles = ["writers", "readers"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true
+
+[states.stream_keyed]
+members = ["writers", "readers"]
+entry = []
+completion = "duration"
+duration = "2s"
+timeout = "20s"
+
+[states.stream_keyed.workload]
+kind = "throughput"
+payload_bytes = 1024
+rate_hz = 200
+instance_count = 8
