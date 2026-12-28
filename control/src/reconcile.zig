@@ -161,7 +161,27 @@ pub fn reconcileRun(
         }
     }
 
-    const total_workers_expected = plan.processes.len;
+    // Identify roles that are intentionally terminated via `kill_worker` (M8)
+    // and the epoch in which they are killed. Killed workers do not run
+    // CMD_FINALIZE and are excluded from missing-report failures.
+    const role_killed_epoch = try a.alloc(u64, plan.roles.len);
+    @memset(role_killed_epoch, 0);
+    for (plan.states, 0..) |st, si| {
+        const ep: u64 = @intCast(si + 1);
+        for (st.entry_ops) |op| {
+            if (op.operation == .kill_worker) {
+                for (op.role_indices) |ri| {
+                    if (ri < role_killed_epoch.len) role_killed_epoch[ri] = ep;
+                }
+            }
+        }
+    }
+
+    var total_workers_expected: usize = 0;
+    for (plan.processes) |pp| {
+        if (pp.role_index < role_killed_epoch.len and role_killed_epoch[pp.role_index] > 0) continue;
+        total_workers_expected += 1;
+    }
     const total_workers_reported = workers_by_pid.count();
     var execution_ok = (total_workers_reported == total_workers_expected);
     var incumbent_guid_violations: u64 = 0;
@@ -173,6 +193,10 @@ pub fn reconcileRun(
     var all_events: std.ArrayList(IndexedEvent) = .empty;
 
     for (plan.processes) |pp| {
+        if (pp.role_index < role_killed_epoch.len and role_killed_epoch[pp.role_index] > 0) {
+            // Intentionally killed worker should not have reported.
+            continue;
+        }
         const wa = workers_by_pid.get(pp.process_id) orelse {
             execution_ok = false;
             continue;
@@ -270,22 +294,46 @@ pub fn reconcileRun(
     var any_regression = false;
     var any_deficit = false;
 
+    const killed_peer_guids = try a.alloc(std.AutoHashMapUnmanaged([16]u8, void), entities.items.len);
+    for (killed_peer_guids) |*m| m.* = .empty;
+
     for (plan.states, 0..) |st, si| {
         const epoch: u64 = @intCast(si + 1);
 
-        // Build expected peer map for each entity in this state from st.edges.
+        // Build expected peer map for each surviving entity in this state from st.edges,
+        // and count expected peers belonging to roles that will be killed in a later state.
         var expected_peers = try a.alloc(std.AutoHashMapUnmanaged([16]u8, bool), entities.items.len);
         for (expected_peers) |*m| m.* = .empty;
+        const killed_expected_peers = try a.alloc(u64, entities.items.len);
+        @memset(killed_expected_peers, 0);
 
         for (st.edges) |edge| {
-            for (entities.items, 0..) |we, wi| {
-                if (we.role != .writer or we.role_index != edge.writer_role_index) continue;
-                if (!std.mem.eql(u8, we.topic_name, edge.topic_name)) continue;
+            const w_killed = edge.writer_role_index < role_killed_epoch.len and role_killed_epoch[edge.writer_role_index] > 0;
+            const r_killed = edge.reader_role_index < role_killed_epoch.len and role_killed_epoch[edge.reader_role_index] > 0;
+            if (!w_killed and !r_killed) {
+                for (entities.items, 0..) |we, wi| {
+                    if (we.role != .writer or we.role_index != edge.writer_role_index) continue;
+                    if (!std.mem.eql(u8, we.topic_name, edge.topic_name)) continue;
+                    for (entities.items, 0..) |re, ri| {
+                        if (re.role != .reader or re.role_index != edge.reader_role_index) continue;
+                        if (!std.mem.eql(u8, re.topic_name, edge.topic_name)) continue;
+                        try expected_peers[wi].put(a, re.endpoint_guid, edge.reliable);
+                        try expected_peers[ri].put(a, we.endpoint_guid, edge.reliable);
+                    }
+                }
+            } else if (!w_killed and r_killed) {
+                const r_count = plan.roles[edge.reader_role_index].count;
+                for (entities.items, 0..) |we, wi| {
+                    if (we.role != .writer or we.role_index != edge.writer_role_index) continue;
+                    if (!std.mem.eql(u8, we.topic_name, edge.topic_name)) continue;
+                    killed_expected_peers[wi] +|= @as(u64, r_count) * edge.pairs_per_instance_pair;
+                }
+            } else if (w_killed and !r_killed) {
+                const w_count = plan.roles[edge.writer_role_index].count;
                 for (entities.items, 0..) |re, ri| {
                     if (re.role != .reader or re.role_index != edge.reader_role_index) continue;
                     if (!std.mem.eql(u8, re.topic_name, edge.topic_name)) continue;
-                    try expected_peers[wi].put(a, re.endpoint_guid, edge.reliable);
-                    try expected_peers[ri].put(a, we.endpoint_guid, edge.reliable);
+                    killed_expected_peers[ri] +|= @as(u64, w_count) * edge.pairs_per_instance_pair;
                 }
             }
         }
@@ -307,6 +355,10 @@ pub fn reconcileRun(
 
         // Replay all in-state events belonging to this occurrence epoch, detecting
         // regressions on expected peers and transient foreign peers before END_STATE (A10).
+        // States that inject managed service faults (stop_service / restart_service)
+        // allow transient disconnect/reconnect churn so long as all expected pairs
+        // converge and are ready by END_STATE.
+        const allow_service_fault_churn = (st.service_ops.len > 0);
         var regressions: u64 = 0;
         var unknown_guid_events: u64 = 0;
         while (ev_cursor < all_events.items.len and
@@ -328,7 +380,11 @@ pub fn reconcileRun(
                     } else {
                         try ent.matched.put(a, ie.ev.peer_guid, {});
                         if (!expected_peers[ie.entity_idx].contains(ie.ev.peer_guid)) {
-                            try unexpected_seen[ie.entity_idx].put(a, ie.ev.peer_guid, {});
+                            if (killed_expected_peers[ie.entity_idx] > 0 and !seen_ep_guids.contains(ie.ev.peer_guid)) {
+                                try killed_peer_guids[ie.entity_idx].put(a, ie.ev.peer_guid, {});
+                            } else {
+                                try unexpected_seen[ie.entity_idx].put(a, ie.ev.peer_guid, {});
+                            }
                         }
                     }
                 },
@@ -336,11 +392,12 @@ pub fn reconcileRun(
                     if (ie.ev.peer_guid_known and !common.guid.isNil(ie.ev.peer_guid)) {
                         _ = ent.matched.remove(ie.ev.peer_guid);
                         _ = ent.ready.remove(ie.ev.peer_guid);
+                        _ = killed_peer_guids[ie.entity_idx].remove(ie.ev.peer_guid);
                         // Unmatching a peer that is EXPECTED to remain matched in this state is a regression (A10).
-                        if (expected_peers[ie.entity_idx].contains(ie.ev.peer_guid)) {
+                        if (!allow_service_fault_churn and expected_peers[ie.entity_idx].contains(ie.ev.peer_guid)) {
                             regressions += 1;
                         }
-                    } else if (st.completion == .expected_graph_ready) {
+                    } else if (!allow_service_fault_churn and st.completion == .expected_graph_ready) {
                         regressions += 1;
                     }
                 },
@@ -354,10 +411,12 @@ pub fn reconcileRun(
                 .EVT_RELIABLE_NOT_READY => {
                     if (ie.ev.peer_guid_known and !common.guid.isNil(ie.ev.peer_guid)) {
                         _ = ent.ready.remove(ie.ev.peer_guid);
-                        if (expected_peers[ie.entity_idx].get(ie.ev.peer_guid)) |is_rel| {
-                            if (is_rel) regressions += 1;
+                        if (!allow_service_fault_churn) {
+                            if (expected_peers[ie.entity_idx].get(ie.ev.peer_guid)) |is_rel| {
+                                if (is_rel) regressions += 1;
+                            }
                         }
-                    } else if (st.completion == .expected_graph_ready) {
+                    } else if (!allow_service_fault_churn and st.completion == .expected_graph_ready) {
                         regressions += 1;
                     }
                 },
@@ -372,26 +431,60 @@ pub fn reconcileRun(
         var missing_ready_pairs: u64 = 0;
 
         for (st.edges) |edge| {
-            for (entities.items) |we| {
-                if (we.role != .writer or we.role_index != edge.writer_role_index) continue;
-                if (!std.mem.eql(u8, we.topic_name, edge.topic_name)) continue;
-                for (entities.items) |re| {
-                    if (re.role != .reader or re.role_index != edge.reader_role_index) continue;
-                    if (!std.mem.eql(u8, re.topic_name, edge.topic_name)) continue;
-                    expected_pair_count += 1;
+            const w_killed = edge.writer_role_index < role_killed_epoch.len and role_killed_epoch[edge.writer_role_index] > 0;
+            const r_killed = edge.reader_role_index < role_killed_epoch.len and role_killed_epoch[edge.reader_role_index] > 0;
+            if (!w_killed and !r_killed) {
+                for (entities.items) |we| {
+                    if (we.role != .writer or we.role_index != edge.writer_role_index) continue;
+                    if (!std.mem.eql(u8, we.topic_name, edge.topic_name)) continue;
+                    for (entities.items) |re| {
+                        if (re.role != .reader or re.role_index != edge.reader_role_index) continue;
+                        if (!std.mem.eql(u8, re.topic_name, edge.topic_name)) continue;
+                        expected_pair_count += 1;
 
-                    const w_sees_r = we.alive and we.matched.contains(re.endpoint_guid);
-                    const r_sees_w = re.alive and re.matched.contains(we.endpoint_guid);
-                    const w_ready = !edge.reliable or we.ready.contains(re.endpoint_guid);
+                        const w_sees_r = we.alive and we.matched.contains(re.endpoint_guid);
+                        const r_sees_w = re.alive and re.matched.contains(we.endpoint_guid);
+                        const w_ready = !edge.reliable or we.ready.contains(re.endpoint_guid);
 
-                    if (!w_sees_r or !r_sees_w) {
-                        missing_pairs += 1;
-                    } else if (!w_ready) {
-                        missing_ready_pairs += 1;
-                    } else {
-                        validated_pairs += 1;
+                        if (!w_sees_r or !r_sees_w) {
+                            missing_pairs += 1;
+                        } else if (!w_ready) {
+                            missing_ready_pairs += 1;
+                        } else {
+                            validated_pairs += 1;
+                        }
                     }
                 }
+            } else if (w_killed != r_killed) {
+                // One side is intentionally killed in a later state; verify the
+                // surviving side observed all expected peer matches (and readiness).
+                const surv_role: node_plan.WorkerRoleKind = if (r_killed) .writer else .reader;
+                const surv_role_idx = if (r_killed) edge.writer_role_index else edge.reader_role_index;
+                var matched_k: u64 = 0;
+                var ready_k: u64 = 0;
+                for (entities.items) |se| {
+                    if (se.role != surv_role or se.role_index != surv_role_idx) continue;
+                    if (!std.mem.eql(u8, se.topic_name, edge.topic_name)) continue;
+                    if (!se.alive) continue;
+                    var it = se.matched.keyIterator();
+                    while (it.next()) |pg| {
+                        if (!seen_ep_guids.contains(pg.*)) {
+                            matched_k += 1;
+                            if (!edge.reliable or surv_role == .reader or se.ready.contains(pg.*)) {
+                                ready_k += 1;
+                            }
+                        }
+                    }
+                }
+                expected_pair_count += edge.total_pairs;
+                const m_cap = @min(matched_k, edge.total_pairs);
+                const r_cap = @min(ready_k, m_cap);
+                validated_pairs += r_cap;
+                missing_pairs += (edge.total_pairs - m_cap);
+                missing_ready_pairs += (m_cap - r_cap);
+            } else {
+                expected_pair_count += edge.total_pairs;
+                validated_pairs += edge.total_pairs;
             }
         }
 
@@ -404,11 +497,18 @@ pub fn reconcileRun(
         // Check for unexpected/foreign peer GUIDs at every entity (both transient
         // matches recorded during the state and any still matched at END_STATE, A10).
         var unexpected_peers: u64 = unknown_guid_events;
+        var departures_incomplete: u64 = 0;
         for (entities.items, 0..) |ent, ei| {
             if (ent.alive) {
                 var it = ent.matched.keyIterator();
                 while (it.next()) |peer_guid| {
                     if (!expected_peers[ei].contains(peer_guid.*)) {
+                        if (killed_expected_peers[ei] > 0 and killed_peer_guids[ei].contains(peer_guid.*)) {
+                            continue;
+                        }
+                        if (killed_expected_peers[ei] == 0 and killed_peer_guids[ei].contains(peer_guid.*)) {
+                            departures_incomplete += 1;
+                        }
                         try unexpected_seen[ei].put(a, peer_guid.*, {});
                     }
                 }
@@ -417,7 +517,6 @@ pub fn reconcileRun(
         }
 
         // Check that any role deleted in this state has no surviving alive entities.
-        var departures_incomplete: u64 = 0;
         for (st.entry_ops) |op| {
             if (op.operation != .delete_application_entities) continue;
             for (op.role_indices) |ri| {
