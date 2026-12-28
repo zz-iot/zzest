@@ -197,6 +197,7 @@ module zzest_ipc {
         double             rtt_mean_ns;
         double             rtt_m2;
         boolean            rtt_bins_truncated;
+        boolean            seq_tracking_overflow;
         HistBinCountSeq    rtt_bins;
     };
 

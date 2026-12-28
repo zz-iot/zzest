@@ -1398,6 +1398,7 @@ fn stageLiveNodeArtifact(
                 .rtt_mean_ns = wl.rtt_mean_ns,
                 .rtt_m2 = wl.rtt_m2,
                 .rtt_bins_truncated = wl.rtt_bins_truncated,
+                .seq_tracking_overflow = wl.seq_tracking_overflow,
                 .rtt_bins = bins,
             };
         }

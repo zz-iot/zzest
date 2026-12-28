@@ -1047,6 +1047,9 @@ fn planDecoded(
                 .exact, .window64 => {},
                 else => return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "sequence_tracking" }),
             }
+            if (seq_tracking == .exact and sample_count > 16_000_000) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "sample_count" });
+            }
             workload_plan = .{
                 .kind = wl.kind,
                 .payload_bytes = payload_bytes,

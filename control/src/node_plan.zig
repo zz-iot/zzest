@@ -624,6 +624,7 @@ pub const WorkloadArtifact = struct {
     rtt_mean_ns: f64 = 0.0,
     rtt_m2: f64 = 0.0,
     rtt_bins_truncated: bool = false,
+    seq_tracking_overflow: bool = false,
     rtt_bins: []const common.stats.Histogram.SparseBin = &.{},
 };
 
@@ -767,6 +768,7 @@ pub const NodeArtifact = struct {
                 try writeInt(&buf, alloc, u64, @bitCast(wl.rtt_mean_ns));
                 try writeInt(&buf, alloc, u64, @bitCast(wl.rtt_m2));
                 try buf.append(alloc, @intFromBool(wl.rtt_bins_truncated));
+                try buf.append(alloc, @intFromBool(wl.seq_tracking_overflow));
                 try writeInt(&buf, alloc, u32, @intCast(wl.rtt_bins.len));
                 for (wl.rtt_bins) |b| {
                     try writeInt(&buf, alloc, u16, b.bin);
@@ -906,6 +908,7 @@ pub const NodeArtifact = struct {
                     wl.rtt_mean_ns = @bitCast(try r.readInt(u64));
                     wl.rtt_m2 = @bitCast(try r.readInt(u64));
                     wl.rtt_bins_truncated = try r.readBool();
+                    wl.seq_tracking_overflow = try r.readBool();
                     const bin_count = try r.readInt(u32);
                     if (bin_count > 1024) return error.TooManyHistogramBins;
                     const bins = try a.alloc(common.stats.Histogram.SparseBin, bin_count);
