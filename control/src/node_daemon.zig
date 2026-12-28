@@ -24,10 +24,13 @@ const ipc = ipc_codec.types;
 
 pub const CAP_MGMT_DRY_RUN: u64 = 1 << 0;
 pub const CAP_WORKER_EXEC: u64 = 1 << 1;
+pub const CAP_BROKER_EXEC: u64 = 1 << 2;
 
 pub const ServeConfig = struct {
     node_label: []const u8,
     worker_bin: []const u8,
+    /// Optional path to `zzdds-broker` executable (enables CAP_BROKER_EXEC for managed broker services).
+    broker_bin: ?[]const u8 = null,
     worker_version: []const u8 = "zzdds-candidate",
     mgmt_domain_id: u32 = mgmt.DEFAULT_MGMT_DOMAIN_ID,
     /// Management-plane dry-run mode (no candidate workers spawned; advertised via CAP_MGMT_DRY_RUN).
@@ -36,6 +39,41 @@ pub const ServeConfig = struct {
     once: bool = false,
     /// Optional hard lifetime cap in milliseconds (0 = run indefinitely).
     max_lifetime_ms: u64 = 0,
+};
+
+const ManagedService = struct {
+    plan_svc: node_plan.NodeServicePlan,
+    child: ?platform.process.ManagedChild = null,
+    config_path: ?[]u8 = null,
+    resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    peak_rss_bytes: ?u64 = null,
+
+    fn drainStderr(self: *ManagedService, io: std.Io) void {
+        if (self.child) |*ch| {
+            if (ch.child.stderr) |stderr_file| {
+                var sink: [512]u8 = undefined;
+                while (readStderrNonBlocking(io, stderr_file, &sink, 0) > 0) {}
+            }
+        }
+    }
+
+    fn terminateAndCleanup(self: *ManagedService, io: std.Io, alloc: std.mem.Allocator) void {
+        if (self.child) |*ch| {
+            self.drainStderr(io);
+            _ = ch.terminateBounded(io, 1_500, 1_000);
+            if (ch.child.stderr) |stderr_file| {
+                stderr_file.close(io);
+                ch.child.stderr = null;
+            }
+            self.child = null;
+        }
+        if (self.config_path) |path| {
+            std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            alloc.free(path);
+            self.config_path = null;
+        }
+    }
 };
 
 const ManagedWorker = struct {
@@ -87,6 +125,7 @@ const ActiveRun = struct {
     plan_rx: ?xfer.ArtifactReceiver = null,
     parsed_plan: ?node_plan.NodePlan = null,
     ipc_server: ?platform.ipc.Server = null,
+    services: []ManagedService = &.{},
     workers: []ManagedWorker = &.{},
     next_ipc_cmd_id: u64 = 1,
     agent_resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
@@ -113,8 +152,19 @@ const ActiveRun = struct {
         }
     }
 
+    fn teardownServices(self: *ActiveRun, io: std.Io, alloc: std.mem.Allocator) void {
+        for (self.services) |*s| {
+            s.terminateAndCleanup(io, alloc);
+        }
+        if (self.services.len > 0) {
+            alloc.free(self.services);
+            self.services = &.{};
+        }
+    }
+
     fn deinit(self: *ActiveRun, io: std.Io, alloc: std.mem.Allocator) void {
         self.teardownWorkers(io, alloc);
+        self.teardownServices(io, alloc);
         if (self.plan_rx) |*rx| rx.deinit();
         if (self.parsed_plan) |*p| p.deinit();
         if (self.artifact_name) |n| alloc.free(n);
@@ -180,6 +230,9 @@ pub fn serve(io: std.Io, alloc: std.mem.Allocator, cfg: ServeConfig) !void {
         // Watchdog: release expired reservations automatically even after target
         // enters a terminal state (e.g. controller crash between FINALIZE and RELEASE).
         if (active) |*run| {
+            for (run.services) |*s| {
+                s.drainStderr(io);
+            }
             _ = run.target.checkDeadline(now_ns);
             if (now_ns >= run.reservation_deadline_ns) {
                 run.deinit(io, alloc);
@@ -516,6 +569,7 @@ fn handleIncomingCommand(
                 // as a stale run / wrong controller / bad payload hash).
                 if (d.event_kind == .EVT_ACK_APPLIED) {
                     run.teardownWorkers(io, alloc);
+                    run.teardownServices(io, alloc);
                 }
                 try sendEvent(ep, io, cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
                 return false;
@@ -611,9 +665,13 @@ fn pollMgmtWhileBusy(
     preempted: *bool,
     released: *bool,
 ) !void {
+    for (run.services) |*s| {
+        s.drainStderr(io);
+    }
     const now_ns = common.clock.monotonicNs(io);
     if (now_ns >= run.reservation_deadline_ns) {
         run.teardownWorkers(io, alloc);
+        run.teardownServices(io, alloc);
         preempted.* = true;
         return error.LeaseExpired;
     }
@@ -628,6 +686,7 @@ fn pollMgmtWhileBusy(
                 continue;
             }
             run.teardownWorkers(io, alloc);
+            run.teardownServices(io, alloc);
             try sendEvent(ep, io, &mg_cmd, .EVT_ACK_APPLIED, .STATE_EXITED, "released", write_deadline);
             released.* = true;
             preempted.* = true;
@@ -637,6 +696,7 @@ fn pollMgmtWhileBusy(
         if (mg_cmd.kind == .CMD_CANCEL) {
             if (d.event_kind == .EVT_ACK_APPLIED) {
                 run.teardownWorkers(io, alloc);
+                run.teardownServices(io, alloc);
                 try sendEvent(ep, io, &mg_cmd, d.event_kind, d.worker_state, @tagName(d.reason), write_deadline);
                 preempted.* = true;
                 return error.Cancelled;
@@ -689,6 +749,21 @@ fn sampleResourcesInto(io: std.Io, run: *ActiveRun, is_start: bool) void {
     if (agent_s.peak_rss_bytes orelse agent_s.rss_bytes) |rss| {
         run.agent_peak_rss_bytes = if (run.agent_peak_rss_bytes) |prev| @max(prev, rss) else rss;
     }
+    for (run.services) |*s| {
+        s.drainStderr(io);
+        if (s.child) |*ch| {
+            if (ch.osPid()) |pid| {
+                const ss = platform.resource.samplePid(io, pid, sample_ts);
+                if (is_start) {
+                    s.resource_start = ss;
+                }
+                s.resource_end = ss;
+                if (ss.peak_rss_bytes orelse ss.rss_bytes) |rss| {
+                    s.peak_rss_bytes = if (s.peak_rss_bytes) |prev| @max(prev, rss) else rss;
+                }
+            }
+        }
+    }
     for (run.workers) |*w| {
         if (w.child) |*ch| {
             if (ch.osPid()) |pid| {
@@ -724,6 +799,7 @@ fn executeWorkerPhase(
 
     switch (cmd.kind) {
         .CMD_LAUNCH => {
+            try launchLocalServices(io, alloc, cfg, node_inc, run, np, deadline_ns);
             try launchLocalWorkers(io, alloc, ep, frame_buf, cfg, node_inc, run, np, deadline_ns, preempted, released);
             // Capture baseline CPU/RSS samples at run start (before state 1).
             sampleResourcesInto(io, run, true);
@@ -770,6 +846,22 @@ fn executeWorkerPhase(
                     .participant_count = w.plan_proc.participant_count,
                     .entity_count = w.plan_proc.entity_count,
                     .topic_name = try ipc_codec.makeBoundedStr(128, w.plan_proc.topic_name),
+                    .discovery_kind = @intCast(@backingInt(w.plan_proc.discovery.kind)),
+                    .has_peer_discovery = w.plan_proc.discovery.peer_discovery_enabled != null,
+                    .peer_discovery_enabled = w.plan_proc.discovery.peer_discovery_enabled orelse false,
+                    .has_multicast = w.plan_proc.discovery.multicast_enabled != null,
+                    .multicast_enabled = w.plan_proc.discovery.multicast_enabled orelse false,
+                    .has_broker_enabled = w.plan_proc.discovery.broker_enabled != null,
+                    .broker_enabled = w.plan_proc.discovery.broker_enabled orelse false,
+                    .broker_view = @intCast(@backingInt(w.plan_proc.discovery.broker_view)),
+                    .broker_startup = @intCast(@backingInt(w.plan_proc.discovery.broker_startup)),
+                    .broker_address = try ipc_codec.makeBoundedStr(256, w.plan_proc.discovery.broker_address),
+                    .lease_duration_ms = w.plan_proc.discovery.lease_duration_ms,
+                    .announcement_period_ms = w.plan_proc.discovery.announcement_period_ms,
+                    .has_initial_burst_extra_count = w.plan_proc.discovery.initial_burst_extra_count != null,
+                    .initial_burst_extra_count = w.plan_proc.discovery.initial_burst_extra_count orelse 0,
+                    .initial_burst_period_ms = w.plan_proc.discovery.initial_burst_period_ms,
+                    .domain_tag = try ipc_codec.makeBoundedStr(128, w.plan_proc.discovery.domain_tag),
                 };
                 try ipc_codec.send(&w.conn.?, io, frame_buf, .command, ipc.Command, &c, common.clock.remainingMs(io, deadline_ns));
             }
@@ -876,8 +968,193 @@ fn executeWorkerPhase(
                     w.child = null;
                 }
             }
+            // Terminate managed services (e.g. zzdds-broker) after all workers have exited,
+            // preserving their sampled resource stats for `stageLiveNodeArtifact`.
+            for (run.services) |*s| {
+                s.terminateAndCleanup(io, alloc);
+            }
         },
         else => {},
+    }
+}
+
+fn launchLocalServices(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cfg: ServeConfig,
+    node_inc: [16]u8,
+    run: *ActiveRun,
+    np: *const node_plan.NodePlan,
+    deadline_ns: u64,
+) !void {
+    if (np.services.len == 0 or run.services.len > 0) return;
+    const broker_bin = cfg.broker_bin orelse return error.BrokerBinaryNotConfigured;
+
+    run.services = try alloc.alloc(ManagedService, np.services.len);
+    for (run.services, np.services) |*s, svc| {
+        s.* = .{ .plan_svc = svc };
+    }
+    errdefer run.teardownServices(io, alloc);
+
+    const run_id_hex = common.guid.formatHex(run.run_id);
+    const node_hex = common.guid.formatHex(node_inc);
+    for (run.services, 0..) |*s, idx| {
+        var nonce: [4]u8 = undefined;
+        io.random(&nonce);
+        const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+        const cfg_path = try std.fmt.allocPrint(alloc, "{s}zzest_broker_{s}_{s}_{s}_{d}.toml", .{
+            if (comptime builtin.os.tag == .windows) "" else "/tmp/",
+            run_id_hex[0..12],
+            node_hex[0..8],
+            nonce_hex,
+            idx,
+        });
+        s.config_path = cfg_path;
+
+        const toml_text = try formatBrokerConfigToml(alloc, s.plan_svc.listen, np.candidate_domain_id, s.plan_svc.domain_tag, s.plan_svc.max_clients);
+        defer alloc.free(toml_text);
+
+        const f = try std.Io.Dir.cwd().createFile(io, cfg_path, .{ .exclusive = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, toml_text);
+
+        const argv = [_][]const u8{ broker_bin, "--config", cfg_path };
+        s.child = try platform.process.ManagedChild.spawnWithOptions(io, &argv, .{
+            .stdout = .ignore,
+            .stderr = .pipe,
+        });
+
+        // Wait for `zzdds-broker` startup log line ("zzdds-broker listening on ")
+        // bounded by min(5s, remaining deadline).
+        const ready_deadline = @min(
+            deadline_ns,
+            std.math.add(u64, common.clock.monotonicNs(io), 5 * std.time.ns_per_s) catch std.math.maxInt(u64),
+        );
+        try waitBrokerReady(io, &s.child.?, s.plan_svc.listen, ready_deadline);
+    }
+}
+
+/// Formats a `zzdds-broker` TOML config file with properly escaped basic strings.
+pub fn formatBrokerConfigToml(
+    alloc: std.mem.Allocator,
+    listen: []const u8,
+    domain_id: u32,
+    domain_tag: []const u8,
+    max_clients: u32,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("listen = ");
+    try writeTomlEscapedString(w, listen);
+    try w.print("\ndomain_id = {d}\ndomain_tag = ", .{domain_id});
+    try writeTomlEscapedString(w, domain_tag);
+    try w.print("\nmax_clients = {d}\n", .{max_clients});
+    return out.toOwnedSlice();
+}
+
+fn writeTomlEscapedString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{@as(u16, ch)}),
+            else => try w.writeByte(ch),
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn waitBrokerReady(
+    io: std.Io,
+    ch: *platform.process.ManagedChild,
+    listen: []const u8,
+    deadline_ns: u64,
+) !void {
+    const marker = "zzdds-broker listening on ";
+    var log_buf: [2048]u8 = undefined;
+    var log_len: usize = 0;
+
+    while (true) {
+        if (ch.child.stderr) |stderr_file| {
+            var tmp: [256]u8 = undefined;
+            const got = readStderrNonBlocking(io, stderr_file, &tmp, 10);
+            if (got > 0) {
+                const take = @min(got, log_buf.len - log_len);
+                @memcpy(log_buf[log_len .. log_len + take], tmp[0..take]);
+                log_len += take;
+                if (std.mem.indexOf(u8, log_buf[0..log_len], marker) != null) {
+                    if (std.mem.startsWith(u8, listen, "tcp://")) {
+                        try probeTcpListen(io, listen["tcp://".len..], deadline_ns);
+                    }
+                    return;
+                }
+            }
+        }
+        if (common.clock.monotonicNs(io) >= deadline_ns) return error.BrokerReadyTimeout;
+        const sleep_dur = std.Io.Clock.Duration{
+            .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms },
+            .clock = .awake,
+        };
+        sleep_dur.sleep(io) catch {};
+    }
+}
+
+fn readStderrNonBlocking(io: std.Io, file: std.Io.File, buf: []u8, timeout_ms: i32) usize {
+    if (comptime builtin.os.tag == .windows) {
+        const win_peek = struct {
+            extern "kernel32" fn PeekNamedPipe(
+                hNamedPipe: std.os.windows.HANDLE,
+                lpBuffer: ?*anyopaque,
+                nBufferSize: std.os.windows.DWORD,
+                lpBytesRead: ?*std.os.windows.DWORD,
+                lpTotalBytesAvail: ?*std.os.windows.DWORD,
+                lpBytesLeftThisMessage: ?*std.os.windows.DWORD,
+            ) callconv(.winapi) std.os.windows.BOOL;
+        };
+        var avail: std.os.windows.DWORD = 0;
+        if (win_peek.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == .FALSE or avail == 0) {
+            return 0;
+        }
+        const to_read = @min(@as(usize, avail), buf.len);
+        return file.readStreaming(io, &.{buf[0..to_read]}) catch 0;
+    } else {
+        var fds = [_]std.posix.pollfd{.{
+            .fd = file.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const rc = std.posix.poll(&fds, timeout_ms) catch return 0;
+        if (rc <= 0 or (fds[0].revents & std.posix.POLL.IN) == 0) return 0;
+        return file.readStreaming(io, &.{buf}) catch 0;
+    }
+}
+
+fn probeTcpListen(io: std.Io, host_port: []const u8, deadline_ns: u64) !void {
+    const colon = std.mem.lastIndexOfScalar(u8, host_port, ':') orelse return error.InvalidBrokerAddress;
+    const raw_host = host_port[0..colon];
+    const host = if (raw_host.len >= 2 and raw_host[0] == '[' and raw_host[raw_host.len - 1] == ']')
+        raw_host[1 .. raw_host.len - 1]
+    else
+        raw_host;
+    const port = std.fmt.parseInt(u16, host_port[colon + 1 ..], 10) catch return error.InvalidBrokerAddress;
+    const addr = std.Io.net.IpAddress.parse(host, port) catch return error.InvalidBrokerAddress;
+
+    while (true) {
+        if (addr.connect(io, .{ .mode = .stream })) |stream| {
+            stream.close(io);
+            return;
+        } else |_| {}
+        if (common.clock.monotonicNs(io) >= deadline_ns) return error.BrokerReadyTimeout;
+        const sleep_dur = std.Io.Clock.Duration{
+            .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms },
+            .clock = .awake,
+        };
+        sleep_dur.sleep(io) catch {};
     }
 }
 
@@ -894,7 +1171,7 @@ fn launchLocalWorkers(
     preempted: *bool,
     released: *bool,
 ) !void {
-    if (run.workers.len > 0) return;
+    if (np.processes.len == 0 or run.workers.len > 0) return;
 
     var run_token: common.guid.Guid = undefined;
     io.random(&run_token);
@@ -1113,6 +1390,31 @@ fn stageLiveNodeArtifact(
         };
     }
 
+    var svc_cpu_sum: u64 = 0;
+    var svc_cpu_any = false;
+    var svc_wall_max: u64 = 0;
+    var svc_wall_any = false;
+    var svc_peak_sum: u64 = 0;
+    var svc_peak_any = false;
+    for (run.services) |*s| {
+        const s_cpu: ?u64 = if (s.resource_start.cpu_time_ns != null and s.resource_end.cpu_time_ns != null)
+            s.resource_end.cpu_time_ns.? -| s.resource_start.cpu_time_ns.?
+        else
+            s.resource_end.cpu_time_ns;
+        if (s_cpu) |c| {
+            svc_cpu_sum +|= c;
+            svc_cpu_any = true;
+        }
+        if (s.resource_start.timestamp_ns > 0 and s.resource_end.timestamp_ns >= s.resource_start.timestamp_ns) {
+            svc_wall_max = @max(svc_wall_max, s.resource_end.timestamp_ns - s.resource_start.timestamp_ns);
+            svc_wall_any = true;
+        }
+        if (s.peak_rss_bytes orelse s.resource_end.peak_rss_bytes) |rss| {
+            svc_peak_sum +|= rss;
+            svc_peak_any = true;
+        }
+    }
+
     const na = node_plan.NodeArtifact{
         .arena = std.heap.ArenaAllocator.init(alloc),
         .node_label = cfg.node_label,
@@ -1129,6 +1431,10 @@ fn stageLiveNodeArtifact(
         .node_agent_rss_bytes = run.agent_resource_end.rss_bytes,
         .node_agent_peak_rss_bytes = run.agent_peak_rss_bytes orelse run.agent_resource_end.peak_rss_bytes,
         .peak_rss_semantics = run.agent_resource_end.peak_rss_semantics,
+        .service_count = @intCast(np.services.len),
+        .services_cpu_ns = if (svc_cpu_any) svc_cpu_sum else null,
+        .services_wall_ns = if (svc_wall_any) svc_wall_max else null,
+        .services_peak_rss_bytes = if (svc_peak_any) svc_peak_sum else null,
         .workers = w_arts,
     };
 
@@ -1206,7 +1512,10 @@ fn publishNodeStatus(
     var os_buf: [64]u8 = undefined;
     const os_arch = std.fmt.bufPrint(&os_buf, "{s}-{s}", .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) }) catch "unknown";
 
-    const caps: u64 = if (cfg.dry_run) CAP_MGMT_DRY_RUN else CAP_WORKER_EXEC;
+    var caps: u64 = if (cfg.dry_run) CAP_MGMT_DRY_RUN else CAP_WORKER_EXEC;
+    if (!cfg.dry_run and cfg.broker_bin != null) {
+        caps |= CAP_BROKER_EXEC;
+    }
     const st = ctrl.NodeStatus{
         .node_incarnation = .{ .value = node_inc },
         .protocol_major = common.frame.PROTOCOL_MAJOR,
@@ -1244,4 +1553,250 @@ fn sendEvent(
         .detail = codec.makeBoundedStr(128, detail) catch .{},
     };
     try ep.writeEvent(io, ev, deadline_ns);
+}
+
+test "node_daemon: formatBrokerConfigToml escapes control chars and quotes" {
+    const alloc = std.testing.allocator;
+    const out = try formatBrokerConfigToml(alloc, "tcp://127.0.0.1:7500", 12, "a\"b\\c\nd\re\tf\x01g", 64);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "listen = \"tcp://127.0.0.1:7500\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "domain_id = 12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "domain_tag = \"a\\\"b\\\\c\\nd\\re\\tf\\u0001g\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "max_clients = 64") != null);
+}
+
+test "node_daemon: probeTcpListen validation and timeout" {
+    const io = std.testing.io;
+    const past = common.clock.monotonicNs(io);
+    try std.testing.expectError(error.InvalidBrokerAddress, probeTcpListen(io, "127.0.0.1", past));
+    try std.testing.expectError(error.InvalidBrokerAddress, probeTcpListen(io, "127.0.0.1:notaport", past));
+    try std.testing.expectError(error.InvalidBrokerAddress, probeTcpListen(io, "not-an-ip:7500", past));
+    // Valid IPv6 bracketed address with already-expired deadline hits BrokerReadyTimeout.
+    try std.testing.expectError(error.BrokerReadyTimeout, probeTcpListen(io, "[::1]:1", past));
+}
+
+test "node_daemon: managed broker lifecycle, TCP/UDP readiness, stderr draining, and artifact staging" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Pick a free ephemeral TCP port on 127.0.0.1 for the mock broker.
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var probe_srv = try bind_addr.listen(io, .{ .reuse_address = true });
+    const tcp_port = probe_srv.socket.address.getPort();
+    probe_srv.deinit(io);
+
+    const tcp_listen = try std.fmt.allocPrint(alloc, "tcp://127.0.0.1:{d}", .{tcp_port});
+    defer alloc.free(tcp_listen);
+    const udp_listen = try std.fmt.allocPrint(alloc, "udp://127.0.0.1:{d}", .{tcp_port});
+    defer alloc.free(udp_listen);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const mock_script =
+        \\#!/usr/bin/env python3
+        \\import re, signal, socket, sys, time
+        \\cfg_path = sys.argv[sys.argv.index("--config") + 1]
+        \\with open(cfg_path, "r", encoding="utf-8") as f:
+        \\    txt = f.read()
+        \\m = re.search(r'listen\s*=\s*"([^"]+)"', txt)
+        \\listen = m.group(1) if m else ""
+        \\srv = None
+        \\if listen.startswith("tcp://"):
+        \\    host, port = listen[len("tcp://"):].rsplit(":", 1)
+        \\    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        \\    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        \\    srv.bind((host, int(port)))
+        \\    srv.listen(4)
+        \\    srv.settimeout(0.05)
+        \\sys.stderr.write(f"zzdds-broker listening on {listen}\n")
+        \\sys.stderr.write("extra-broker-log-line-for-drain\n")
+        \\sys.stderr.flush()
+        \\running = True
+        \\def stop(*_):
+        \\    global running
+        \\    running = False
+        \\signal.signal(signal.SIGTERM, stop)
+        \\signal.signal(signal.SIGINT, stop)
+        \\while running:
+        \\    if srv is not None:
+        \\        try:
+        \\            conn, _ = srv.accept()
+        \\            conn.close()
+        \\        except socket.timeout:
+        \\            pass
+        \\    else:
+        \\        time.sleep(0.02)
+        \\if srv is not None:
+        \\    srv.close()
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-broker.py", .data = mock_script });
+    const mock_path = try std.fs.path.join(alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "mock-broker.py" });
+    defer alloc.free(mock_path);
+    const mock_file = try std.Io.Dir.cwd().openFile(io, mock_path, .{});
+    defer mock_file.close(io);
+    try mock_file.setPermissions(io, .executable_file);
+
+    const silent_script =
+        \\#!/usr/bin/env python3
+        \\import time
+        \\time.sleep(2.0)
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "silent-broker.py", .data = silent_script });
+    const silent_path = try std.fs.path.join(alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "silent-broker.py" });
+    defer alloc.free(silent_path);
+    const silent_file = try std.Io.Dir.cwd().openFile(io, silent_path, .{});
+    defer silent_file.close(io);
+    try silent_file.setPermissions(io, .executable_file);
+
+    // Build an in-memory NodePlan with 0 workers and 2 managed broker services (TCP + UDP).
+    var svcs = [_]node_plan.NodeServicePlan{
+        .{
+            .name = "broker-tcp",
+            .kind = .zzdds_broker,
+            .listen = tcp_listen,
+            .domain_tag = "unit-tag",
+            .max_clients = 16,
+        },
+        .{
+            .name = "broker-udp",
+            .kind = .zzdds_broker,
+            .listen = udp_listen,
+            .domain_tag = "unit-tag",
+            .max_clients = 16,
+        },
+    };
+    const np = node_plan.NodePlan{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .plan_hash = @splat(0x42),
+        .candidate_domain_id = 77,
+        .event_buffer_bytes_per_worker = 65536,
+        .max_artifact_bytes_per_worker = 1024 * 1024,
+        .run_timeout_ms = 30_000,
+        .enable_probe = false,
+        .processes = &.{},
+        .services = &svcs,
+        .states = &.{},
+    };
+
+    const node_inc: [16]u8 = @splat(0xaa);
+    const run_id: [16]u8 = @splat(0x11);
+    const deadline_ns = common.clock.monotonicNs(io) + 5 * std.time.ns_per_s;
+
+    // 1) Missing broker_bin must return BrokerBinaryNotConfigured.
+    var run_err = ActiveRun{
+        .controller_incarnation = @splat(0x22),
+        .run_id = run_id,
+        .reservation_deadline_ns = deadline_ns,
+        .reserve_cmd_id = 1,
+        .reserve_payload_hash = @splat(0),
+        .target = proto.TargetProtocol.init(.{
+            .controller_incarnation = @splat(0x22),
+            .run_id = run_id,
+            .node_incarnation = node_inc,
+            .process_id = 0,
+            .plan_hash = @splat(0x42),
+            .run_deadline_ns = deadline_ns,
+        }),
+    };
+    defer run_err.deinit(io, alloc);
+    try std.testing.expectError(
+        error.BrokerBinaryNotConfigured,
+        launchLocalServices(io, alloc, .{ .node_label = "broker_host", .worker_bin = mock_path, .broker_bin = null }, node_inc, &run_err, &np, deadline_ns),
+    );
+
+    // 2) Full managed broker lifecycle: launch, ready-probe (TCP + UDP), resource sample, finalize, artifact stage, teardown.
+    const cfg = ServeConfig{
+        .node_label = "broker_host",
+        .worker_bin = mock_path,
+        .broker_bin = mock_path,
+    };
+    var run = ActiveRun{
+        .controller_incarnation = @splat(0x22),
+        .run_id = run_id,
+        .reservation_deadline_ns = deadline_ns,
+        .reserve_cmd_id = 1,
+        .reserve_payload_hash = @splat(0),
+        .plan_installed = true,
+        .plan_hash = @splat(0x42),
+        .candidate_domain_id = 77,
+        .states_executed = 1,
+        .target = proto.TargetProtocol.init(.{
+            .controller_incarnation = @splat(0x22),
+            .run_id = run_id,
+            .node_incarnation = node_inc,
+            .process_id = 0,
+            .plan_hash = @splat(0x42),
+            .run_deadline_ns = deadline_ns,
+        }),
+        .parsed_plan = np,
+    };
+    defer run.deinit(io, alloc);
+
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+    // Calling launchLocalServices a second time is an idempotent no-op.
+    try launchLocalServices(io, alloc, cfg, node_inc, &run, &run.parsed_plan.?, deadline_ns);
+    try std.testing.expectEqual(@as(usize, 2), run.services.len);
+
+    sampleResourcesInto(io, &run, true);
+    const brief_sleep = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 25 * std.time.ns_per_ms }, .clock = .awake };
+    brief_sleep.sleep(io) catch {};
+    sampleResourcesInto(io, &run, false);
+
+    // Terminate services while preserving sampled resource stats for stageLiveNodeArtifact.
+    for (run.services) |*s| {
+        s.terminateAndCleanup(io, alloc);
+    }
+
+    try stageLiveNodeArtifact(io, alloc, cfg, node_inc, @splat(0xbb), &run);
+    try std.testing.expect(run.artifact_bytes != null);
+
+    var decoded = try node_plan.NodeArtifact.decode(alloc, run.artifact_bytes.?);
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(u32, 2), decoded.service_count);
+    try std.testing.expect(decoded.services_wall_ns != null);
+    try std.testing.expect(decoded.services_peak_rss_bytes != null);
+
+    run.teardownServices(io, alloc);
+    try std.testing.expectEqual(@as(usize, 0), run.services.len);
+
+    // 3) Silent broker times out cleanly and errdefer cleans up child + temp config.
+    const short_deadline = common.clock.monotonicNs(io) + 60 * std.time.ns_per_ms;
+    var run_to = ActiveRun{
+        .controller_incarnation = @splat(0x22),
+        .run_id = @splat(0x33),
+        .reservation_deadline_ns = deadline_ns,
+        .reserve_cmd_id = 2,
+        .reserve_payload_hash = @splat(0),
+        .target = proto.TargetProtocol.init(.{
+            .controller_incarnation = @splat(0x22),
+            .run_id = run_id,
+            .node_incarnation = node_inc,
+            .process_id = 0,
+            .plan_hash = @splat(0x42),
+            .run_deadline_ns = deadline_ns,
+        }),
+    };
+    defer run_to.deinit(io, alloc);
+    const np_one = node_plan.NodePlan{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .plan_hash = @splat(0x43),
+        .candidate_domain_id = 77,
+        .event_buffer_bytes_per_worker = 65536,
+        .max_artifact_bytes_per_worker = 1024 * 1024,
+        .run_timeout_ms = 30_000,
+        .enable_probe = false,
+        .processes = &.{},
+        .services = svcs[1..2],
+        .states = &.{},
+    };
+    try std.testing.expectError(
+        error.BrokerReadyTimeout,
+        launchLocalServices(io, alloc, .{ .node_label = "broker_host", .worker_bin = mock_path, .broker_bin = silent_path }, node_inc, &run_to, &np_one, short_deadline),
+    );
+    try std.testing.expectEqual(@as(usize, 0), run_to.services.len);
 }

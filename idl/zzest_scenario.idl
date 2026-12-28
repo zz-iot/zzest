@@ -37,6 +37,20 @@ enum CompletionKind {
     expected_graph_remaining
 };
 
+enum ServiceKind {
+    zzdds_broker
+};
+
+struct ServiceDef {
+    string name;
+    ServiceKind kind;
+    string node;
+    string listen;
+    string domain_binding;
+    @optional string domain_tag;
+    @optional unsigned long max_clients;
+};
+
 struct RunPolicy {
     string timeout;
     unsigned long repetitions;
@@ -99,6 +113,7 @@ struct ScenarioDocument {
     sequence<string> state_order;
     RunPolicy run;
     sequence<DomainBinding> domain_bindings;
+    sequence<ServiceDef> services;
     sequence<RoleDef> roles;
     MeasurementPolicy measurement;
     BudgetLimits limits;

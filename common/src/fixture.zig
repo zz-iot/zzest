@@ -191,6 +191,25 @@ pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
     // topic_name = "" (length 1 + NUL)
     0x01, 0x00, 0x00, 0x00,
     0x00,
+    // discovery_kind=0, has_peer_discovery=false, peer_discovery_enabled=false,
+    // has_multicast=false, multicast_enabled=false, has_broker_enabled=false,
+    // broker_enabled=false, broker_view=0, broker_startup=0 + 2B pad before u32
+    0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    // broker_address = "" (length 1 + NUL) + 3B pad before u32
+    0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    // lease_duration_ms=0, announcement_period_ms=0
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    // has_initial_burst_extra_count=false + 3B pad, initial_burst_extra_count=0, initial_burst_period_ms=0
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    // domain_tag = "" (length 1 + NUL)
+    0x01, 0x00, 0x00, 0x00,
+    0x00,
 };
 
 test "fixture plan hash is deterministic and sensitive to domain_id" {

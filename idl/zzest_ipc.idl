@@ -91,6 +91,22 @@ module zzest_ipc {
         unsigned long      participant_count;
         unsigned long      entity_count;
         string<128>        topic_name;
+        octet              discovery_kind;
+        boolean            has_peer_discovery;
+        boolean            peer_discovery_enabled;
+        boolean            has_multicast;
+        boolean            multicast_enabled;
+        boolean            has_broker_enabled;
+        boolean            broker_enabled;
+        octet              broker_view;
+        octet              broker_startup;
+        string<256>        broker_address;
+        unsigned long      lease_duration_ms;
+        unsigned long      announcement_period_ms;
+        boolean            has_initial_burst_extra_count;
+        unsigned long      initial_burst_extra_count;
+        unsigned long      initial_burst_period_ms;
+        string<128>        domain_tag;
     };
 
     @final
