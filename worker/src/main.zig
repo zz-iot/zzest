@@ -539,6 +539,34 @@ pub fn main(init: std.process.Init) !u8 {
     }
 }
 
+/// Populates `participants[0..p_count]` using `backend`, incrementing
+/// `created_dps.*` immediately after each valid participant is stored (before
+/// `postCreate` can fail) so `errdefer` cleanup only ever touches valid handles.
+fn initParticipantSlots(
+    comptime Backend: type,
+    backend: *Backend,
+    participants: []Backend.Participant,
+    created_dps: *usize,
+) !void {
+    for (0..participants.len) |pi| {
+        const dp = try backend.createParticipant(pi);
+        participants[pi] = dp;
+        created_dps.* += 1;
+        try backend.postCreateParticipant(pi, dp);
+    }
+}
+
+fn destroyParticipantSlots(
+    comptime Backend: type,
+    backend: *Backend,
+    participants: []const Backend.Participant,
+    created_dps: usize,
+) void {
+    for (participants[0..created_dps]) |dp| {
+        backend.destroyParticipant(dp);
+    }
+}
+
 fn createCandidateEntities(
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -565,31 +593,16 @@ fn createCandidateEntities(
     const zdpf = factory.toZZDDSFactory();
 
     const participants = try alloc.alloc(DDS.DomainParticipant, p_count);
-    @memset(participants, std.mem.zeroes(DDS.DomainParticipant));
+    errdefer alloc.free(participants);
+    var created_dps: usize = 0;
     const topics = try alloc.alloc(DDS.Topic, p_count);
     defer alloc.free(topics);
     const p_guids = try alloc.alloc(common.guid.Guid, p_count);
     defer alloc.free(p_guids);
 
     const endpoints = try alloc.alloc(ActiveEndpoint, e_count);
+    errdefer alloc.free(endpoints);
     var created_eps: usize = 0;
-
-    errdefer {
-        for (endpoints[0..created_eps]) |ep| {
-            ep.cb_ctx.quiesceBeforeDestroy();
-        }
-        for (participants) |dp| {
-            if (dp.ptr != zzdds.dcps.NIL_PTR) {
-                _ = dp.delete_contained_entities();
-                _ = dpf.delete_participant(dp);
-            }
-        }
-        for (endpoints[0..created_eps]) |ep| {
-            alloc.destroy(ep.cb_ctx);
-        }
-        alloc.free(endpoints);
-        alloc.free(participants);
-    }
 
     const broker_addr = cmd.broker_address.slice();
     const domain_tag = cmd.domain_tag.slice();
@@ -606,92 +619,143 @@ fn createCandidateEntities(
         cmd.initial_burst_period_ms > 0 or
         domain_tag.len > 0;
 
-    for (0..p_count) |pi| {
-        const dp = if (use_custom_cfg) blk: {
-            var cfg: ZZDDS.DomainParticipantConfig = std.mem.zeroes(ZZDDS.DomainParticipantConfig);
-            _ = zdpf.get_default_participant_config(&cfg);
-            const orig_addrs = cfg.discovery.broker.addresses;
-            const orig_tag = cfg.domain.tag;
-            defer {
-                cfg.discovery.broker.addresses = orig_addrs;
-                cfg.domain.tag = orig_tag;
-                cfg.deinit(std.heap.c_allocator);
-            }
+    const RealParticipantBackend = struct {
+        pub const Participant = DDS.DomainParticipant;
 
-            cfg.discovery.kind = switch (cmd.discovery_kind) {
-                0 => .DISCOVERY_SPDP,
-                1 => .DISCOVERY_BROKER,
-                else => return error.InvalidDiscoveryKind,
-            };
-            if (cmd.has_peer_discovery) cfg.discovery.peer_discovery_enabled = cmd.peer_discovery_enabled;
-            if (cmd.has_multicast) cfg.discovery.multicast_enabled = cmd.multicast_enabled;
-            if (cmd.has_broker_enabled) cfg.discovery.broker.enabled = cmd.broker_enabled;
-            cfg.discovery.broker.view = switch (cmd.broker_view) {
-                0 => .BROKER_VIEW_ALL,
-                1 => .BROKER_VIEW_TOPIC_CANDIDATES,
-                2 => .BROKER_VIEW_TOPIC_PARTITION_CANDIDATES,
-                else => return error.InvalidBrokerView,
-            };
-            cfg.discovery.broker.startup = switch (cmd.broker_startup) {
-                0 => .BROKER_ALLOW_DEGRADED,
-                1 => .BROKER_REQUIRE_READY,
-                else => return error.InvalidBrokerStartup,
-            };
+        alloc: std.mem.Allocator,
+        domain_id: u32,
+        dpf: DDS.DomainParticipantFactory,
+        zdpf: ZZDDS.DomainParticipantFactory,
+        cmd: ipc.Command,
+        topic_name: [:0]const u8,
+        broker_addr: []const u8,
+        domain_tag: []const u8,
+        use_custom_cfg: bool,
+        topics: []DDS.Topic,
+        p_guids: []common.guid.Guid,
 
-            var addr_zbuf: [257]u8 = undefined;
-            var addr_ptrs: [1][*:0]const u8 = undefined;
-            if (broker_addr.len > 0) {
-                if (broker_addr.len >= addr_zbuf.len) return error.BrokerAddressTooLong;
-                @memcpy(addr_zbuf[0..broker_addr.len], broker_addr);
-                addr_zbuf[broker_addr.len] = 0;
-                addr_ptrs[0] = @ptrCast(&addr_zbuf);
-                cfg.discovery.broker.addresses = .{
-                    ._maximum = 1,
-                    ._length = 1,
-                    ._buffer = @ptrCast(&addr_ptrs),
-                    ._release = false,
+        pub fn createParticipant(self: *@This(), _: usize) !DDS.DomainParticipant {
+            const dp = if (self.use_custom_cfg) blk: {
+                var cfg: ZZDDS.DomainParticipantConfig = std.mem.zeroes(ZZDDS.DomainParticipantConfig);
+                _ = self.zdpf.get_default_participant_config(&cfg);
+                const orig_addrs = cfg.discovery.broker.addresses;
+                const orig_tag = cfg.domain.tag;
+                defer {
+                    cfg.discovery.broker.addresses = orig_addrs;
+                    cfg.domain.tag = orig_tag;
+                    cfg.deinit(std.heap.c_allocator);
+                }
+
+                cfg.discovery.kind = switch (self.cmd.discovery_kind) {
+                    0 => .DISCOVERY_SPDP,
+                    1 => .DISCOVERY_BROKER,
+                    else => return error.InvalidDiscoveryKind,
                 };
-            }
+                if (self.cmd.has_peer_discovery) cfg.discovery.peer_discovery_enabled = self.cmd.peer_discovery_enabled;
+                if (self.cmd.has_multicast) cfg.discovery.multicast_enabled = self.cmd.multicast_enabled;
+                if (self.cmd.has_broker_enabled) cfg.discovery.broker.enabled = self.cmd.broker_enabled;
+                cfg.discovery.broker.view = switch (self.cmd.broker_view) {
+                    0 => .BROKER_VIEW_ALL,
+                    1 => .BROKER_VIEW_TOPIC_CANDIDATES,
+                    2 => .BROKER_VIEW_TOPIC_PARTITION_CANDIDATES,
+                    else => return error.InvalidBrokerView,
+                };
+                cfg.discovery.broker.startup = switch (self.cmd.broker_startup) {
+                    0 => .BROKER_ALLOW_DEGRADED,
+                    1 => .BROKER_REQUIRE_READY,
+                    else => return error.InvalidBrokerStartup,
+                };
 
-            var tag_zbuf: [129]u8 = undefined;
-            if (domain_tag.len > 0) {
-                if (domain_tag.len >= tag_zbuf.len) return error.DomainTagTooLong;
-                @memcpy(tag_zbuf[0..domain_tag.len], domain_tag);
-                tag_zbuf[domain_tag.len] = 0;
-                cfg.domain.tag = @ptrCast(&tag_zbuf);
-            }
+                var addr_zbuf: [257]u8 = undefined;
+                var addr_ptrs: [1][*:0]const u8 = undefined;
+                if (self.broker_addr.len > 0) {
+                    if (self.broker_addr.len >= addr_zbuf.len) return error.BrokerAddressTooLong;
+                    @memcpy(addr_zbuf[0..self.broker_addr.len], self.broker_addr);
+                    addr_zbuf[self.broker_addr.len] = 0;
+                    addr_ptrs[0] = @ptrCast(&addr_zbuf);
+                    cfg.discovery.broker.addresses = .{
+                        ._maximum = 1,
+                        ._length = 1,
+                        ._buffer = @ptrCast(&addr_ptrs),
+                        ._release = false,
+                    };
+                }
 
-            if (cmd.lease_duration_ms > 0) cfg.participant.lease_duration_ms = cmd.lease_duration_ms;
-            if (cmd.announcement_period_ms > 0) cfg.participant.announcement_period_ms = cmd.announcement_period_ms;
-            if (cmd.has_initial_burst_extra_count) cfg.participant.initial_burst_extra_count = cmd.initial_burst_extra_count;
-            if (cmd.initial_burst_period_ms > 0) cfg.participant.initial_burst_period_ms = cmd.initial_burst_period_ms;
+                var tag_zbuf: [129]u8 = undefined;
+                if (self.domain_tag.len > 0) {
+                    if (self.domain_tag.len >= tag_zbuf.len) return error.DomainTagTooLong;
+                    @memcpy(tag_zbuf[0..self.domain_tag.len], self.domain_tag);
+                    tag_zbuf[self.domain_tag.len] = 0;
+                    cfg.domain.tag = @ptrCast(&tag_zbuf);
+                }
 
-            break :blk zdpf.create_participant_ex(domain_id, .{}, null, 0, cfg);
-        } else dpf.create_participant(domain_id, .{}, null, 0);
-        if (dp.ptr == zzdds.dcps.NIL_PTR) return error.CreateParticipantFailed;
-        participants[pi] = dp;
+                if (self.cmd.lease_duration_ms > 0) cfg.participant.lease_duration_ms = self.cmd.lease_duration_ms;
+                if (self.cmd.announcement_period_ms > 0) cfg.participant.announcement_period_ms = self.cmd.announcement_period_ms;
+                if (self.cmd.has_initial_burst_extra_count) cfg.participant.initial_burst_extra_count = self.cmd.initial_burst_extra_count;
+                if (self.cmd.initial_burst_period_ms > 0) cfg.participant.initial_burst_period_ms = self.cmd.initial_burst_period_ms;
 
-        if (cmd.use_workload_type) {
-            if (!probe_gen.zzest.WorkloadSampleTypeSupport.register(dp, common.fixture.WORKLOAD_TYPE_NAME, alloc)) {
-                return error.RegisterTypeSupportFailed;
-            }
-            const topic = dp.create_topic(topic_name, common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
-            if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
-            topics[pi] = topic;
-        } else {
-            if (!probe_gen.zzest.ProbeTypeSupport.register(dp, common.fixture.TYPE_NAME, alloc)) {
-                return error.RegisterTypeSupportFailed;
-            }
-            const topic = dp.create_topic(topic_name, common.fixture.TYPE_NAME, .{}, null, 0);
-            if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
-            topics[pi] = topic;
+                break :blk self.zdpf.create_participant_ex(self.domain_id, .{}, null, 0, cfg);
+            } else self.dpf.create_participant(self.domain_id, .{}, null, 0);
+            if (dp.ptr == zzdds.dcps.NIL_PTR) return error.CreateParticipantFailed;
+            return dp;
         }
 
-        const zdp = zzdds.asZzddsDomainParticipant(dp) orelse return error.ParticipantExtensionUnavailable;
-        var pg: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
-        if (zdp.get_rtps_guid(&pg) != DDS.RETCODE_OK) return error.GetParticipantGuidFailed;
-        p_guids[pi] = pg.value;
+        pub fn postCreateParticipant(self: *@This(), pi: usize, dp: DDS.DomainParticipant) !void {
+            if (self.cmd.use_workload_type) {
+                if (!probe_gen.zzest.WorkloadSampleTypeSupport.register(dp, common.fixture.WORKLOAD_TYPE_NAME, self.alloc)) {
+                    return error.RegisterTypeSupportFailed;
+                }
+                const topic = dp.create_topic(self.topic_name, common.fixture.WORKLOAD_TYPE_NAME, .{}, null, 0);
+                if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
+                self.topics[pi] = topic;
+            } else {
+                if (!probe_gen.zzest.ProbeTypeSupport.register(dp, common.fixture.TYPE_NAME, self.alloc)) {
+                    return error.RegisterTypeSupportFailed;
+                }
+                const topic = dp.create_topic(self.topic_name, common.fixture.TYPE_NAME, .{}, null, 0);
+                if (topic.ptr == zzdds.dcps.NIL_PTR) return error.CreateTopicFailed;
+                self.topics[pi] = topic;
+            }
+
+            const zdp = zzdds.asZzddsDomainParticipant(dp) orelse return error.ParticipantExtensionUnavailable;
+            var pg: ZZDDS.RtpsGuid = .{ .value = @splat(0) };
+            if (zdp.get_rtps_guid(&pg) != DDS.RETCODE_OK) return error.GetParticipantGuidFailed;
+            self.p_guids[pi] = pg.value;
+        }
+
+        pub fn destroyParticipant(self: *@This(), dp: DDS.DomainParticipant) void {
+            if (dp.ptr != zzdds.dcps.NIL_PTR) {
+                _ = dp.delete_contained_entities();
+                _ = self.dpf.delete_participant(dp);
+            }
+        }
+    };
+
+    var dp_backend = RealParticipantBackend{
+        .alloc = alloc,
+        .domain_id = domain_id,
+        .dpf = dpf,
+        .zdpf = zdpf,
+        .cmd = cmd,
+        .topic_name = topic_name,
+        .broker_addr = broker_addr,
+        .domain_tag = domain_tag,
+        .use_custom_cfg = use_custom_cfg,
+        .topics = topics,
+        .p_guids = p_guids,
+    };
+
+    errdefer {
+        for (endpoints[0..created_eps]) |ep| {
+            ep.cb_ctx.quiesceBeforeDestroy();
+        }
+        destroyParticipantSlots(RealParticipantBackend, &dp_backend, participants, created_dps);
+        for (endpoints[0..created_eps]) |ep| {
+            alloc.destroy(ep.cb_ctx);
+        }
     }
+
+    try initParticipantSlots(RealParticipantBackend, &dp_backend, participants, &created_dps);
 
     // Configure endpoint QoS through zzdds Layer 1 qos_profiles.
     const endpoint_qos = zzdds.qos_profiles.EndpointQos{
@@ -1245,6 +1309,119 @@ test "parseArgsFromSlice validates required and optional M3 flags" {
         "--role",       "writer",
     }));
     try testing.expectError(error.MissingIpc, parseArgsFromSlice(&.{}));
+}
+
+test "participant slot error cleanup skips untouched zeroed slots and releases created prefix" {
+    const testing = std.testing;
+
+    const MockBackend = struct {
+        pub const Participant = struct { handle: usize };
+
+        fail_create_at: ?usize = null,
+        fail_post_at: ?usize = null,
+        destroyed: [8]usize = @splat(0),
+        destroyed_count: usize = 0,
+        saw_invalid_destroy: bool = false,
+
+        pub fn createParticipant(self: *@This(), pi: usize) !Participant {
+            if (self.fail_create_at) |at| {
+                if (pi == at) return error.CreateParticipantFailed;
+            }
+            return .{ .handle = pi + 1 };
+        }
+
+        pub fn postCreateParticipant(self: *@This(), pi: usize, _: Participant) !void {
+            if (self.fail_post_at) |at| {
+                if (pi == at) return error.CreateTopicFailed;
+            }
+        }
+
+        pub fn destroyParticipant(self: *@This(), dp: Participant) void {
+            if (dp.handle == 0) {
+                self.saw_invalid_destroy = true;
+                return;
+            }
+            self.destroyed[self.destroyed_count] = dp.handle;
+            self.destroyed_count += 1;
+        }
+    };
+
+    // Case 1: first participant creation fails — original error returned, no invalid handle touched.
+    {
+        var slots: [3]MockBackend.Participant = std.mem.zeroes([3]MockBackend.Participant);
+        var created_dps: usize = 0;
+        var backend = MockBackend{ .fail_create_at = 0 };
+        const res = initParticipantSlots(MockBackend, &backend, &slots, &created_dps);
+        try testing.expectError(error.CreateParticipantFailed, res);
+        try testing.expectEqual(@as(usize, 0), created_dps);
+        destroyParticipantSlots(MockBackend, &backend, &slots, created_dps);
+        try testing.expect(!backend.saw_invalid_destroy);
+        try testing.expectEqual(@as(usize, 0), backend.destroyed_count);
+    }
+
+    // Case 2: later participant creation fails — earlier participants cleaned up once, untouched slots skipped.
+    {
+        var slots: [4]MockBackend.Participant = std.mem.zeroes([4]MockBackend.Participant);
+        var created_dps: usize = 0;
+        var backend = MockBackend{ .fail_create_at = 2 };
+        const res = initParticipantSlots(MockBackend, &backend, &slots, &created_dps);
+        try testing.expectError(error.CreateParticipantFailed, res);
+        try testing.expectEqual(@as(usize, 2), created_dps);
+        destroyParticipantSlots(MockBackend, &backend, &slots, created_dps);
+        try testing.expect(!backend.saw_invalid_destroy);
+        try testing.expectEqual(@as(usize, 2), backend.destroyed_count);
+        try testing.expectEqual(@as(usize, 1), backend.destroyed[0]);
+        try testing.expectEqual(@as(usize, 2), backend.destroyed[1]);
+    }
+
+    // Case 3: failure after a valid participant is stored (e.g. topic creation) —
+    // stored participant is included in created_dps and released during cleanup.
+    {
+        var slots: [3]MockBackend.Participant = std.mem.zeroes([3]MockBackend.Participant);
+        var created_dps: usize = 0;
+        var backend = MockBackend{ .fail_post_at = 1 };
+        const res = initParticipantSlots(MockBackend, &backend, &slots, &created_dps);
+        try testing.expectError(error.CreateTopicFailed, res);
+        try testing.expectEqual(@as(usize, 2), created_dps);
+        destroyParticipantSlots(MockBackend, &backend, &slots, created_dps);
+        try testing.expect(!backend.saw_invalid_destroy);
+        try testing.expectEqual(@as(usize, 2), backend.destroyed_count);
+        try testing.expectEqual(@as(usize, 1), backend.destroyed[0]);
+        try testing.expectEqual(@as(usize, 2), backend.destroyed[1]);
+    }
+}
+
+test "createCandidateEntities cleans up safely on participant creation failure" {
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var log = event_log.EventLog{};
+    defer log.deinit();
+
+    // Invalid discovery_kind fails on first participant creation before any handle is stored.
+    var cmd_bad_kind = ipc.Command{
+        .participant_count = 2,
+        .entity_count = 2,
+        .discovery_kind = 99,
+    };
+    try testing.expectError(
+        error.InvalidDiscoveryKind,
+        createCandidateEntities(io, alloc, 62, .writer, 1, 1, cmd_bad_kind, &log),
+    );
+    // Invalid broker_view and broker_startup fail inside createParticipant before any handle is stored.
+    cmd_bad_kind.discovery_kind = 1;
+    cmd_bad_kind.broker_view = 99;
+    try testing.expectError(
+        error.InvalidBrokerView,
+        createCandidateEntities(io, alloc, 62, .writer, 1, 1, cmd_bad_kind, &log),
+    );
+    cmd_bad_kind.broker_view = 0;
+    cmd_bad_kind.broker_startup = 99;
+    try testing.expectError(
+        error.InvalidBrokerStartup,
+        createCandidateEntities(io, alloc, 62, .writer, 1, 1, cmd_bad_kind, &log),
+    );
 }
 
 test {
