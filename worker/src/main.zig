@@ -1927,7 +1927,8 @@ test "M11: dynamic participants, add/remove endpoints, and live updatePartitions
     try testing.expectEqual(@as(usize, 1), r_ent.?.endpoints.len);
     const p_guid_before = r_ent.?.endpoints[0].participant_guid;
 
-    // 3. Live partition mutation on reader: beta -> a* (matches alpha!).
+    // 3. Live partition mutation on both writer and reader: beta -> a* (matches alpha!).
+    try updatePartitions(&(w_ent.?), "alpha");
     try updatePartitions(&(r_ent.?), "a*");
     const deadline = common.clock.monotonicNs(io) + 5 * std.time.ns_per_s;
     while (common.clock.monotonicNs(io) < deadline) {
@@ -1937,8 +1938,26 @@ test "M11: dynamic participants, add/remove endpoints, and live updatePartitions
     try testing.expect(w_log.matched_count.load(.acquire) >= 1);
     try testing.expect(r_log.matched_count.load(.acquire) >= 1);
 
-    // 4. Remove endpoints while keeping participants alive, then re-add generation 2.
+    // 4. Create RTT reply endpoints on both writer & reader, then remove endpoints
+    // on both while keeping participants alive, then re-add generation 2 on reader.
+    var wl_w_cmd = w_cmd;
+    wl_w_cmd.use_workload_type = true;
+    var wl_r_cmd = r_cmd;
+    wl_r_cmd.use_workload_type = true;
+    var w_wl_ent: ?ActiveEntities = try createCandidateEntities(io, alloc, 82, .writer, 11, 1, wl_w_cmd, &w_log);
+    defer teardownEntities(&w_wl_ent, &w_log, io, false);
+    var r_wl_ent: ?ActiveEntities = try createCandidateEntities(io, alloc, 82, .reader, 12, 1, wl_r_cmd, &r_log);
+    defer teardownEntities(&r_wl_ent, &r_log, io, false);
+    try ensureReplyEndpoint(alloc, &(w_wl_ent.?), wl_w_cmd);
+    try ensureReplyEndpoint(alloc, &(r_wl_ent.?), wl_r_cmd);
+    removeEndpointsKeepParticipants(&(w_wl_ent.?), &w_log, io, true);
+    removeEndpointsKeepParticipants(&(r_wl_ent.?), &r_log, io, true);
+    try testing.expect(w_wl_ent.?.reply_reader == null);
+    try testing.expect(r_wl_ent.?.reply_writer == null);
+
+    removeEndpointsKeepParticipants(&(w_ent.?), &w_log, io, true);
     removeEndpointsKeepParticipants(&(r_ent.?), &r_log, io, true);
+    try testing.expectEqual(@as(usize, 0), w_ent.?.endpoints.len);
     try testing.expectEqual(@as(usize, 0), r_ent.?.endpoints.len);
     try addEndpointsToParticipants(io, alloc, &(r_ent.?), 2, 2, w_cmd, &r_log);
     try testing.expectEqual(@as(usize, 1), r_ent.?.endpoints.len);
