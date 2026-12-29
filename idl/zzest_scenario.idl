@@ -29,7 +29,11 @@ enum DistributionKind {
 enum EntryOperationKind {
     create_and_enable,
     delete_application_entities,
-    kill_worker
+    kill_worker,
+    create_participants,
+    add_endpoints,
+    remove_endpoints,
+    update_partitions
 };
 
 enum ServiceOperationKind {
@@ -131,6 +135,7 @@ struct BudgetLimits {
 struct EntryOperation {
     EntryOperationKind operation;
     sequence<string> roles;
+    @optional sequence<string> partitions;
 };
 
 struct StateDef {

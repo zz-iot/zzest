@@ -106,15 +106,27 @@ pub const ReconcileResult = struct {
 
 const EntityState = struct {
     entity_id: u32,
+    generation: u32 = 1,
     role_index: u32,
     role: node_plan.WorkerRoleKind,
     topic_name: []const u8,
     participant_guid: [16]u8,
     endpoint_guid: [16]u8,
+    created_epoch: u64 = 0,
+    deleted_epoch: u64 = 0,
     alive: bool = false,
     matched: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
     ready: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
 };
+
+fn entityGenKey(entity_id: u32, generation: u32) u64 {
+    return (@as(u64, entity_id) << 32) | @as(u64, generation);
+}
+
+fn isEntityActiveInEpoch(ent: EntityState, epoch: u64) bool {
+    if (ent.created_epoch == 0) return true;
+    return ent.created_epoch <= epoch and (ent.deleted_epoch == 0 or ent.deleted_epoch > epoch);
+}
 
 const IndexedEvent = struct {
     entity_idx: usize,
@@ -169,12 +181,19 @@ pub fn reconcileRun(
     // concrete entity GUIDs and pre-kill event histories.
     const role_killed_epoch = try a.alloc(u64, plan.roles.len);
     @memset(role_killed_epoch, 0);
+    const role_had_endpoints = try a.alloc(bool, plan.roles.len);
+    @memset(role_had_endpoints, false);
     for (plan.states, 0..) |st, si| {
         const ep: u64 = @intCast(si + 1);
         for (st.entry_ops) |op| {
             if (op.operation == .kill_worker) {
                 for (op.role_indices) |ri| {
                     if (ri < role_killed_epoch.len) role_killed_epoch[ri] = ep;
+                }
+            }
+            if (op.operation == .create_and_enable or op.operation == .add_endpoints) {
+                for (op.role_indices) |ri| {
+                    if (ri < role_had_endpoints.len) role_had_endpoints[ri] = true;
                 }
             }
         }
@@ -185,10 +204,11 @@ pub fn reconcileRun(
     var execution_ok = (total_workers_reported == total_workers_expected);
     var incumbent_guid_violations: u64 = 0;
 
-    // Build concrete entity table keyed by entity_id and indexed by (role_index, topic).
+    // Build concrete entity table keyed by (entity_id, generation) and indexed by (role_index, topic).
     var entities: std.ArrayList(EntityState) = .empty;
-    var entity_idx_by_id = std.AutoHashMapUnmanaged(u32, usize){};
-    var seen_ep_guids = std.AutoHashMapUnmanaged([16]u8, u32){};
+    var entity_idx_by_key = std.AutoHashMapUnmanaged(u64, usize){};
+    var seen_entity_ids = std.AutoHashMapUnmanaged(u32, void){};
+    var seen_ep_guids = std.AutoHashMapUnmanaged([16]u8, usize){};
     var all_events: std.ArrayList(IndexedEvent) = .empty;
 
     for (plan.processes) |pp| {
@@ -197,13 +217,14 @@ pub fn reconcileRun(
             continue;
         };
 
-        // Check for duplicate/changed GUIDs for the same entity_id (A05 incumbent retention).
+        // Check for duplicate/changed GUIDs for the same (entity_id, generation) (A05 incumbent retention).
         for (wa.entities) |er| {
             if (common.guid.isNil(er.participant_guid) or common.guid.isNil(er.endpoint_guid)) {
                 incumbent_guid_violations += 1;
                 continue;
             }
-            if (entity_idx_by_id.get(er.entity_id)) |existing_idx| {
+            const eg_key = entityGenKey(er.entity_id, er.generation);
+            if (entity_idx_by_key.get(eg_key)) |existing_idx| {
                 const ex = entities.items[existing_idx];
                 if (!common.guid.eql(ex.endpoint_guid, er.endpoint_guid) or
                     !common.guid.eql(ex.participant_guid, er.participant_guid))
@@ -220,20 +241,24 @@ pub fn reconcileRun(
             const idx = entities.items.len;
             try entities.append(a, .{
                 .entity_id = er.entity_id,
+                .generation = er.generation,
                 .role_index = pp.role_index,
                 .role = er.role,
                 .topic_name = try a.dupe(u8, er.topic_name),
                 .participant_guid = er.participant_guid,
                 .endpoint_guid = er.endpoint_guid,
             });
-            try entity_idx_by_id.put(a, er.entity_id, idx);
-            try seen_ep_guids.put(a, er.endpoint_guid, er.entity_id);
+            try entity_idx_by_key.put(a, eg_key, idx);
+            try seen_entity_ids.put(a, er.entity_id, {});
+            try seen_ep_guids.put(a, er.endpoint_guid, idx);
         }
 
-        // Verify every planned entity in this process was reported.
-        for (pp.entities) |pe| {
-            if (!entity_idx_by_id.contains(pe.entity_id)) {
-                execution_ok = false;
+        // Verify every planned entity in this process was reported (for roles that created endpoints).
+        if (pp.role_index < role_had_endpoints.len and role_had_endpoints[pp.role_index]) {
+            for (pp.entities) |pe| {
+                if (!seen_entity_ids.contains(pe.entity_id)) {
+                    execution_ok = false;
+                }
             }
         }
 
@@ -250,7 +275,12 @@ pub fn reconcileRun(
                 last_epoch = @max(last_epoch, ev.occurrence_epoch);
                 break :blk ev.occurrence_epoch + 1;
             } else last_epoch + 1;
-            if (entity_idx_by_id.get(ev.entity_id)) |eidx| {
+            if (entity_idx_by_key.get(entityGenKey(ev.entity_id, ev.generation))) |eidx| {
+                if (ev.kind == .EVT_ENTITY_CREATED and entities.items[eidx].created_epoch == 0) {
+                    entities.items[eidx].created_epoch = eff_epoch;
+                } else if (ev.kind == .EVT_ENTITY_DELETED) {
+                    entities.items[eidx].deleted_epoch = eff_epoch;
+                }
                 try all_events.append(a, .{
                     .entity_idx = eidx,
                     .effective_epoch = eff_epoch,
@@ -309,9 +339,11 @@ pub fn reconcileRun(
         for (st.edges) |edge| {
             for (entities.items, 0..) |we, wi| {
                 if (we.role != .writer or we.role_index != edge.writer_role_index) continue;
+                if (!isEntityActiveInEpoch(we, epoch)) continue;
                 if (!std.mem.eql(u8, we.topic_name, edge.topic_name)) continue;
                 for (entities.items, 0..) |re, ri| {
                     if (re.role != .reader or re.role_index != edge.reader_role_index) continue;
+                    if (!isEntityActiveInEpoch(re, epoch)) continue;
                     if (!std.mem.eql(u8, re.topic_name, edge.topic_name)) continue;
                     try expected_peers[wi].put(a, re.endpoint_guid, edge.reliable);
                     try expected_peers[ri].put(a, we.endpoint_guid, edge.reliable);
@@ -409,9 +441,11 @@ pub fn reconcileRun(
         for (st.edges) |edge| {
             for (entities.items) |we| {
                 if (we.role != .writer or we.role_index != edge.writer_role_index) continue;
+                if (!isEntityActiveInEpoch(we, epoch)) continue;
                 if (!std.mem.eql(u8, we.topic_name, edge.topic_name)) continue;
                 for (entities.items) |re| {
                     if (re.role != .reader or re.role_index != edge.reader_role_index) continue;
+                    if (!isEntityActiveInEpoch(re, epoch)) continue;
                     if (!std.mem.eql(u8, re.topic_name, edge.topic_name)) continue;
                     expected_pair_count += 1;
 
@@ -445,12 +479,10 @@ pub fn reconcileRun(
                 var it = ent.matched.keyIterator();
                 while (it.next()) |peer_guid| {
                     if (!expected_peers[ei].contains(peer_guid.*)) {
-                        if (seen_ep_guids.get(peer_guid.*)) |peer_eid| {
-                            if (entity_idx_by_id.get(peer_eid)) |pidx| {
-                                const peer_ri = entities.items[pidx].role_index;
-                                if (peer_ri < role_killed_epoch.len and role_killed_epoch[peer_ri] == epoch) {
-                                    departures_incomplete += 1;
-                                }
+                        if (seen_ep_guids.get(peer_guid.*)) |pidx| {
+                            const peer_ri = entities.items[pidx].role_index;
+                            if (peer_ri < role_killed_epoch.len and role_killed_epoch[peer_ri] == epoch) {
+                                departures_incomplete += 1;
                             }
                         }
                         try unexpected_seen[ei].put(a, peer_guid.*, {});
@@ -460,9 +492,9 @@ pub fn reconcileRun(
             unexpected_peers += unexpected_seen[ei].count();
         }
 
-        // Check that any role deleted in this state has no surviving alive entities.
+        // Check that any role deleted or stripped of endpoints in this state has no surviving alive entities.
         for (st.entry_ops) |op| {
-            if (op.operation != .delete_application_entities) continue;
+            if (op.operation != .delete_application_entities and op.operation != .remove_endpoints) continue;
             for (op.role_indices) |ri| {
                 for (entities.items) |ent| {
                     if (ent.role_index == ri and ent.alive) {

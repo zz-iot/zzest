@@ -1201,13 +1201,14 @@ fn executeWorkerPhase(
                     .use_keyed_workload_type = w.plan_proc.use_keyed_workload_type,
                     .max_instances = w.plan_proc.max_instance_count,
                     .workload_instance_count = st.workload.instance_count,
-                    .partitions = try encodePartitionsWire(w.plan_proc.partitions),
+                    .partitions = try encodePartitionsWire(if (act.mutation_kind == common.fixture.MUTATION_UPDATE_PARTITIONS) act.partitions else w.plan_proc.partitions),
                     .fragment_size = w.plan_proc.discovery.fragment_size,
                     .udp_recv_buffer_size = w.plan_proc.discovery.udp_recv_buffer_size,
                     .udp_send_buffer_size = w.plan_proc.discovery.udp_send_buffer_size,
                     .has_tcp_enabled = w.plan_proc.discovery.tcp_enabled != null,
                     .tcp_enabled = w.plan_proc.discovery.tcp_enabled orelse false,
                     .tcp_bind_address = try ipc_codec.makeBoundedStr(128, w.plan_proc.discovery.tcp_bind_address),
+                    .mutation_kind = act.mutation_kind,
                 };
                 try ipc_codec.send(&w.conn.?, io, frame_buf, .command, ipc.Command, &c, common.clock.remainingMs(io, deadline_ns));
             }
