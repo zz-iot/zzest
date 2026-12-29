@@ -344,17 +344,26 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
     test_step.dependOn(&b.addRunArtifact(m2_tests).step);
-    test_step.dependOn(&b.addRunArtifact(m2_mgmt_tests).step);
-    test_step.dependOn(&b.addRunArtifact(m3_tests).step);
     test_step.dependOn(&b.addRunArtifact(m4_tests).step);
     test_step.dependOn(&b.addRunArtifact(m5_tests).step);
     test_step.dependOn(&b.addRunArtifact(m6_tests).step);
     test_step.dependOn(&b.addRunArtifact(m7_tests).step);
-    test_step.dependOn(&b.addRunArtifact(m8_tests).step);
-    test_step.dependOn(&b.addRunArtifact(m9_tests).step);
-    test_step.dependOn(&b.addRunArtifact(m10_tests).step);
-    test_step.dependOn(&b.addRunArtifact(m11_tests).step);
     test_step.dependOn(&b.addRunArtifact(node_daemon_tests).step);
+
+    // Serialize live multi-process DDS test suites so compilation still runs in
+    // parallel while SPDP/SEDP discovery does not starve on 2-vCPU CI runners.
+    const run_m2_mgmt = b.addRunArtifact(m2_mgmt_tests);
+    const run_m3 = b.addRunArtifact(m3_tests);
+    const run_m8 = b.addRunArtifact(m8_tests);
+    const run_m9 = b.addRunArtifact(m9_tests);
+    const run_m10 = b.addRunArtifact(m10_tests);
+    const run_m11 = b.addRunArtifact(m11_tests);
+    run_m3.step.dependOn(&run_m2_mgmt.step);
+    run_m8.step.dependOn(&run_m3.step);
+    run_m9.step.dependOn(&run_m8.step);
+    run_m10.step.dependOn(&run_m9.step);
+    run_m11.step.dependOn(&run_m10.step);
+    test_step.dependOn(&run_m11.step);
 
     const m0_tests_llvm = b.addTest(.{
         .name = "zzest-control-m0-tests",
