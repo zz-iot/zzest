@@ -254,4 +254,18 @@ test "M12: RunReport v4 CDR1/JSON/text, v3 upgrade, and compare wire traffic del
     try testing.expect(std.mem.indexOf(u8, cmp_js, "\"wire_traffic\":") != null);
     try testing.expect(std.mem.indexOf(u8, cmp_js, "\"baseline_udp_out_datagrams\": \"1200\"") != null);
     try testing.expect(std.mem.indexOf(u8, cmp_js, "\"candidate_udp_rcvbuf_errors\": \"0\"") != null);
+
+    // 5. One-sided wire traffic counters (e.g. upgraded v3 baseline vs v4 candidate) render cleanly in text.
+    var cmp_one = try compare.compareReports(alloc, v3_up, true, rep_c, true);
+    defer cmp_one.deinit();
+    const cmp_one_txt = try cmp_one.formatText(alloc);
+    defer alloc.free(cmp_one_txt);
+    try testing.expect(std.mem.indexOf(u8, cmp_one_txt, "udp_out=unavailable->900") != null);
+    try testing.expect(std.mem.indexOf(u8, cmp_one_txt, "udp_rcvbuf_err=unavailable->0") != null);
+
+    var cmp_rev = try compare.compareReports(alloc, rep_b, true, v3_up, true);
+    defer cmp_rev.deinit();
+    const cmp_rev_txt = try cmp_rev.formatText(alloc);
+    defer alloc.free(cmp_rev_txt);
+    try testing.expect(std.mem.indexOf(u8, cmp_rev_txt, "udp_out=1200->unavailable") != null);
 }

@@ -168,26 +168,11 @@ pub const CompareResult = struct {
             try w.writeAll("\nWire Traffic Deltas (host OS counters):\n");
             for (self.net_deltas) |nd| {
                 try w.print("  {s}:", .{nd.node_label});
-                if (nd.base_udp_out != null and nd.cand_udp_out != null) {
-                    const diff: i128 = @as(i128, nd.cand_udp_out.?) - @as(i128, nd.base_udp_out.?);
-                    try w.print(" udp_out={d}->{d} ({d})", .{ nd.base_udp_out.?, nd.cand_udp_out.?, diff });
-                }
-                if (nd.base_udp_in != null and nd.cand_udp_in != null) {
-                    const diff: i128 = @as(i128, nd.cand_udp_in.?) - @as(i128, nd.base_udp_in.?);
-                    try w.print(" udp_in={d}->{d} ({d})", .{ nd.base_udp_in.?, nd.cand_udp_in.?, diff });
-                }
-                if (nd.base_udp_rcvbuf_errors != null and nd.cand_udp_rcvbuf_errors != null) {
-                    const diff: i128 = @as(i128, nd.cand_udp_rcvbuf_errors.?) - @as(i128, nd.base_udp_rcvbuf_errors.?);
-                    try w.print(" udp_rcvbuf_err={d}->{d} ({d})", .{ nd.base_udp_rcvbuf_errors.?, nd.cand_udp_rcvbuf_errors.?, diff });
-                }
-                if (nd.base_tx_bytes != null and nd.cand_tx_bytes != null) {
-                    const diff: i128 = @as(i128, nd.cand_tx_bytes.?) - @as(i128, nd.base_tx_bytes.?);
-                    try w.print(" tx_bytes={d}->{d} ({d})", .{ nd.base_tx_bytes.?, nd.cand_tx_bytes.?, diff });
-                }
-                if (nd.base_rx_bytes != null and nd.cand_rx_bytes != null) {
-                    const diff: i128 = @as(i128, nd.cand_rx_bytes.?) - @as(i128, nd.base_rx_bytes.?);
-                    try w.print(" rx_bytes={d}->{d} ({d})", .{ nd.base_rx_bytes.?, nd.cand_rx_bytes.?, diff });
-                }
+                try writeOptNetDelta(w, "udp_out", nd.base_udp_out, nd.cand_udp_out);
+                try writeOptNetDelta(w, "udp_in", nd.base_udp_in, nd.cand_udp_in);
+                try writeOptNetDelta(w, "udp_rcvbuf_err", nd.base_udp_rcvbuf_errors, nd.cand_udp_rcvbuf_errors);
+                try writeOptNetDelta(w, "tx_bytes", nd.base_tx_bytes, nd.cand_tx_bytes);
+                try writeOptNetDelta(w, "rx_bytes", nd.base_rx_bytes, nd.cand_rx_bytes);
                 try w.writeAll("\n");
             }
         }
@@ -308,6 +293,19 @@ pub const CompareResult = struct {
         return out.toOwnedSlice();
     }
 };
+
+fn writeOptNetDelta(w: anytype, label: []const u8, base_opt: ?u64, cand_opt: ?u64) !void {
+    if (base_opt) |b| {
+        if (cand_opt) |c| {
+            const diff: i128 = @as(i128, c) - @as(i128, b);
+            try w.print(" {s}={d}->{d} ({d})", .{ label, b, c, diff });
+        } else {
+            try w.print(" {s}={d}->unavailable", .{ label, b });
+        }
+    } else if (cand_opt) |c| {
+        try w.print(" {s}=unavailable->{d}", .{ label, c });
+    }
+}
 
 fn writeOptU64Json(w: anytype, key: []const u8, val: ?u64, comma: bool) !void {
     if (val) |v| {
