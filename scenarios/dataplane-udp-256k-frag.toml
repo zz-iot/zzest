@@ -1,0 +1,54 @@
+# UDP 256 KiB DATA_FRAG stress scenario with under-MTU 1280B fragments,
+# 1 MiB UDP socket buffers, and a zero-loss acceptance gate.
+schema_version = 1
+name = "dataplane-udp-256k-frag"
+resource_files = ["m10-resources.toml"]
+state_order = ["establish", "stream_udp_256k"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."M10::Bench"]
+allocation = "reserved_per_run"
+
+[roles.writers]
+application_ref = "M10::UdpFragWriter"
+count = 1
+node = "writers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.readers]
+application_ref = "M10::UdpFragReader"
+count = 1
+node = "readers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish]
+members = ["writers", "readers"]
+entry = [{ operation = "create_and_enable", roles = ["writers", "readers"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true
+
+[states.stream_udp_256k]
+members = ["writers", "readers"]
+entry = []
+completion = "duration"
+duration = "2s"
+timeout = "20s"
+
+[states.stream_udp_256k.workload]
+kind = "throughput"
+payload_bytes = 262144
+rate_hz = 10
+max_loss_ratio = 0.0

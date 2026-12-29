@@ -50,6 +50,7 @@ pub fn main(init: std.process.Init) !u8 {
         var artifact_dir: ?[]const u8 = null;
         var dry_run = false;
         var enable_probe = false;
+        var discovery_timeout_ms: u64 = 10_000;
         var command_timeout_ms: u64 = 15_000;
         var rep_override: ?u32 = null;
         var node_bindings: std.ArrayList(controller_run.NodeBinding) = .empty;
@@ -70,6 +71,9 @@ pub fn main(init: std.process.Init) !u8 {
                 dry_run = true;
             } else if (std.mem.eql(u8, arg, "--probe")) {
                 enable_probe = true;
+            } else if (std.mem.eql(u8, arg, "--discovery-timeout-ms")) {
+                const v = args.next() orelse return error.MissingArgument;
+                discovery_timeout_ms = try std.fmt.parseInt(u64, v, 10);
             } else if (std.mem.eql(u8, arg, "--command-timeout-ms")) {
                 const v = args.next() orelse return error.MissingArgument;
                 command_timeout_ms = try std.fmt.parseInt(u64, v, 10);
@@ -107,7 +111,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
 
         const path = scenario_path orelse {
-            std.debug.print("usage: zzest run <scenario.toml> [--mgmt-domain <id>] [--domain <id>] [--node <plan>=<target>] [--artifact-dir <dir>]\n", .{});
+            std.debug.print("usage: zzest run <scenario.toml> [--mgmt-domain <id>] [--domain <id>] [--node <plan>=<target>] [--discovery-timeout-ms <ms>] [--command-timeout-ms <ms>] [--artifact-dir <dir>]\n", .{});
             return 2;
         };
 
@@ -135,6 +139,7 @@ pub fn main(init: std.process.Init) !u8 {
             .artifact_dir = artifact_dir,
             .dry_run = dry_run,
             .enable_probe = enable_probe,
+            .discovery_timeout_ms = discovery_timeout_ms,
             .command_timeout_ms = command_timeout_ms,
         });
         const run_hex = common.guid.formatHex(res.run_id);
@@ -164,6 +169,49 @@ pub fn main(init: std.process.Init) !u8 {
         defer alloc.free(line);
         try writeStdout(io, line);
         return if (res.ok) 0 else 1;
+    }
+
+    if (std.mem.eql(u8, subcmd, "nodes")) {
+        var mgmt_domain: u32 = mgmt_dds.DEFAULT_MGMT_DOMAIN_ID;
+        var wait_ms: u64 = 2_000;
+
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--mgmt-domain")) {
+                const v = args.next() orelse return error.MissingArgument;
+                mgmt_domain = try std.fmt.parseInt(u32, v, 10);
+            } else if (std.mem.eql(u8, arg, "--wait-ms")) {
+                const v = args.next() orelse return error.MissingArgument;
+                wait_ms = try std.fmt.parseInt(u64, v, 10);
+            } else {
+                std.debug.print("zzest nodes: unknown flag '{s}'\n", .{arg});
+                return 2;
+            }
+        }
+
+        const nodes = try controller_run.discoverNodes(io, alloc, mgmt_domain, wait_ms);
+        defer controller_run.freeDiscoveredNodes(alloc, nodes);
+
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.print("Discovered {d} node(s) on mgmt_domain={d} (waited {d}ms):\n", .{ nodes.len, mgmt_domain, wait_ms });
+        for (nodes) |n| {
+            const inc_hex = common.guid.formatHex(n.node_incarnation);
+            try w.print("  {s}  state={s}  arch={s}  worker={s}  caps=0x{x}  proto=v{d}.{d}  inc={s}\n", .{
+                n.node_label,
+                @tagName(n.availability),
+                n.os_arch,
+                n.worker_version,
+                n.capabilities_mask,
+                n.protocol_major,
+                n.protocol_minor,
+                inc_hex[0..12],
+            });
+        }
+        const text = try out.toOwnedSlice();
+        defer alloc.free(text);
+        try writeStdout(io, text);
+        return 0;
     }
 
     if (std.mem.eql(u8, subcmd, "validate") or std.mem.eql(u8, subcmd, "plan")) {
@@ -471,7 +519,7 @@ pub fn main(init: std.process.Init) !u8 {
         return if (audit.overallPass()) 0 else 1;
     }
 
-    std.debug.print("zzest: unknown command '{s}' (try --version, validate, plan, run, report, compare, or m0-run)\n", .{subcmd});
+    std.debug.print("zzest: unknown command '{s}' (try --version, nodes, validate, plan, run, report, compare, or m0-run)\n", .{subcmd});
     return 2;
 }
 

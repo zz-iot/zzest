@@ -75,6 +75,86 @@ pub const RunResult = struct {
     stats: mgmt.Stats,
 };
 
+pub const DiscoveredNode = struct {
+    node_label: []u8,
+    node_incarnation: [16]u8,
+    os_arch: []u8,
+    worker_version: []u8,
+    availability: ctrl.NodeAvailability,
+    capabilities_mask: u64,
+    protocol_major: u32,
+    protocol_minor: u32,
+
+    pub fn deinit(self: *DiscoveredNode, alloc: std.mem.Allocator) void {
+        alloc.free(self.node_label);
+        alloc.free(self.os_arch);
+        alloc.free(self.worker_version);
+    }
+};
+
+pub fn freeDiscoveredNodes(alloc: std.mem.Allocator, nodes: []DiscoveredNode) void {
+    for (nodes) |*n| n.deinit(alloc);
+    alloc.free(nodes);
+}
+
+/// Discovers `zzest-node` instances publishing `NodeStatus` on `mgmt_domain_id`
+/// for `wait_ms` milliseconds, returning the latest status per unique incarnation.
+pub fn discoverNodes(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    mgmt_domain_id: u32,
+    wait_ms: u64,
+) ![]DiscoveredNode {
+    var ep = try mgmt.ControllerEndpoint.init(alloc, mgmt_domain_id);
+    defer ep.deinit();
+
+    var nodes: std.ArrayList(DiscoveredNode) = .empty;
+    errdefer {
+        for (nodes.items) |*n| n.deinit(alloc);
+        nodes.deinit(alloc);
+    }
+
+    const deadline = deadlineAfterMs(io, wait_ms);
+    var status_sample: ctrl.NodeStatus = .{};
+    while (true) {
+        while (try ep.takeNodeStatus(&status_sample)) {
+            if (status_sample.protocol_major != common.frame.PROTOCOL_MAJOR) continue;
+            var updated = false;
+            for (nodes.items) |*existing| {
+                if (std.mem.eql(u8, &existing.node_incarnation, &status_sample.node_incarnation.value)) {
+                    existing.availability = status_sample.availability;
+                    existing.capabilities_mask = status_sample.capabilities_mask;
+                    existing.protocol_minor = status_sample.protocol_minor;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                const lbl = try alloc.dupe(u8, status_sample.node_label.slice());
+                errdefer alloc.free(lbl);
+                const arch = try alloc.dupe(u8, status_sample.os_arch.slice());
+                errdefer alloc.free(arch);
+                const wver = try alloc.dupe(u8, status_sample.worker_version.slice());
+                errdefer alloc.free(wver);
+                try nodes.append(alloc, .{
+                    .node_label = lbl,
+                    .node_incarnation = status_sample.node_incarnation.value,
+                    .os_arch = arch,
+                    .worker_version = wver,
+                    .availability = status_sample.availability,
+                    .capabilities_mask = status_sample.capabilities_mask,
+                    .protocol_major = status_sample.protocol_major,
+                    .protocol_minor = status_sample.protocol_minor,
+                });
+            }
+        }
+        if (common.clock.monotonicNs(io) >= deadline) break;
+        sleepMs(io, 20);
+    }
+
+    return nodes.toOwnedSlice(alloc);
+}
+
 pub fn executeOverDds(
     io: std.Io,
     alloc: std.mem.Allocator,

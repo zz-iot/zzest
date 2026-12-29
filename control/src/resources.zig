@@ -121,6 +121,11 @@ pub const ParticipantDiscovery = struct {
     initial_burst_period_ms: u32 = 0,
     domain_tag: []const u8 = "",
     shmem_enabled: ?bool = null,
+    fragment_size: u16 = 0,
+    udp_recv_buffer_size: u32 = 0,
+    udp_send_buffer_size: u32 = 0,
+    tcp_enabled: ?bool = null,
+    tcp_bind_address: []const u8 = "",
 
     pub fn eql(a: ParticipantDiscovery, b: ParticipantDiscovery) bool {
         return a.kind == b.kind and
@@ -135,7 +140,12 @@ pub const ParticipantDiscovery = struct {
             a.initial_burst_extra_count == b.initial_burst_extra_count and
             a.initial_burst_period_ms == b.initial_burst_period_ms and
             std.mem.eql(u8, a.domain_tag, b.domain_tag) and
-            a.shmem_enabled == b.shmem_enabled;
+            a.shmem_enabled == b.shmem_enabled and
+            a.fragment_size == b.fragment_size and
+            a.udp_recv_buffer_size == b.udp_recv_buffer_size and
+            a.udp_send_buffer_size == b.udp_send_buffer_size and
+            a.tcp_enabled == b.tcp_enabled and
+            std.mem.eql(u8, a.tcp_bind_address, b.tcp_bind_address);
     }
 
     pub fn isDefault(self: ParticipantDiscovery) bool {
@@ -710,6 +720,24 @@ pub fn resolveInputs(
                         disc.domain_tag = try a.dupe(u8, tag);
                     }
                     disc.shmem_enabled = dp.participant.shmem_enabled;
+                    if (dp.participant.fragment_size) |fs| {
+                        if (fs == 0) {
+                            return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "fragment_size" });
+                        }
+                        disc.fragment_size = fs;
+                    }
+                    if (dp.participant.udp_recv_buffer_size) |rb| disc.udp_recv_buffer_size = rb;
+                    if (dp.participant.udp_send_buffer_size) |sb| disc.udp_send_buffer_size = sb;
+                    disc.tcp_enabled = dp.participant.tcp_enabled;
+                    if (dp.participant.tcp_bind_address) |taddr| {
+                        if (taddr.len > 128 or std.mem.indexOfAny(u8, taddr, " \t\r\n\x00") != null) {
+                            return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "tcp_bind_address" });
+                        }
+                        disc.tcp_bind_address = try a.dupe(u8, taddr);
+                    }
+                    if ((disc.tcp_enabled orelse false) and disc.tcp_bind_address.len == 0) {
+                        return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "tcp_bind_address" });
+                    }
                     if (disc.kind == .DISCOVERY_BROKER or (disc.broker_enabled orelse false)) {
                         if (disc.broker_address.len == 0) {
                             return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "discovery", "broker", "addresses" });
