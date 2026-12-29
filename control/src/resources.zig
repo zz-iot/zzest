@@ -97,11 +97,13 @@ pub const Endpoint = struct {
 
 pub const Publisher = struct {
     name: []const u8,
+    partitions: []const []const u8 = &.{},
     writers: []const Endpoint,
 };
 
 pub const Subscriber = struct {
     name: []const u8,
+    partitions: []const []const u8 = &.{},
     readers: []const Endpoint,
 };
 
@@ -118,6 +120,7 @@ pub const ParticipantDiscovery = struct {
     initial_burst_extra_count: ?u32 = null,
     initial_burst_period_ms: u32 = 0,
     domain_tag: []const u8 = "",
+    shmem_enabled: ?bool = null,
 
     pub fn eql(a: ParticipantDiscovery, b: ParticipantDiscovery) bool {
         return a.kind == b.kind and
@@ -131,7 +134,8 @@ pub const ParticipantDiscovery = struct {
             a.announcement_period_ms == b.announcement_period_ms and
             a.initial_burst_extra_count == b.initial_burst_extra_count and
             a.initial_burst_period_ms == b.initial_burst_period_ms and
-            std.mem.eql(u8, a.domain_tag, b.domain_tag);
+            std.mem.eql(u8, a.domain_tag, b.domain_tag) and
+            a.shmem_enabled == b.shmem_enabled;
     }
 
     pub fn isDefault(self: ParticipantDiscovery) bool {
@@ -590,7 +594,14 @@ pub fn resolveInputs(
                             );
                         }
                         sortByName(Endpoint, writers);
-                        out_pub.* = .{ .name = try a.dupe(u8, pub_def.name), .writers = writers };
+                        const pub_parts = try resolvePartitions(
+                            a,
+                            diag,
+                            p,
+                            pub_def.publisher_qos.partition,
+                            &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "publisher", pub_key, "publisher_qos", "partition", "name" },
+                        );
+                        out_pub.* = .{ .name = try a.dupe(u8, pub_def.name), .partitions = pub_parts, .writers = writers };
                     }
                     sortByName(Publisher, pubs);
 
@@ -645,7 +656,14 @@ pub fn resolveInputs(
                             );
                         }
                         sortByName(Endpoint, readers);
-                        out_sub.* = .{ .name = try a.dupe(u8, sub_def.name), .readers = readers };
+                        const sub_parts = try resolvePartitions(
+                            a,
+                            diag,
+                            p,
+                            sub_def.subscriber_qos.partition,
+                            &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "subscriber", sub_key, "subscriber_qos", "partition", "name" },
+                        );
+                        out_sub.* = .{ .name = try a.dupe(u8, sub_def.name), .partitions = sub_parts, .readers = readers };
                     }
                     sortByName(Subscriber, subs);
 
@@ -691,6 +709,7 @@ pub fn resolveInputs(
                         if (tag.len > 128) return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "participant", "domain_tag" });
                         disc.domain_tag = try a.dupe(u8, tag);
                     }
+                    disc.shmem_enabled = dp.participant.shmem_enabled;
                     if (disc.kind == .DISCOVERY_BROKER or (disc.broker_enabled orelse false)) {
                         if (disc.broker_address.len == 0) {
                             return failDoc(diag, p, error.InvalidDiscoveryConfig, &.{ "application_library", lib_key, "application", app_key, "domain_participant", dp_key, "discovery", "broker", "addresses" });
@@ -744,6 +763,32 @@ pub fn resolveInputs(
         .applications = applications,
         .origins = origins,
     };
+}
+
+fn resolvePartitions(
+    a: std.mem.Allocator,
+    diag: *Diagnostic,
+    p: *const ParsedDoc,
+    part_qos: schema.PartitionQos,
+    path: []const []const u8,
+) ResolveError![]const []const u8 {
+    const raw = part_qos.name orelse return &.{};
+    const items = elements(raw);
+    if (items.len == 0) return &.{};
+    if (items.len > 16) return failDoc(diag, p, error.InvalidQos, path);
+    const out = try a.alloc([]const u8, items.len);
+    var total_bytes: usize = 0;
+    for (items, out, 0..) |item_raw, *dst, i| {
+        const s = std.mem.span(item_raw);
+        if (s.len > 64) return failDoc(diag, p, error.InvalidQos, path);
+        for (s) |ch| {
+            if (ch == '\n' or ch == '\r' or ch == 0) return failDoc(diag, p, error.InvalidQos, path);
+        }
+        total_bytes += s.len + @as(usize, if (i > 0) 1 else 0);
+        if (total_bytes > 256) return failDoc(diag, p, error.InvalidQos, path);
+        dst.* = try a.dupe(u8, s);
+    }
+    return out;
 }
 
 fn resolveEndpoint(
@@ -928,7 +973,9 @@ pub fn isSupportedTypeRef(type_ref: []const u8) bool {
     return std.mem.eql(u8, type_ref, "zzest_types::Probe") or
         std.mem.eql(u8, type_ref, "zzest::Probe") or
         std.mem.eql(u8, type_ref, "zzest_types::WorkloadSample") or
-        std.mem.eql(u8, type_ref, "zzest::WorkloadSample");
+        std.mem.eql(u8, type_ref, "zzest::WorkloadSample") or
+        std.mem.eql(u8, type_ref, "zzest_types::KeyedWorkloadSample") or
+        std.mem.eql(u8, type_ref, "zzest::KeyedWorkloadSample");
 }
 
 pub fn isValidSimpleName(name: []const u8) bool {
