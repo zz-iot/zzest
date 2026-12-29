@@ -17,6 +17,7 @@ pub const FIXTURE_NAME: []const u8 = "m0_two_worker_discovery_proof";
 pub const TOPIC_NAME: [:0]const u8 = "zzest.m0.probe";
 pub const TYPE_NAME: [:0]const u8 = "zzest::Probe";
 pub const WORKLOAD_TYPE_NAME: [:0]const u8 = "zzest::WorkloadSample";
+pub const KEYED_WORKLOAD_TYPE_NAME: [:0]const u8 = "zzest::KeyedWorkloadSample";
 
 pub const WRITER_PROCESS_ID: u32 = 1;
 pub const READER_PROCESS_ID: u32 = 2;
@@ -219,6 +220,14 @@ pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
     0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00,
     // workload_reply_topic = "" (length 1 + NUL)
+    0x01, 0x00, 0x00, 0x00,
+    0x00,
+    // has_shmem_enabled=false, shmem_enabled=false, use_keyed_workload_type=false (aligned to 4B before u32)
+    0x00, 0x00, 0x00,
+    // max_instances=0, workload_instance_count=0
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    // partitions = "" (length 1 + NUL)
     0x01, 0x00, 0x00, 0x00,
     0x00,
 };

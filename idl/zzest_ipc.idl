@@ -116,6 +116,12 @@ module zzest_ipc {
         unsigned long      workload_sample_count;
         unsigned long      workload_duration_ms;
         string<128>        workload_reply_topic;
+        boolean            has_shmem_enabled;
+        boolean            shmem_enabled;
+        boolean            use_keyed_workload_type;
+        unsigned long      max_instances;
+        unsigned long      workload_instance_count;
+        string<256>        partitions;
     };
 
     @final

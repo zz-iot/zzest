@@ -1196,6 +1196,12 @@ fn executeWorkerPhase(
                     .workload_sample_count = st.workload.sample_count,
                     .workload_duration_ms = @intCast(@min(st.duration_ms, std.math.maxInt(u32))),
                     .workload_reply_topic = try ipc_codec.makeBoundedStr(128, st.workload.reply_topic),
+                    .has_shmem_enabled = w.plan_proc.discovery.shmem_enabled != null,
+                    .shmem_enabled = w.plan_proc.discovery.shmem_enabled orelse false,
+                    .use_keyed_workload_type = w.plan_proc.use_keyed_workload_type,
+                    .max_instances = w.plan_proc.max_instance_count,
+                    .workload_instance_count = st.workload.instance_count,
+                    .partitions = try encodePartitionsWire(w.plan_proc.partitions),
                 };
                 try ipc_codec.send(&w.conn.?, io, frame_buf, .command, ipc.Command, &c, common.clock.remainingMs(io, deadline_ns));
             }
@@ -2074,6 +2080,23 @@ fn sendEvent(
         .detail = codec.makeBoundedStr(128, detail) catch .{},
     };
     try ep.writeEvent(io, ev, deadline_ns);
+}
+
+fn encodePartitionsWire(parts: []const []const u8) !@TypeOf(@as(ipc.Command, .{}).partitions) {
+    if (parts.len == 0) return .{};
+    var buf: [256]u8 = undefined;
+    var pos: usize = 0;
+    for (parts, 0..) |p, i| {
+        if (i > 0) {
+            if (pos >= buf.len) return error.PartitionsTooLong;
+            buf[pos] = '\n';
+            pos += 1;
+        }
+        if (pos + p.len > buf.len) return error.PartitionsTooLong;
+        @memcpy(buf[pos .. pos + p.len], p);
+        pos += p.len;
+    }
+    return ipc_codec.makeBoundedStr(256, buf[0..pos]);
 }
 
 fn sanitizeLogComponent(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {

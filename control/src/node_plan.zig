@@ -21,7 +21,7 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
-const PLAN_FORMAT_VERSION: u16 = 4;
+const PLAN_FORMAT_VERSION: u16 = 5;
 const ARTIFACT_FORMAT_VERSION: u16 = 5;
 
 pub const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
@@ -67,6 +67,7 @@ pub const NodeWorkloadPlan = struct {
     sample_count: u32 = 0,
     reply_topic: []const u8 = "",
     sequence_tracking: SequenceTrackingMode = .exact,
+    instance_count: u32 = 0,
 };
 
 pub const ServiceKind = enum(u8) {
@@ -104,6 +105,9 @@ pub const NodeProcessPlan = struct {
     history_depth: u32,
     topic_name: []const u8,
     use_workload_type: bool = false,
+    use_keyed_workload_type: bool = false,
+    max_instance_count: u32 = 1,
+    partitions: []const []const u8 = &.{},
     discovery: resources.ParticipantDiscovery = .{},
 };
 
@@ -192,7 +196,6 @@ pub const NodePlan = struct {
         for (plan.states) |st| {
             if (st.workload.kind != .none) {
                 any_workload_state = true;
-                break;
             }
         }
 
@@ -202,17 +205,37 @@ pub const NodePlan = struct {
             if (pp.entities.len == 0) return error.EmptyProcessEntities;
             if (any_workload_state and pp.entities.len != 1) return error.UnsupportedProcessLayout;
             const first = pp.entities[0];
-            const use_wl = any_workload_state or
+            var proc_max_inst: u32 = 1;
+            for (plan.states) |st| {
+                var is_member = false;
+                for (st.member_role_indices) |ri| {
+                    if (ri == pp.role_index) {
+                        is_member = true;
+                        break;
+                    }
+                }
+                if (!is_member) continue;
+                if (st.workload.instance_count > 0) {
+                    proc_max_inst = @max(proc_max_inst, st.workload.instance_count);
+                }
+            }
+            const use_keyed = std.mem.eql(u8, first.type_ref, "zzest_types::KeyedWorkloadSample") or
+                std.mem.eql(u8, first.type_ref, "zzest::KeyedWorkloadSample");
+            const use_wl = !use_keyed and (any_workload_state or
                 std.mem.eql(u8, first.type_ref, "zzest_types::WorkloadSample") or
-                std.mem.eql(u8, first.type_ref, "zzest::WorkloadSample");
+                std.mem.eql(u8, first.type_ref, "zzest::WorkloadSample"));
             const p_count: usize = @max(pp.participant_ids.len, 1);
             // Validate that every entity in this process matches the single-worker
-            // homogeneous layout (role, topic, QoS, contiguous entity IDs, and
+            // homogeneous layout (role, topic, partitions, QoS, contiguous entity IDs, and
             // round-robin participant assignment) so we never silently run a
             // different application than the planner validated.
             for (pp.entities, 0..) |ent, ei| {
                 if (ent.role != first.role) return error.UnsupportedProcessLayout;
                 if (!std.mem.eql(u8, ent.topic_name, first.topic_name)) return error.UnsupportedProcessLayout;
+                if (ent.partitions.len != first.partitions.len) return error.UnsupportedProcessLayout;
+                for (ent.partitions, first.partitions) |ep, fp| {
+                    if (!std.mem.eql(u8, ep, fp)) return error.UnsupportedProcessLayout;
+                }
                 if (ent.qos.reliability != first.qos.reliability or
                     ent.qos.durability != first.qos.durability or
                     ent.qos.history_depth != first.qos.history_depth)
@@ -225,6 +248,10 @@ pub const NodePlan = struct {
                 if (pp.participant_ids.len > 0 and ent.participant_id != pp.participant_ids[ei % p_count]) {
                     return error.UnsupportedProcessLayout;
                 }
+            }
+            const dup_parts = try a.alloc([]const u8, first.partitions.len);
+            for (first.partitions, dup_parts) |fp, *dp_out| {
+                dp_out.* = try a.dupe(u8, fp);
             }
             try procs.append(a, .{
                 .process_id = pp.process_id,
@@ -241,6 +268,9 @@ pub const NodePlan = struct {
                 .history_depth = @intCast(@max(first.qos.history_depth, 1)),
                 .topic_name = try a.dupe(u8, first.topic_name),
                 .use_workload_type = use_wl,
+                .use_keyed_workload_type = use_keyed,
+                .max_instance_count = proc_max_inst,
+                .partitions = dup_parts,
                 .discovery = .{
                     .kind = pp.discovery.kind,
                     .peer_discovery_enabled = pp.discovery.peer_discovery_enabled,
@@ -254,6 +284,7 @@ pub const NodePlan = struct {
                     .initial_burst_extra_count = pp.discovery.initial_burst_extra_count,
                     .initial_burst_period_ms = pp.discovery.initial_burst_period_ms,
                     .domain_tag = try a.dupe(u8, pp.discovery.domain_tag),
+                    .shmem_enabled = pp.discovery.shmem_enabled,
                 },
             });
         }
@@ -374,6 +405,7 @@ pub const NodePlan = struct {
                     .sample_count = st.workload.sample_count,
                     .reply_topic = try a.dupe(u8, st.workload.reply_topic),
                     .sequence_tracking = seq_mode,
+                    .instance_count = st.workload.instance_count,
                 },
                 .actions = try actions.toOwnedSlice(a),
                 .service_actions = try svc_actions.toOwnedSlice(a),
@@ -420,6 +452,12 @@ pub const NodePlan = struct {
             try writeInt(&buf, alloc, u32, p.history_depth);
             try writeStr(&buf, alloc, p.topic_name);
             try buf.append(alloc, @intFromBool(p.use_workload_type));
+            try buf.append(alloc, @intFromBool(p.use_keyed_workload_type));
+            try writeInt(&buf, alloc, u32, p.max_instance_count);
+            try writeInt(&buf, alloc, u16, @intCast(p.partitions.len));
+            for (p.partitions) |part| {
+                try writeStr(&buf, alloc, part);
+            }
             try buf.append(alloc, @intCast(@backingInt(p.discovery.kind)));
             try writeOptBool(&buf, alloc, p.discovery.peer_discovery_enabled);
             try writeOptBool(&buf, alloc, p.discovery.multicast_enabled);
@@ -432,6 +470,7 @@ pub const NodePlan = struct {
             try writeOptU32(&buf, alloc, p.discovery.initial_burst_extra_count);
             try writeInt(&buf, alloc, u32, p.discovery.initial_burst_period_ms);
             try writeStr(&buf, alloc, p.discovery.domain_tag);
+            try writeOptBool(&buf, alloc, p.discovery.shmem_enabled);
         }
 
         try writeInt(&buf, alloc, u32, @intCast(self.services.len));
@@ -457,6 +496,7 @@ pub const NodePlan = struct {
             try writeInt(&buf, alloc, u32, st.workload.sample_count);
             try writeStr(&buf, alloc, st.workload.reply_topic);
             try buf.append(alloc, @backingInt(st.workload.sequence_tracking));
+            try writeInt(&buf, alloc, u32, st.workload.instance_count);
             try writeInt(&buf, alloc, u32, @intCast(st.actions.len));
             for (st.actions) |act| {
                 try writeInt(&buf, alloc, u32, act.process_id);
@@ -515,6 +555,19 @@ pub const NodePlan = struct {
             p.history_depth = try r.readInt(u32);
             p.topic_name = try a.dupe(u8, try r.readStr(128));
             p.use_workload_type = if (ver >= 3) try r.readBool() else false;
+            p.use_keyed_workload_type = if (ver >= 5) try r.readBool() else false;
+            p.max_instance_count = if (ver >= 5) try r.readInt(u32) else 1;
+            if (ver >= 5) {
+                const part_count = try r.readInt(u16);
+                if (part_count > 16) return error.InvalidDiscoveryConfig;
+                const parts = try a.alloc([]const u8, part_count);
+                for (parts) |*pt| {
+                    pt.* = try a.dupe(u8, try r.readStr(64));
+                }
+                p.partitions = parts;
+            } else {
+                p.partitions = &.{};
+            }
             if (ver >= 2) {
                 const dk_raw = try r.readByte();
                 const dk: resources.schema.DiscoveryKind = switch (dk_raw) {
@@ -544,6 +597,7 @@ pub const NodePlan = struct {
                 const burst_cnt = try r.readOptU32();
                 const burst_ms = try r.readInt(u32);
                 const tag = try a.dupe(u8, try r.readStr(128));
+                const shmem_en = if (ver >= 5) try r.readOptBool() else null;
                 p.discovery = .{
                     .kind = dk,
                     .peer_discovery_enabled = peer_disc,
@@ -557,6 +611,7 @@ pub const NodePlan = struct {
                     .initial_burst_extra_count = burst_cnt,
                     .initial_burst_period_ms = burst_ms,
                     .domain_tag = tag,
+                    .shmem_enabled = shmem_en,
                 };
             } else {
                 p.discovery = .{};
@@ -603,6 +658,7 @@ pub const NodePlan = struct {
                     .sample_count = try r.readInt(u32),
                     .reply_topic = try a.dupe(u8, try r.readStr(128)),
                     .sequence_tracking = try SequenceTrackingMode.fromByte(try r.readByte()),
+                    .instance_count = if (ver >= 5) try r.readInt(u32) else 0,
                 };
             } else {
                 st.workload = .{};

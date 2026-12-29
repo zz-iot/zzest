@@ -60,6 +60,19 @@ struct ParticipantTuningConfig {
     @optional unsigned long initial_burst_extra_count;
     @optional unsigned long initial_burst_period_ms;
     @optional string domain_tag;
+    @optional boolean shmem_enabled;
+};
+
+struct PartitionQos {
+    @optional sequence<string> name;
+};
+
+struct PublisherQosConfig {
+    PartitionQos partition;
+};
+
+struct SubscriberQosConfig {
+    PartitionQos partition;
 };
 
 struct ReliabilityQos {
@@ -146,11 +159,13 @@ struct DataReaderDef {
 
 struct PublisherDef {
     string name;
+    PublisherQosConfig publisher_qos;
     sequence<DataWriterDef> data_writer;
 };
 
 struct SubscriberDef {
     string name;
+    SubscriberQosConfig subscriber_qos;
     sequence<DataReaderDef> data_reader;
 };
 

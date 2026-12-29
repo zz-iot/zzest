@@ -87,6 +87,7 @@ pub const EntityPlan = struct {
     domain_ref: []const u8,
     topic_name: []const u8,
     type_ref: []const u8,
+    partitions: []const []const u8 = &.{},
     qos: QP.EndpointQos,
 };
 
@@ -140,6 +141,7 @@ pub const WorkloadPlan = struct {
     sample_count: u32 = 0,
     reply_topic: []const u8 = "",
     sequence_tracking: schema.SequenceTrackingMode = .exact,
+    instance_count: u32 = 0,
 };
 
 pub const StatePlan = struct {
@@ -827,6 +829,7 @@ fn planDecoded(
                             .domain_ref = dp.domain_ref,
                             .topic_name = dw.topic_name,
                             .type_ref = dw.type_ref,
+                            .partitions = pub_def.partitions,
                             .qos = dw.qos,
                         };
                         next_ent_id += 1;
@@ -845,6 +848,7 @@ fn planDecoded(
                             .domain_ref = dp.domain_ref,
                             .topic_name = dr.topic_name,
                             .type_ref = dr.type_ref,
+                            .partitions = sub_def.partitions,
                             .qos = dr.qos,
                         };
                         next_ent_id += 1;
@@ -1130,6 +1134,63 @@ fn planDecoded(
             if (seq_tracking == .exact and sample_count > 16_000_000) {
                 return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "sample_count" });
             }
+            const instance_count = wl.instance_count orelse 0;
+            if (instance_count > 4096) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "instance_count" });
+            }
+            if (instance_count > 0 and wl.kind == .rtt_echo) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "instance_count" });
+            }
+            if (instance_count > 0) {
+                for (member_indices) |ri| {
+                    const app = catalog.findApplication(roles[ri].application_ref).?;
+                    for (app.participants) |p| {
+                        for (p.publishers) |pb| {
+                            for (pb.writers) |dw| {
+                                if (!std.mem.eql(u8, dw.type_ref, "zzest_types::KeyedWorkloadSample") and
+                                    !std.mem.eql(u8, dw.type_ref, "zzest::KeyedWorkloadSample"))
+                                {
+                                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "instance_count" });
+                                }
+                            }
+                        }
+                        for (p.subscribers) |sb| {
+                            for (sb.readers) |dr| {
+                                if (!std.mem.eql(u8, dr.type_ref, "zzest_types::KeyedWorkloadSample") and
+                                    !std.mem.eql(u8, dr.type_ref, "zzest::KeyedWorkloadSample"))
+                                {
+                                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "instance_count" });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (wl.kind == .rtt_echo) {
+                for (member_indices) |ri| {
+                    const app = catalog.findApplication(roles[ri].application_ref).?;
+                    for (app.participants) |p| {
+                        for (p.publishers) |pb| {
+                            for (pb.writers) |dw| {
+                                if (std.mem.eql(u8, dw.type_ref, "zzest_types::KeyedWorkloadSample") or
+                                    std.mem.eql(u8, dw.type_ref, "zzest::KeyedWorkloadSample"))
+                                {
+                                    return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "kind" });
+                                }
+                            }
+                        }
+                        for (p.subscribers) |sb| {
+                            for (sb.readers) |dr| {
+                                if (std.mem.eql(u8, dr.type_ref, "zzest_types::KeyedWorkloadSample") or
+                                    std.mem.eql(u8, dr.type_ref, "zzest::KeyedWorkloadSample"))
+                                {
+                                    return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "kind" });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             workload_plan = .{
                 .kind = wl.kind,
                 .payload_bytes = payload_bytes,
@@ -1137,6 +1198,7 @@ fn planDecoded(
                 .sample_count = sample_count,
                 .reply_topic = try a.dupe(u8, reply_topic),
                 .sequence_tracking = seq_tracking,
+                .instance_count = instance_count,
             };
         }
 
@@ -1215,6 +1277,7 @@ fn planDecoded(
                                 for (r_app.participants) |rdp| {
                                     if (!std.mem.eql(u8, wdp.domain_ref, rdp.domain_ref)) continue;
                                     for (rdp.subscribers) |rsub| {
+                                        if (!partitionsMatch(wpub.partitions, rsub.partitions)) continue;
                                         for (rsub.readers) |dr| {
                                             if (endpointsMatch(dw, dr)) {
                                                 const rel = isReliablePair(dw.qos, dr.qos);
@@ -1498,6 +1561,48 @@ fn computeAndCheckBudgets(
     };
 }
 
+/// DDS PartitionQosPolicy wildcard match (spec §2.2.3.13 / POSIX fnmatch `*` and `?`).
+pub fn wildcardMatch(pattern: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+
+    while (ti < text.len) {
+        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (pi < pattern.len and pattern[pi] == '*') {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.len and pattern[pi] == '*') : (pi += 1) {}
+    return pi == pattern.len;
+}
+
+/// OMG DDS Partition QoS matching: an empty partition sequence is equivalent to `[""]`.
+/// Two sets match iff at least one element from `a` matches at least one element from `b`
+/// (with `*` / `?` wildcard matching permitted on either side).
+pub fn partitionsMatch(a: []const []const u8, b: []const []const u8) bool {
+    const default_part = [_][]const u8{""};
+    const sa = if (a.len == 0) default_part[0..] else a;
+    const sb = if (b.len == 0) default_part[0..] else b;
+    for (sa) |pa| {
+        for (sb) |pb| {
+            if (wildcardMatch(pa, pb) or wildcardMatch(pb, pa)) return true;
+        }
+    }
+    return false;
+}
+
 /// OMG DDS RxO endpoint matching rules supported in v1 (spec §4.4).
 pub fn endpointsMatch(writer: resources.Endpoint, reader: resources.Endpoint) bool {
     if (!std.mem.eql(u8, writer.topic_name, reader.topic_name)) return false;
@@ -1533,6 +1638,7 @@ fn computeAppPairMatches(w_app: *const resources.Application, r_app: *const reso
                 for (r_app.participants) |rdp| {
                     if (!std.mem.eql(u8, wdp.domain_ref, rdp.domain_ref)) continue;
                     for (rdp.subscribers) |rsub| {
+                        if (!partitionsMatch(wpub.partitions, rsub.partitions)) continue;
                         for (rsub.readers) |dr| {
                             if (endpointsMatch(dw, dr)) {
                                 total += 1;
@@ -1631,6 +1737,8 @@ fn computePlanHash(
         hashInt(&h, p.discovery.initial_burst_extra_count orelse 0);
         hashInt(&h, p.discovery.initial_burst_period_ms);
         hashStr(&h, p.discovery.domain_tag);
+        hashInt(&h, @as(u8, @intFromBool(p.discovery.shmem_enabled != null)));
+        hashInt(&h, @as(u8, @intFromBool(p.discovery.shmem_enabled orelse false)));
         for (p.entities) |e| {
             hashInt(&h, e.entity_id);
             hashInt(&h, @as(u8, @backingInt(e.role)));
@@ -1641,6 +1749,8 @@ fn computePlanHash(
             hashStr(&h, e.domain_ref);
             hashStr(&h, e.topic_name);
             hashStr(&h, e.type_ref);
+            hashInt(&h, @as(u64, e.partitions.len));
+            for (e.partitions) |part| hashStr(&h, part);
             hashInt(&h, @as(u8, @intCast(@backingInt(e.qos.reliability))));
             hashInt(&h, @as(u8, @intCast(@backingInt(e.qos.durability))));
             hashInt(&h, @as(u8, @intCast(@backingInt(e.qos.history_kind))));
@@ -1691,6 +1801,7 @@ fn computePlanHash(
         hashInt(&h, st.workload.sample_count);
         hashStr(&h, st.workload.reply_topic);
         hashInt(&h, @as(u32, @backingInt(st.workload.sequence_tracking)));
+        hashInt(&h, st.workload.instance_count);
         hashInt(&h, st.expected_pairs);
         hashInt(&h, st.expected_reliable_pairs);
     }
