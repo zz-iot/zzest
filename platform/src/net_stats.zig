@@ -163,14 +163,14 @@ const win = if (builtin.os.tag == .windows) struct {
 pub fn sample(io: std.Io) NetSnapshot {
     if (comptime builtin.os.tag == .linux) {
         var snap: NetSnapshot = .{};
-        var buf: [16384]u8 = undefined;
-        if (readSmallFile(io, "/proc/net/snmp", &buf)) |txt| {
+        var buf: [65536]u8 = undefined;
+        if (readCompleteFile(io, "/proc/net/snmp", &buf)) |txt| {
             const u = parseLinuxProcNetSnmp(txt);
             snap.udp_in_datagrams = u.in_datagrams;
             snap.udp_out_datagrams = u.out_datagrams;
             snap.udp_rcvbuf_errors = u.rcvbuf_errors;
         }
-        if (readSmallFile(io, "/proc/net/dev", &buf)) |txt| {
+        if (readCompleteFile(io, "/proc/net/dev", &buf)) |txt| {
             const d = parseLinuxProcNetDev(txt);
             snap.net_rx_bytes = d.rx_bytes;
             snap.net_tx_bytes = d.tx_bytes;
@@ -198,7 +198,8 @@ pub fn sample(io: std.Io) NetSnapshot {
         if (fn_ptr(&stats, win.AF_INET) == win.NO_ERROR) {
             snap.udp_in_datagrams = stats.dwInDatagrams;
             snap.udp_out_datagrams = stats.dwOutDatagrams;
-            snap.udp_rcvbuf_errors = stats.dwInErrors;
+            // MIB_UDPSTATS.dwInErrors aggregates all UDP receive errors rather
+            // than socket-buffer drops specifically, so leave udp_rcvbuf_errors null.
         }
         return snap;
     } else {
@@ -206,15 +207,26 @@ pub fn sample(io: std.Io) NetSnapshot {
     }
 }
 
-fn readSmallFile(io: std.Io, path: []const u8, buf: []u8) ?[]const u8 {
+/// Reads a complete procfs file into `buf`. Returns `null` if the file cannot
+/// be opened/read or if its contents exceed `buf.len` (never returns truncated data).
+fn readCompleteFile(io: std.Io, path: []const u8, buf: []u8) ?[]const u8 {
     const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer f.close(io);
     var total: usize = 0;
     while (total < buf.len) {
-        const n = f.readStreaming(io, &.{buf[total..]}) catch break;
-        if (n == 0) break;
+        const n = f.readStreaming(io, &.{buf[total..]}) catch |err| switch (err) {
+            error.EndOfStream => return buf[0..total],
+            else => return null,
+        };
+        if (n == 0) return buf[0..total];
         total += n;
     }
+    var extra: [1]u8 = undefined;
+    const more = f.readStreaming(io, &.{&extra}) catch |err| switch (err) {
+        error.EndOfStream => return buf[0..total],
+        else => return null,
+    };
+    if (more > 0) return null;
     return buf[0..total];
 }
 
