@@ -1,0 +1,64 @@
+# Dynamic endpoint lifecycle on pre-established live participants:
+# 1. establish_spdp: create participants only (SPDP completes, 0 endpoints).
+# 2. add_endpoints: create DataWriter + DataReader on live participants (pure SEDP).
+# 3. remove_endpoints: delete reader endpoint while keeping its participant alive.
+# 4. readd_endpoints: re-create reader endpoint (generation 2) on same participant.
+schema_version = 1
+name = "discovery-dynamic-endpoints"
+resource_files = ["m11-resources.toml"]
+state_order = ["establish_spdp", "add_endpoints", "remove_endpoints", "readd_endpoints"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."M11::Bench"]
+allocation = "reserved_per_run"
+
+[roles.writers]
+application_ref = "M11::DynWriter"
+count = 1
+node = "writers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.readers]
+application_ref = "M11::DynReader"
+count = 1
+node = "readers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready", "unmatch_observation"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.establish_spdp]
+members = ["writers", "readers"]
+entry = [{ operation = "create_participants", roles = ["writers", "readers"] }]
+completion = "duration"
+duration = "500ms"
+timeout = "10s"
+
+[states.add_endpoints]
+members = ["writers", "readers"]
+entry = [{ operation = "add_endpoints", roles = ["writers", "readers"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true
+
+[states.remove_endpoints]
+members = ["writers", "readers"]
+entry = [{ operation = "remove_endpoints", roles = ["readers"] }]
+completion = "expected_graph_remaining"
+timeout = "15s"
+
+[states.readd_endpoints]
+members = ["writers", "readers"]
+entry = [{ operation = "add_endpoints", roles = ["readers"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true

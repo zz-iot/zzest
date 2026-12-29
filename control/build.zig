@@ -319,6 +319,18 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const m11_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m11_dynamic_mutations_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
     const node_daemon_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/node_daemon.zig"),
@@ -328,7 +340,7 @@ pub fn build(b: *std.Build) void {
             .imports = shared_imports,
         }),
     });
-    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1-M10 tests");
+    const test_step = b.step("test", "Run zzest control plane unit, golden wire, M1-M11 tests");
     test_step.dependOn(&b.addRunArtifact(m0_tests).step);
     test_step.dependOn(&b.addRunArtifact(m1_tests).step);
     test_step.dependOn(&b.addRunArtifact(m2_tests).step);
@@ -341,6 +353,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(m8_tests).step);
     test_step.dependOn(&b.addRunArtifact(m9_tests).step);
     test_step.dependOn(&b.addRunArtifact(m10_tests).step);
+    test_step.dependOn(&b.addRunArtifact(m11_tests).step);
     test_step.dependOn(&b.addRunArtifact(node_daemon_tests).step);
 
     const m0_tests_llvm = b.addTest(.{
@@ -511,6 +524,20 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const m11_tests_llvm = b.addTest(.{
+        .name = "zzest-control-m11-tests",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/m11_dynamic_mutations_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zzest_common", .module = common_mod },
+                .{ .name = "zzest_control_lib", .module = control_lib_mod },
+            },
+        }),
+    });
     const node_daemon_tests_llvm = b.addTest(.{
         .name = "zzest-control-node-daemon-tests",
         .use_llvm = true,
@@ -557,6 +584,9 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(m10_tests_llvm, .{
+        .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
+    }).step);
+    emit_llvm_step.dependOn(&b.addInstallArtifact(m11_tests_llvm, .{
         .dest_dir = .{ .override = .{ .custom = "tests-llvm" } },
     }).step);
     emit_llvm_step.dependOn(&b.addInstallArtifact(node_daemon_tests_llvm, .{
