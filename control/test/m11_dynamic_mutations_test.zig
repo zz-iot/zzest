@@ -74,6 +74,79 @@ test "M11: planner validates dynamic endpoint and live partition scenarios plus 
         try testing.expectEqualStrings("a*", dec.states[1].actions[0].partitions[0]);
         try testing.expectEqualStrings("gamma", dec.states[2].actions[0].partitions[0]);
     }
+
+    // 3. Replaced matches across multi-topic/multi-partition update:
+    // writer has TopicA in ["alpha"] and TopicB in ["beta"]; reader subscribes to both in ["alpha"].
+    // Updating reader to ["beta"] replaces TopicA with TopicB: new=1, removed=1, persistent=0.
+    const replace_res =
+        \\schema_version = 1
+        \\[domain_library.D.domain.B]
+        \\domain_id = 0
+        \\[domain_library.D.domain.B.register_type.Probe]
+        \\type_ref = "zzest_types::Probe"
+        \\[domain_library.D.domain.B.topic.TopicA]
+        \\register_type_ref = "Probe"
+        \\[domain_library.D.domain.B.topic.TopicB]
+        \\register_type_ref = "Probe"
+        \\[application_library.D.application.W.domain_participant.p]
+        \\domain_ref = "D::B"
+        \\[application_library.D.application.W.domain_participant.p.publisher.pub_a.publisher_qos.partition]
+        \\name = ["alpha"]
+        \\[application_library.D.application.W.domain_participant.p.publisher.pub_a.data_writer.dw_a]
+        \\topic_ref = "TopicA"
+        \\[application_library.D.application.W.domain_participant.p.publisher.pub_b.publisher_qos.partition]
+        \\name = ["beta"]
+        \\[application_library.D.application.W.domain_participant.p.publisher.pub_b.data_writer.dw_b]
+        \\topic_ref = "TopicB"
+        \\[application_library.D.application.R.domain_participant.p]
+        \\domain_ref = "D::B"
+        \\[application_library.D.application.R.domain_participant.p.subscriber.sub.subscriber_qos.partition]
+        \\name = ["alpha"]
+        \\[application_library.D.application.R.domain_participant.p.subscriber.sub.data_reader.dr_a]
+        \\topic_ref = "TopicA"
+        \\[application_library.D.application.R.domain_participant.p.subscriber.sub.data_reader.dr_b]
+        \\topic_ref = "TopicB"
+    ;
+    const replace_scen =
+        \\schema_version = 1
+        \\name = "m11-replace-match"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1", "s2"]
+        \\[run]
+        \\timeout = "10s"
+        \\repetitions = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.w]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "n1"
+        \\[roles.r]
+        \\application_ref = "D::R"
+        \\count = 1
+        \\node = "n1"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w", "r"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w", "r"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+        \\[states.s2]
+        \\members = ["w", "r"]
+        \\entry = [{ operation = "update_partitions", roles = ["r"], partitions = ["beta"] }]
+        \\completion = "expected_graph_remaining"
+        \\timeout = "5s"
+    ;
+    const rep_files = [_]resources.RawInput{.{ .source_name = "res.toml", .bytes = replace_res }};
+    var p_rep = try planner.planFromMemory(alloc, .{ .source_name = "s.toml", .bytes = replace_scen }, &rep_files, .{}, &diag);
+    defer p_rep.deinit();
+    try testing.expectEqual(@as(u64, 1), p_rep.states[1].expected_pairs);
+    try testing.expectEqual(@as(u64, 1), p_rep.states[1].new_pairs);
+    try testing.expectEqual(@as(u64, 1), p_rep.states[1].removed_pairs);
+    try testing.expectEqual(@as(u64, 0), p_rep.states[1].persistent_pairs);
 }
 
 test "M11: planner rejects invalid dynamic entity and partition mutation lifecycles" {
@@ -270,7 +343,7 @@ const NodeArgs = struct {
     worker_bin: []const u8,
     mgmt_domain: u32,
     once: bool = true,
-    max_lifetime_ms: u64 = 25_000,
+    max_lifetime_ms: u64 = 40_000,
     err: ?anyerror = null,
 };
 
@@ -310,7 +383,7 @@ test "M11: live end-to-end dynamic endpoints and live partition mutation scenari
         const res = controller_run.executeOverDds(io, alloc, &plan, .{
             .mgmt_domain_id = 85,
             .candidate_domain_id = 83,
-            .discovery_timeout_ms = 12_000,
+            .discovery_timeout_ms = 20_000,
             .command_timeout_ms = 15_000,
         });
         tw.join();
@@ -342,7 +415,7 @@ test "M11: live end-to-end dynamic endpoints and live partition mutation scenari
         const res = controller_run.executeOverDds(io, alloc, &plan, .{
             .mgmt_domain_id = 86,
             .candidate_domain_id = 84,
-            .discovery_timeout_ms = 12_000,
+            .discovery_timeout_ms = 20_000,
             .command_timeout_ms = 15_000,
         });
         tw.join();

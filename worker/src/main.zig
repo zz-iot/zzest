@@ -172,6 +172,11 @@ const ActiveEntities = struct {
     role: common.fixture.WorkerRole,
     use_workload_type: bool = false,
     use_keyed_workload_type: bool = false,
+    reply_topic: ?DDS.Topic = null,
+    reply_pub_handle: ?DDS.Publisher = null,
+    reply_sub_handle: ?DDS.Subscriber = null,
+    reply_dw_handle: ?DDS.DataWriter = null,
+    reply_dr_handle: ?DDS.DataReader = null,
     reply_writer: ?probe_gen.zzest.WorkloadSampleDataWriter = null,
     reply_reader: ?probe_gen.zzest.WorkloadSampleDataReader = null,
 
@@ -266,6 +271,23 @@ fn removeEndpointsKeepParticipants(active: *ActiveEntities, log: *event_log.Even
     }
     active.alloc.free(active.endpoints);
     active.endpoints = &.{};
+    if (active.participants.len > 0) {
+        const dp0 = active.participants[0];
+        if (active.reply_pub_handle) |pub_h| {
+            if (active.reply_dw_handle) |dw_h| _ = pub_h.delete_datawriter(dw_h);
+            _ = dp0.delete_publisher(pub_h);
+        }
+        if (active.reply_sub_handle) |sub_h| {
+            if (active.reply_dr_handle) |dr_h| _ = sub_h.delete_datareader(dr_h);
+            _ = dp0.delete_subscriber(sub_h);
+        }
+        if (active.reply_topic) |t| _ = dp0.delete_topic(t);
+    }
+    active.reply_topic = null;
+    active.reply_pub_handle = null;
+    active.reply_sub_handle = null;
+    active.reply_dw_handle = null;
+    active.reply_dr_handle = null;
     active.reply_writer = null;
     active.reply_reader = null;
     log.resetLiveCounts();
@@ -1193,6 +1215,9 @@ fn ensureReplyEndpoint(
             if (topic_desc.ptr == zzdds.dcps.NIL_PTR) return error.LookupReplyTopicFailed;
             const dr = sub.create_datareader(topic_desc, dr_qos, null, 0);
             if (dr.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyDataReaderFailed;
+            active.reply_topic = topic;
+            active.reply_sub_handle = sub;
+            active.reply_dr_handle = dr;
             active.reply_reader = probe_gen.zzest.WorkloadSampleDataReader.init(dr, alloc);
         },
         .reader => {
@@ -1207,6 +1232,9 @@ fn ensureReplyEndpoint(
             try endpoint_qos.applyRepresentation(&dw_qos, &rep_buf);
             const dw = pub_.create_datawriter(topic, dw_qos, null, 0);
             if (dw.ptr == zzdds.dcps.NIL_PTR) return error.CreateReplyDataWriterFailed;
+            active.reply_topic = topic;
+            active.reply_pub_handle = pub_;
+            active.reply_dw_handle = dw;
             active.reply_writer = probe_gen.zzest.WorkloadSampleDataWriter.init(dw, alloc);
         },
     }
