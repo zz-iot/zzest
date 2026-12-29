@@ -518,7 +518,25 @@ pub fn reconcileRun(
         if (wl.max_loss_ratio == null and wl.min_throughput_mbps == null and
             wl.max_p99_rtt_ms == null and wl.max_catchup_ms == null) continue;
 
+        // Classify role indices from planned edges/processes so writer/pinger
+        // vs reader/responder accounting never conflates roles.
+        const is_writer_role = try a.alloc(bool, plan.roles.len);
+        const is_reader_role = try a.alloc(bool, plan.roles.len);
+        @memset(is_writer_role, false);
+        @memset(is_reader_role, false);
+        for (plan.processes) |pp| {
+            if (pp.role_index >= plan.roles.len) continue;
+            for (pp.entities) |ep| {
+                switch (ep.role) {
+                    .writer => is_writer_role[pp.role_index] = true,
+                    .reader => is_reader_role[pp.role_index] = true,
+                }
+            }
+        }
+
+        var total_sent: u64 = 0;
         var total_recv: u64 = 0;
+        var total_dup: u64 = 0;
         var total_lost: u64 = 0;
         var total_bytes_recv: u64 = 0;
         var max_dur_ns: u64 = 0;
@@ -528,15 +546,37 @@ pub fn reconcileRun(
         var rtt_hist = try common.stats.Histogram.init(a);
         defer rtt_hist.deinit();
 
+        const sent_by_role = try a.alloc(u64, plan.roles.len);
+        @memset(sent_by_role, 0);
+
         for (artifacts) |na| {
             for (na.workers) |wa| {
+                const is_writer = wa.role_index < is_writer_role.len and is_writer_role[wa.role_index];
+                const is_reader = wa.role_index < is_reader_role.len and is_reader_role[wa.role_index];
                 for (wa.workloads) |wrec| {
                     if (wrec.state_id != st.state_id) continue;
-                    total_recv +|= wrec.samples_received;
-                    total_lost +|= wrec.samples_lost;
-                    total_bytes_recv +|= wrec.bytes_received;
+                    if (wa.role_index < sent_by_role.len) sent_by_role[wa.role_index] +|= wrec.samples_sent;
                     if (wrec.duration_ns > max_dur_ns) max_dur_ns = wrec.duration_ns;
-                    if (wrec.workload_kind == .transient_local_catchup and wrec.samples_sent == 0) {
+
+                    if (wl.kind == .rtt_echo) {
+                        // Only count pinger (writer) workers for echo loss/throughput so
+                        // responder receipts never understate round-trip loss.
+                        if (is_writer) {
+                            total_sent +|= wrec.samples_sent;
+                            total_recv +|= wrec.samples_received;
+                            total_dup +|= wrec.samples_duplicate;
+                            total_lost +|= wrec.samples_lost;
+                            total_bytes_recv +|= wrec.bytes_received;
+                        }
+                    } else {
+                        total_sent +|= wrec.samples_sent;
+                        total_recv +|= wrec.samples_received;
+                        total_dup +|= wrec.samples_duplicate;
+                        total_lost +|= wrec.samples_lost;
+                        total_bytes_recv +|= wrec.bytes_received;
+                    }
+
+                    if (wl.kind == .transient_local_catchup and is_reader) {
                         catchup_readers += 1;
                         if (wrec.catchup_complete_ns) |cu_ns| {
                             catchup_complete_readers += 1;
@@ -563,20 +603,67 @@ pub fn reconcileRun(
         }
 
         if (wl.max_loss_ratio) |max_loss| {
-            const denom = total_recv +| total_lost;
+            var effective_lost: u64 = total_lost;
+            var expected_total: u64 = 0;
+
+            if (wl.kind == .throughput or wl.kind == .transient_local_catchup) {
+                // Account for trailing losses per matched reader using st.edges
+                // (matching run_report.zig's trailing-loss accounting).
+                const expected_per_reader_role = try a.alloc(u64, plan.roles.len);
+                @memset(expected_per_reader_role, 0);
+                for (st.edges) |edge| {
+                    if (edge.reader_role_index >= expected_per_reader_role.len or edge.writer_role_index >= sent_by_role.len) continue;
+                    const exp_from_edge: u64 = if (wl.kind == .throughput)
+                        sent_by_role[edge.writer_role_index]
+                    else
+                        std.math.mul(u64, wl.sample_count, plan.roles[edge.writer_role_index].count) catch std.math.maxInt(u64);
+                    expected_per_reader_role[edge.reader_role_index] +|= exp_from_edge;
+                }
+
+                var reader_lost_sum: u64 = 0;
+                for (artifacts) |na| {
+                    for (na.workers) |wa| {
+                        if (wa.role_index >= expected_per_reader_role.len) continue;
+                        const expected_for_reader = expected_per_reader_role[wa.role_index];
+                        if (expected_for_reader == 0) continue;
+                        expected_total +|= expected_for_reader;
+                        var w_recv: u64 = 0;
+                        var w_dup: u64 = 0;
+                        var w_lost: u64 = 0;
+                        for (wa.workloads) |wrec| {
+                            if (wrec.state_id != st.state_id) continue;
+                            w_recv +|= wrec.samples_received;
+                            w_dup +|= wrec.samples_duplicate;
+                            w_lost +|= wrec.samples_lost;
+                        }
+                        const unique_for_reader = w_recv -| w_dup;
+                        const tail_lost = expected_for_reader -| unique_for_reader;
+                        reader_lost_sum +|= @max(w_lost, tail_lost);
+                    }
+                }
+                if (reader_lost_sum > effective_lost) effective_lost = reader_lost_sum;
+            } else if (wl.kind == .rtt_echo) {
+                expected_total = total_sent;
+                const unique_recv = total_recv -| total_dup;
+                const tail_lost = total_sent -| unique_recv;
+                if (tail_lost > effective_lost) effective_lost = tail_lost;
+            }
+
+            const unique_recv_all = total_recv -| total_dup;
+            const denom = @max(expected_total, unique_recv_all +| effective_lost);
             const ratio: f64 = if (denom > 0)
-                @as(f64, @floatFromInt(total_lost)) / @as(f64, @floatFromInt(denom))
+                @as(f64, @floatFromInt(effective_lost)) / @as(f64, @floatFromInt(denom))
             else
                 1.0;
             if (ratio > max_loss) workload_threshold_failures += 1;
         }
-        if (wl.min_throughput_mbps) |min_mib_s| {
-            const mib_s: f64 = if (max_dur_ns > 0)
-                (@as(f64, @floatFromInt(total_bytes_recv)) / (1024.0 * 1024.0)) /
+        if (wl.min_throughput_mbps) |min_mbps| {
+            const mbps: f64 = if (max_dur_ns > 0)
+                (@as(f64, @floatFromInt(total_bytes_recv)) * 8.0 / 1_000_000.0) /
                     (@as(f64, @floatFromInt(max_dur_ns)) / @as(f64, std.time.ns_per_s))
             else
                 0.0;
-            if (mib_s < min_mib_s) workload_threshold_failures += 1;
+            if (mbps < min_mbps) workload_threshold_failures += 1;
         }
         if (wl.max_p99_rtt_ms) |max_rtt_ms| {
             const limit_ns: u64 = @as(u64, max_rtt_ms) * std.time.ns_per_ms;

@@ -437,10 +437,17 @@ test "M10: reconcileRun evaluates workload acceptance gates and run_report emits
     const w_ids = [_]node_plan.EntityRecord{.{ .entity_id = w_eid, .generation = 1, .role = .writer, .participant_guid = w_guid, .endpoint_guid = w_guid, .topic_name = "T" }};
     const r_ids = [_]node_plan.EntityRecord{.{ .entity_id = r_eid, .generation = 1, .role = .reader, .participant_guid = r_guid, .endpoint_guid = r_guid, .topic_name = "T" }};
 
-    // 1. Passing case: 0% loss, 2 MiB/s (> 1.0 Mbps), 1ms RTT (< 5ms), 10ms catchup (< 50ms).
-    const pass_wls = [_]node_plan.WorkloadArtifact{
-        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .throughput, .payload_bytes = 1024, .duration_ns = std.time.ns_per_s, .samples_sent = 0, .samples_received = 2000, .bytes_sent = 0, .bytes_received = 2_000_000, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
+    // 1. Passing case: 0% loss, 8.0 Mbps (1_000_000 B/s > 1.0 Mbps), 1ms RTT (< 5ms), 10ms catchup (< 50ms).
+    // Include an idle writer WorkloadArtifact on catchup (0 sent, no catchup_complete_ns)
+    // and responder WorkloadArtifact on rtt_echo to verify role-aware accounting.
+    const pass_w_wls = [_]node_plan.WorkloadArtifact{
+        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .throughput, .payload_bytes = 1024, .duration_ns = std.time.ns_per_s, .samples_sent = 1000, .samples_received = 0, .bytes_sent = 1_000_000, .bytes_received = 0, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
         .{ .state_id = 3, .occurrence_epoch = 3, .workload_kind = .rtt_echo, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 10, .samples_received = 10, .bytes_sent = 640, .bytes_received = 640, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0, .rtt_valid_count = 1, .rtt_min_ns = std.time.ns_per_ms, .rtt_max_ns = std.time.ns_per_ms, .rtt_mean_ns = @floatFromInt(std.time.ns_per_ms), .rtt_bins = &fast_bins },
+        .{ .state_id = 4, .occurrence_epoch = 4, .workload_kind = .transient_local_catchup, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 0, .samples_received = 0, .bytes_sent = 0, .bytes_received = 0, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
+    };
+    const pass_r_wls = [_]node_plan.WorkloadArtifact{
+        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .throughput, .payload_bytes = 1024, .duration_ns = std.time.ns_per_s, .samples_sent = 0, .samples_received = 1000, .bytes_sent = 0, .bytes_received = 1_000_000, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
+        .{ .state_id = 3, .occurrence_epoch = 3, .workload_kind = .rtt_echo, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 10, .samples_received = 10, .bytes_sent = 640, .bytes_received = 640, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
         .{ .state_id = 4, .occurrence_epoch = 4, .workload_kind = .transient_local_catchup, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 0, .samples_received = 10, .bytes_sent = 0, .bytes_received = 640, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0, .catchup_complete_ns = 10 * std.time.ns_per_ms },
     };
     const pass_workers = [_]node_plan.WorkerArtifact{
@@ -457,6 +464,7 @@ test "M10: reconcileRun evaluates workload acceptance gates and run_report emits
             .probe_received = 0,
             .entities = &w_ids,
             .events = &w_events,
+            .workloads = &pass_w_wls,
         },
         .{
             .process_id = r_pid,
@@ -471,7 +479,7 @@ test "M10: reconcileRun evaluates workload acceptance gates and run_report emits
             .probe_received = 0,
             .entities = &r_ids,
             .events = &r_events,
-            .workloads = &pass_wls,
+            .workloads = &pass_r_wls,
         },
     };
     const pass_art = [_]node_plan.NodeArtifact{.{
@@ -525,12 +533,15 @@ test "M10: reconcileRun evaluates workload acceptance gates and run_report emits
     try testing.expect(saw_est_ready);
     try testing.expect(!saw_stream_match);
 
-    // 2. Failing case: all 4 thresholds violated simultaneously.
-    const fail_wls = [_]node_plan.WorkloadArtifact{
-        // 50% loss (> 0.05) and 0.008 Mbps (< 1.0 Mbps)
-        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .throughput, .payload_bytes = 1024, .duration_ns = std.time.ns_per_s, .samples_sent = 0, .samples_received = 1, .bytes_sent = 0, .bytes_received = 1024, .samples_lost = 1, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
-        // 20ms RTT (> 5ms)
+    // 2. Failing case: all 4 thresholds violated simultaneously, including trailing loss
+    // (writer sent 100, reader received 90 with samples_lost = 0 -> 10% trailing loss > 5%).
+    const fail_w_wls = [_]node_plan.WorkloadArtifact{
+        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .throughput, .payload_bytes = 1024, .duration_ns = std.time.ns_per_s, .samples_sent = 100, .samples_received = 0, .bytes_sent = 102_400, .bytes_received = 0, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
         .{ .state_id = 3, .occurrence_epoch = 3, .workload_kind = .rtt_echo, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 10, .samples_received = 10, .bytes_sent = 640, .bytes_received = 640, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0, .rtt_valid_count = 1, .rtt_min_ns = 20 * std.time.ns_per_ms, .rtt_max_ns = 20 * std.time.ns_per_ms, .rtt_mean_ns = @floatFromInt(20 * std.time.ns_per_ms), .rtt_bins = &slow_bins },
+    };
+    const fail_r_wls = [_]node_plan.WorkloadArtifact{
+        // 10% trailing loss (> 0.05) and 0.737 Mbps (92_160 B/s < 1.0 Mbps)
+        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .throughput, .payload_bytes = 1024, .duration_ns = std.time.ns_per_s, .samples_sent = 0, .samples_received = 90, .bytes_sent = 0, .bytes_received = 92_160, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
         // 100ms catchup (> 50ms)
         .{ .state_id = 4, .occurrence_epoch = 4, .workload_kind = .transient_local_catchup, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 0, .samples_received = 10, .bytes_sent = 0, .bytes_received = 640, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0, .catchup_complete_ns = 100 * std.time.ns_per_ms },
     };
@@ -548,6 +559,7 @@ test "M10: reconcileRun evaluates workload acceptance gates and run_report emits
             .probe_received = 0,
             .entities = &w_ids,
             .events = &w_events,
+            .workloads = &fail_w_wls,
         },
         .{
             .process_id = r_pid,
@@ -562,7 +574,7 @@ test "M10: reconcileRun evaluates workload acceptance gates and run_report emits
             .probe_received = 0,
             .entities = &r_ids,
             .events = &r_events,
-            .workloads = &fail_wls,
+            .workloads = &fail_r_wls,
         },
     };
     const fail_art = [_]node_plan.NodeArtifact{.{
@@ -595,6 +607,75 @@ test "M10: reconcileRun evaluates workload acceptance gates and run_report emits
     defer alloc.destroy(rep_fail);
     try testing.expect(rep_fail.threshold_configured);
     try testing.expect(!rep_fail.threshold_ok);
+
+    // 3. rtt_echo loss gate must exclude responder receipts (pinger 5/10 = 50% loss > 30%).
+    const echo_scen =
+        \\schema_version = 1
+        \\name = "m10-echo-loss"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["establish", "echo"]
+        \\[run]
+        \\timeout = "30s"
+        \\repetitions = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.w]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "n1"
+        \\[roles.r]
+        \\application_ref = "D::R"
+        \\count = 1
+        \\node = "n1"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.establish]
+        \\members = ["w", "r"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w", "r"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+        \\[states.echo]
+        \\members = ["w", "r"]
+        \\completion = "duration"
+        \\duration = "1s"
+        \\timeout = "5s"
+        \\[states.echo.workload]
+        \\kind = "rtt_echo"
+        \\payload_bytes = 64
+        \\max_loss_ratio = 0.30
+    ;
+    var echo_plan = try planner.planFromMemory(alloc, .{ .source_name = "e.toml", .bytes = echo_scen }, &res_files, .{}, &diag);
+    defer echo_plan.deinit();
+    const ew_wls = [_]node_plan.WorkloadArtifact{
+        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .rtt_echo, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 10, .samples_received = 5, .bytes_sent = 640, .bytes_received = 320, .samples_lost = 5, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
+    };
+    const er_wls = [_]node_plan.WorkloadArtifact{
+        .{ .state_id = 2, .occurrence_epoch = 2, .workload_kind = .rtt_echo, .payload_bytes = 64, .duration_ns = std.time.ns_per_s, .samples_sent = 10, .samples_received = 10, .bytes_sent = 640, .bytes_received = 640, .samples_lost = 0, .samples_out_of_order = 0, .samples_duplicate = 0, .payload_corrupt = 0 },
+    };
+    const echo_workers = [_]node_plan.WorkerArtifact{
+        .{ .process_id = w_pid, .role_index = w_proc.role_index, .candidate_version = "zzdds-test", .clock_source = "monotonic", .clock_resolution_ns = 1, .wall_start_unix_ns = 1_700_000_000_000_000_000, .dropped_events = 0, .underflow_anomalies = 0, .probe_sent = 0, .probe_received = 0, .entities = &w_ids, .events = &w_events, .workloads = &ew_wls },
+        .{ .process_id = r_pid, .role_index = r_proc.role_index, .candidate_version = "zzdds-test", .clock_source = "monotonic", .clock_resolution_ns = 1, .wall_start_unix_ns = 1_700_000_000_000_000_000, .dropped_events = 0, .underflow_anomalies = 0, .probe_sent = 0, .probe_received = 0, .entities = &r_ids, .events = &r_events, .workloads = &er_wls },
+    };
+    const echo_art = [_]node_plan.NodeArtifact{.{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .node_label = "n1",
+        .node_incarnation = @splat(1),
+        .os_arch = "linux-x86_64",
+        .worker_version = "zzdds-test",
+        .worker_binary_sha256 = @splat(0),
+        .run_id = @splat(0xCC),
+        .plan_hash = echo_plan.plan_hash,
+        .candidate_domain_id = 77,
+        .states_executed = 2,
+        .workers = &echo_workers,
+    }};
+    var recon_echo = try reconcile.reconcileRun(alloc, &echo_plan, &echo_art, false);
+    defer recon_echo.deinit();
+    try testing.expect(!recon_echo.overall_pass);
+    try testing.expectEqual(@as(u64, 1), recon_echo.workload_threshold_failures);
+    try testing.expectEqual(reconcile.FailureClass.workload_threshold_exceeded, recon_echo.failure_class);
 }
 
 fn findWorkerBin(io: std.Io) ?[]const u8 {
@@ -636,12 +717,13 @@ fn runNodeThread(a: *NodeArgs) void {
 test "M10: controller_run.discoverNodes finds live zzest-node on mgmt domain" {
     const io = testing.io;
     const alloc = testing.allocator;
+    const worker_bin = findWorkerBin(io) orelse return error.SkipZigTest;
 
     var ctx = NodeArgs{
         .io = io,
         .alloc = alloc,
         .label = "m10-probe-node",
-        .worker_bin = findWorkerBin(io) orelse "",
+        .worker_bin = worker_bin,
         .mgmt_domain = 79,
         .once = false,
         .max_lifetime_ms = 2_000,
@@ -671,14 +753,18 @@ test "M10: live end-to-end TCP 64 KiB and UDP 256 KiB DATA_FRAG with zero-loss a
 
     // 1. dataplane-tcp-frag.toml
     {
-        var ctx_w = NodeArgs{ .io = io, .alloc = alloc, .label = "writers_node", .worker_bin = worker_bin, .mgmt_domain = 80 };
-        var ctx_r = NodeArgs{ .io = io, .alloc = alloc, .label = "readers_node", .worker_bin = worker_bin, .mgmt_domain = 80 };
-        const tw = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_w});
-        const tr = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_r});
-
         var diag: planner.Diagnostic = .{};
         var plan = try planner.planFromFile(io, alloc, "../scenarios/dataplane-tcp-frag.toml", .{}, &diag);
         defer plan.deinit();
+
+        var ctx_w = NodeArgs{ .io = io, .alloc = alloc, .label = "writers_node", .worker_bin = worker_bin, .mgmt_domain = 80 };
+        var ctx_r = NodeArgs{ .io = io, .alloc = alloc, .label = "readers_node", .worker_bin = worker_bin, .mgmt_domain = 80 };
+        const tw = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_w});
+        var tw_joined = false;
+        defer if (!tw_joined) tw.join();
+        const tr = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_r});
+        var tr_joined = false;
+        defer if (!tr_joined) tr.join();
 
         const res = controller_run.executeOverDds(io, alloc, &plan, .{
             .mgmt_domain_id = 80,
@@ -687,7 +773,9 @@ test "M10: live end-to-end TCP 64 KiB and UDP 256 KiB DATA_FRAG with zero-loss a
             .command_timeout_ms = 15_000,
         });
         tw.join();
+        tw_joined = true;
         tr.join();
+        tr_joined = true;
         try testing.expect(ctx_w.err == null);
         try testing.expect(ctx_r.err == null);
         const r = try res;
@@ -697,14 +785,18 @@ test "M10: live end-to-end TCP 64 KiB and UDP 256 KiB DATA_FRAG with zero-loss a
 
     // 2. dataplane-udp-256k-frag.toml
     {
-        var ctx_w = NodeArgs{ .io = io, .alloc = alloc, .label = "writers_node", .worker_bin = worker_bin, .mgmt_domain = 81 };
-        var ctx_r = NodeArgs{ .io = io, .alloc = alloc, .label = "readers_node", .worker_bin = worker_bin, .mgmt_domain = 81 };
-        const tw = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_w});
-        const tr = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_r});
-
         var diag: planner.Diagnostic = .{};
         var plan = try planner.planFromFile(io, alloc, "../scenarios/dataplane-udp-256k-frag.toml", .{}, &diag);
         defer plan.deinit();
+
+        var ctx_w = NodeArgs{ .io = io, .alloc = alloc, .label = "writers_node", .worker_bin = worker_bin, .mgmt_domain = 81 };
+        var ctx_r = NodeArgs{ .io = io, .alloc = alloc, .label = "readers_node", .worker_bin = worker_bin, .mgmt_domain = 81 };
+        const tw = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_w});
+        var tw_joined = false;
+        defer if (!tw_joined) tw.join();
+        const tr = try std.Thread.spawn(.{}, runNodeThread, .{&ctx_r});
+        var tr_joined = false;
+        defer if (!tr_joined) tr.join();
 
         const res = controller_run.executeOverDds(io, alloc, &plan, .{
             .mgmt_domain_id = 81,
@@ -713,7 +805,9 @@ test "M10: live end-to-end TCP 64 KiB and UDP 256 KiB DATA_FRAG with zero-loss a
             .command_timeout_ms = 15_000,
         });
         tw.join();
+        tw_joined = true;
         tr.join();
+        tr_joined = true;
         try testing.expect(ctx_w.err == null);
         try testing.expect(ctx_r.err == null);
         const r = try res;

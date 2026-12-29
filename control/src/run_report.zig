@@ -290,23 +290,6 @@ pub fn buildRunReport(
         rep.metrics.append(summaryToMetricReport(ms.name, "run", s)) catch break;
     }
 
-    // Per-state discovery distributions (only emit non-empty metrics to keep reports concise).
-    for (plan.states, 0..) |st, si| {
-        const sh = &state_hists[si];
-        const st_specs = [_]struct { name: []const u8, hist: *const common.stats.Histogram }{
-            .{ .name = "match_observation", .hist = &sh.h_match },
-            .{ .name = "all_expected_matches", .hist = &sh.h_all_match },
-            .{ .name = "reliable_ready", .hist = &sh.h_ready },
-            .{ .name = "unmatch_observation", .hist = &sh.h_unmatch },
-        };
-        for (st_specs) |ms| {
-            const s = ms.hist.summarize();
-            if (s.valid_count > 0 or s.missing_count > 0) {
-                rep.metrics.append(summaryToMetricReport(ms.name, st.name, s)) catch break;
-            }
-        }
-    }
-
     // 3. Per-node resource summaries (node-agent and workers kept strictly separate).
     if (artifacts.len > MAX_REPORT_NODES) return error.ReportNodeLimitExceeded;
     for (artifacts) |*na| {
@@ -526,17 +509,35 @@ pub fn buildRunReport(
             rep.overall_pass = false;
         }
         if (rtt_hist.valid_count > 0 or rtt_truncated) {
-            try rep.metrics.append(summaryToMetricReport("rtt_ns", st.name, rtt_hist.summarize()));
+            rep.metrics.append(summaryToMetricReport("rtt_ns", st.name, rtt_hist.summarize())) catch {};
         }
         if (catchup_first_hist.valid_count > 0) {
-            try rep.metrics.append(summaryToMetricReport("catchup_first_ns", st.name, catchup_first_hist.summarize()));
+            rep.metrics.append(summaryToMetricReport("catchup_first_ns", st.name, catchup_first_hist.summarize())) catch {};
         }
         if (catchup_complete_hist.valid_count > 0) {
-            try rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize()));
+            rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize())) catch {};
         }
         if (total_corrupt > 0 or seq_overflow) {
             rep.measurement_valid = false;
             rep.overall_pass = false;
+        }
+    }
+
+    // 5. Per-state discovery distributions appended after run-level and workload
+    // metrics so MetricReportSeq capacity (64) never starves or fails workload metrics.
+    outer_per_state: for (plan.states, 0..) |st, si| {
+        const sh = &state_hists[si];
+        const st_specs = [_]struct { name: []const u8, hist: *const common.stats.Histogram }{
+            .{ .name = "match_observation", .hist = &sh.h_match },
+            .{ .name = "all_expected_matches", .hist = &sh.h_all_match },
+            .{ .name = "reliable_ready", .hist = &sh.h_ready },
+            .{ .name = "unmatch_observation", .hist = &sh.h_unmatch },
+        };
+        for (st_specs) |ms| {
+            const s = ms.hist.summarize();
+            if (s.valid_count > 0 or s.missing_count > 0) {
+                rep.metrics.append(summaryToMetricReport(ms.name, st.name, s)) catch break :outer_per_state;
+            }
         }
     }
 
