@@ -73,6 +73,10 @@ struct WorkloadDef {
     @optional string reply_topic;
     @optional SequenceTrackingMode sequence_tracking;
     @optional unsigned long instance_count;
+    @optional double max_loss_ratio;
+    @optional double min_throughput_mbps;
+    @optional unsigned long max_p99_rtt_ms;
+    @optional unsigned long max_catchup_ms;
 };
 
 struct ServiceDef {

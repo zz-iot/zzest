@@ -227,7 +227,15 @@ pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
     // max_instances=0, workload_instance_count=0
     0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00,
-    // partitions = "" (length 1 + NUL)
+    // partitions = "" (length 1 + NUL) + 1B pad before u16, fragment_size=0
+    0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    // udp_recv_buffer_size=0, udp_send_buffer_size=0
+    0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+    // has_tcp_enabled=false, tcp_enabled=false + 2B pad before string length u32
+    0x00, 0x00, 0x00, 0x00,
+    // tcp_bind_address = "" (length 1 + NUL)
     0x01, 0x00, 0x00, 0x00,
     0x00,
 };

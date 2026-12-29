@@ -122,6 +122,12 @@ module zzest_ipc {
         unsigned long      max_instances;
         unsigned long      workload_instance_count;
         string<256>        partitions;
+        unsigned short     fragment_size;
+        unsigned long      udp_recv_buffer_size;
+        unsigned long      udp_send_buffer_size;
+        boolean            has_tcp_enabled;
+        boolean            tcp_enabled;
+        string<128>        tcp_bind_address;
     };
 
     @final
