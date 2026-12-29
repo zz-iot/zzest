@@ -21,7 +21,7 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
-const PLAN_FORMAT_VERSION: u16 = 6;
+const PLAN_FORMAT_VERSION: u16 = 7;
 const ARTIFACT_FORMAT_VERSION: u16 = 5;
 
 pub const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
@@ -137,6 +137,8 @@ pub const NodeProcessAction = struct {
     wait_for_departure: bool,
     expected_peers: u32,
     expected_ready_peers: u32,
+    mutation_kind: u8 = common.fixture.MUTATION_NONE,
+    partitions: []const []const u8 = &.{},
 };
 
 pub const NodeStatePlan = struct {
@@ -307,12 +309,28 @@ pub const NodePlan = struct {
                 var mutate = false;
                 var delete_entities = false;
                 var kill_worker = false;
+                var mutation_kind: u8 = common.fixture.MUTATION_NONE;
+                var action_parts: []const []const u8 = &.{};
                 for (st.entry_ops) |op| {
                     for (op.role_indices) |ri| {
                         if (ri == np.role_index) {
                             mutate = true;
-                            if (op.operation == .delete_application_entities) delete_entities = true;
-                            if (op.operation == .kill_worker) kill_worker = true;
+                            switch (op.operation) {
+                                .delete_application_entities => delete_entities = true,
+                                .kill_worker => kill_worker = true,
+                                .create_participants => mutation_kind = common.fixture.MUTATION_CREATE_PARTICIPANTS,
+                                .add_endpoints => mutation_kind = common.fixture.MUTATION_ADD_ENDPOINTS,
+                                .remove_endpoints => mutation_kind = common.fixture.MUTATION_REMOVE_ENDPOINTS,
+                                .update_partitions => {
+                                    mutation_kind = common.fixture.MUTATION_UPDATE_PARTITIONS;
+                                    const dup_p = try a.alloc([]const u8, op.partitions.len);
+                                    for (op.partitions, dup_p) |pt, *out_pt| {
+                                        out_pt.* = try a.dupe(u8, pt);
+                                    }
+                                    action_parts = dup_p;
+                                },
+                                else => {},
+                            }
                         }
                     }
                 }
@@ -337,8 +355,9 @@ pub const NodePlan = struct {
                     }
                 }
 
-                const wait_dep = (st.completion == .expected_graph_remaining) and !delete_entities and !kill_worker and (prev_peers[pi] > exp_peers);
-                prev_peers[pi] = if (delete_entities or kill_worker) 0 else exp_peers;
+                const is_endpoint_removal = (mutation_kind == common.fixture.MUTATION_REMOVE_ENDPOINTS);
+                const wait_dep = (st.completion == .expected_graph_remaining) and !delete_entities and !kill_worker and !is_endpoint_removal and (prev_peers[pi] > exp_peers);
+                prev_peers[pi] = if (delete_entities or kill_worker or is_endpoint_removal) 0 else exp_peers;
                 try actions.append(a, .{
                     .process_id = np.process_id,
                     .mutate = mutate,
@@ -347,6 +366,8 @@ pub const NodePlan = struct {
                     .wait_for_departure = wait_dep,
                     .expected_peers = @intCast(@min(exp_peers, std.math.maxInt(u32))),
                     .expected_ready_peers = @intCast(@min(exp_ready_peers, std.math.maxInt(u32))),
+                    .mutation_kind = mutation_kind,
+                    .partitions = action_parts,
                 });
             }
 
@@ -516,6 +537,11 @@ pub const NodePlan = struct {
                 try buf.append(alloc, @intFromBool(act.wait_for_departure));
                 try writeInt(&buf, alloc, u32, act.expected_peers);
                 try writeInt(&buf, alloc, u32, act.expected_ready_peers);
+                try buf.append(alloc, act.mutation_kind);
+                try writeInt(&buf, alloc, u16, @intCast(act.partitions.len));
+                for (act.partitions) |pt| {
+                    try writeStr(&buf, alloc, pt);
+                }
             }
             try writeInt(&buf, alloc, u32, @intCast(st.service_actions.len));
             for (st.service_actions) |sa| {
@@ -694,6 +720,19 @@ pub const NodePlan = struct {
                 act.wait_for_departure = try r.readBool();
                 act.expected_peers = try r.readInt(u32);
                 act.expected_ready_peers = try r.readInt(u32);
+                if (ver >= 7) {
+                    act.mutation_kind = try r.readByte();
+                    const p_cnt = try r.readInt(u16);
+                    if (p_cnt > 16) return error.InvalidDiscoveryConfig;
+                    const pts = try a.alloc([]const u8, p_cnt);
+                    for (pts) |*pt| {
+                        pt.* = try a.dupe(u8, try r.readStr(64));
+                    }
+                    act.partitions = pts;
+                } else {
+                    act.mutation_kind = common.fixture.MUTATION_NONE;
+                    act.partitions = &.{};
+                }
             }
             st.actions = acts;
             if (ver >= 4) {

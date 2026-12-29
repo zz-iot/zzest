@@ -139,6 +139,12 @@ pub fn planHash(domain_id: u32) [32]u8 {
     return out;
 }
 
+pub const MUTATION_NONE: u8 = 0;
+pub const MUTATION_CREATE_PARTICIPANTS: u8 = 1;
+pub const MUTATION_ADD_ENDPOINTS: u8 = 2;
+pub const MUTATION_REMOVE_ENDPOINTS: u8 = 3;
+pub const MUTATION_UPDATE_PARTITIONS: u8 = 4;
+
 /// Golden CDR1-LE wire encoding of the canonical `zzest_ipc::Command` test vector
 /// (shared across independent control and worker builds per spec §7.3 / §11).
 pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
@@ -235,9 +241,9 @@ pub const GOLDEN_APPLY_COMMAND_CDR1_LE = [_]u8{
     0x00, 0x00, 0x00, 0x00,
     // has_tcp_enabled=false, tcp_enabled=false + 2B pad before string length u32
     0x00, 0x00, 0x00, 0x00,
-    // tcp_bind_address = "" (length 1 + NUL)
+    // tcp_bind_address = "" (length 1 + NUL), mutation_kind = 0
     0x01, 0x00, 0x00, 0x00,
-    0x00,
+    0x00, 0x00,
 };
 
 test "fixture plan hash is deterministic and sensitive to domain_id" {

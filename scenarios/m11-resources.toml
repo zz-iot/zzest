@@ -1,0 +1,67 @@
+schema_version = 1
+
+# Reusable QoS, domain, and application resources for M11 dynamic entity
+# (`create_participants`, `add_endpoints`, `remove_endpoints`) and live
+# partition mutation (`update_partitions`) scenarios.
+
+[qos_library.M11.qos_profile.ReliableProbe.datawriter_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.M11.qos_profile.ReliableProbe.datawriter_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.M11.qos_profile.ReliableProbe.datawriter_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 8
+
+[qos_library.M11.qos_profile.ReliableProbe.datareader_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.M11.qos_profile.ReliableProbe.datareader_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.M11.qos_profile.ReliableProbe.datareader_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 8
+
+[domain_library.M11.domain.Bench]
+domain_id = 0
+
+[domain_library.M11.domain.Bench.register_type.Probe]
+type_ref = "zzest_types::Probe"
+
+[domain_library.M11.domain.Bench.topic.DynEndpoints]
+register_type_ref = "Probe"
+
+[domain_library.M11.domain.Bench.topic.DynPartitions]
+register_type_ref = "Probe"
+
+# ── Dynamic endpoint applications (pure SEDP on live participants) ──
+[application_library.M11.application.DynWriter.domain_participant.main]
+domain_ref = "M11::Bench"
+[application_library.M11.application.DynWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "DynEndpoints"
+[application_library.M11.application.DynWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "M11::ReliableProbe"
+
+[application_library.M11.application.DynReader.domain_participant.main]
+domain_ref = "M11::Bench"
+[application_library.M11.application.DynReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "DynEndpoints"
+[application_library.M11.application.DynReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M11::ReliableProbe"
+
+# ── Live partition mutation applications (SPDP) ──
+[application_library.M11.application.PartAlphaWriter.domain_participant.main]
+domain_ref = "M11::Bench"
+[application_library.M11.application.PartAlphaWriter.domain_participant.main.publisher.pub.publisher_qos.partition]
+name = ["alpha"]
+[application_library.M11.application.PartAlphaWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "DynPartitions"
+[application_library.M11.application.PartAlphaWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "M11::ReliableProbe"
+
+[application_library.M11.application.PartBetaReader.domain_participant.main]
+domain_ref = "M11::Bench"
+[application_library.M11.application.PartBetaReader.domain_participant.main.subscriber.sub.subscriber_qos.partition]
+name = ["beta"]
+[application_library.M11.application.PartBetaReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "DynPartitions"
+[application_library.M11.application.PartBetaReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M11::ReliableProbe"

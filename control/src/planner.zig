@@ -117,6 +117,7 @@ pub const ProcessPlan = struct {
 pub const EntryOpPlan = struct {
     operation: schema.EntryOperationKind,
     role_indices: []const u32,
+    partitions: []const []const u8 = &.{},
 };
 
 pub const ServiceOpPlan = struct {
@@ -878,17 +879,29 @@ fn planDecoded(
     }
 
     // Walk state_order to validate static lifecycle and compute compact graphs.
-    const active_roles = try alloc.alloc(bool, roles.len);
-    defer alloc.free(active_roles);
-    @memset(active_roles, false);
+    const participants_alive = try alloc.alloc(bool, roles.len);
+    defer alloc.free(participants_alive);
+    @memset(participants_alive, false);
+
+    const endpoints_alive = try alloc.alloc(bool, roles.len);
+    defer alloc.free(endpoints_alive);
+    @memset(endpoints_alive, false);
 
     const killed_roles = try alloc.alloc(bool, roles.len);
     defer alloc.free(killed_roles);
     @memset(killed_roles, false);
 
-    const prev_active = try alloc.alloc(bool, roles.len);
-    defer alloc.free(prev_active);
-    @memset(prev_active, false);
+    const prev_endpoints_alive = try alloc.alloc(bool, roles.len);
+    defer alloc.free(prev_endpoints_alive);
+    @memset(prev_endpoints_alive, false);
+
+    const active_partitions = try alloc.alloc(?[]const []const u8, roles.len);
+    defer alloc.free(active_partitions);
+    @memset(active_partitions, null);
+
+    const prev_partitions = try alloc.alloc(?[]const []const u8, roles.len);
+    defer alloc.free(prev_partitions);
+    @memset(prev_partitions, null);
 
     const mutated_in_state = try alloc.alloc(bool, roles.len);
     defer alloc.free(mutated_in_state);
@@ -939,23 +952,53 @@ fn planDecoded(
         }
         std.mem.sort(u32, member_indices, {}, std.sort.asc(u32));
 
-        // Every currently active role must be a member of this state.
-        for (active_roles, 0..) |is_active, ri| {
-            if (is_active and !containsU32(member_indices, @intCast(ri))) {
+        // Every currently active role (participants or endpoints alive) must be a member of this state.
+        for (participants_alive, 0..) |is_alive, ri| {
+            if (is_alive and !containsU32(member_indices, @intCast(ri))) {
                 return failScenario(diag, scenario_input.source_name, decoded, error.ActiveRoleMissingFromMembers, &.{ "states", sk, "members" });
             }
         }
 
-        @memcpy(prev_active, active_roles);
+        @memcpy(prev_endpoints_alive, endpoints_alive);
+        @memcpy(prev_partitions, active_partitions);
         @memset(mutated_in_state, false);
 
         const raw_entries = elements(st.entry);
         const entry_ops = try a.alloc(EntryOpPlan, raw_entries.len);
         var had_delete = false;
+        var had_partition_update = false;
         for (raw_entries, entry_ops) |op, *out_op| {
             const op_roles = elements(op.roles);
             if (op_roles.len == 0) {
                 return failScenario(diag, scenario_input.source_name, decoded, error.EmptyEntryRoles, &.{ "states", sk, "entry" });
+            }
+            if (op.operation != .update_partitions and op.partitions != null) {
+                return failScenario(diag, scenario_input.source_name, decoded, error.InvalidQos, &.{ "states", sk, "entry" });
+            }
+            var op_parts: []const []const u8 = &.{};
+            if (op.operation == .update_partitions) {
+                const raw_parts_seq = op.partitions orelse {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidQos, &.{ "states", sk, "entry" });
+                };
+                const raw_parts = elements(raw_parts_seq);
+                if (raw_parts.len > 16) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidQos, &.{ "states", sk, "entry" });
+                }
+                const duped = try a.alloc([]const u8, raw_parts.len);
+                var wire_len: usize = 0;
+                for (raw_parts, duped, 0..) |pr_raw, *out_p, pi| {
+                    const pr = std.mem.span(pr_raw);
+                    if (pr.len > 64 or std.mem.indexOfAny(u8, pr, "\r\n\x00") != null) {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.InvalidQos, &.{ "states", sk, "entry" });
+                    }
+                    wire_len += pr.len + (if (pi > 0) @as(usize, 1) else 0);
+                    out_p.* = try a.dupe(u8, pr);
+                }
+                if (wire_len > 256) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidQos, &.{ "states", sk, "entry" });
+                }
+                op_parts = duped;
+                had_partition_update = true;
             }
             const op_indices = try a.alloc(u32, op_roles.len);
             for (op_roles, op_indices, 0..) |rn_raw, *out_ri, ri| {
@@ -979,23 +1022,63 @@ fn planDecoded(
                         if (killed_roles[r_idx]) {
                             return failScenario(diag, scenario_input.source_name, decoded, error.RoleAlreadyKilled, &.{ "states", sk, "entry" });
                         }
-                        if (active_roles[r_idx]) {
+                        if (participants_alive[r_idx] or endpoints_alive[r_idx]) {
                             return failScenario(diag, scenario_input.source_name, decoded, error.EntityAlreadyExists, &.{ "states", sk, "entry" });
                         }
-                        active_roles[r_idx] = true;
+                        participants_alive[r_idx] = true;
+                        endpoints_alive[r_idx] = true;
+                        active_partitions[r_idx] = null;
                     },
-                    .delete_application_entities => {
-                        if (!active_roles[r_idx]) {
+                    .create_participants => {
+                        if (killed_roles[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.RoleAlreadyKilled, &.{ "states", sk, "entry" });
+                        }
+                        if (participants_alive[r_idx] or endpoints_alive[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.EntityAlreadyExists, &.{ "states", sk, "entry" });
+                        }
+                        participants_alive[r_idx] = true;
+                        active_partitions[r_idx] = null;
+                    },
+                    .add_endpoints => {
+                        if (killed_roles[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.RoleAlreadyKilled, &.{ "states", sk, "entry" });
+                        }
+                        if (!participants_alive[r_idx]) {
                             return failScenario(diag, scenario_input.source_name, decoded, error.EntityNotActive, &.{ "states", sk, "entry" });
                         }
-                        active_roles[r_idx] = false;
+                        if (endpoints_alive[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.EntityAlreadyExists, &.{ "states", sk, "entry" });
+                        }
+                        endpoints_alive[r_idx] = true;
+                        active_partitions[r_idx] = null;
+                    },
+                    .remove_endpoints => {
+                        if (!endpoints_alive[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.EntityNotActive, &.{ "states", sk, "entry" });
+                        }
+                        endpoints_alive[r_idx] = false;
+                        had_delete = true;
+                    },
+                    .update_partitions => {
+                        if (!endpoints_alive[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.EntityNotActive, &.{ "states", sk, "entry" });
+                        }
+                        active_partitions[r_idx] = op_parts;
+                    },
+                    .delete_application_entities => {
+                        if (!participants_alive[r_idx]) {
+                            return failScenario(diag, scenario_input.source_name, decoded, error.EntityNotActive, &.{ "states", sk, "entry" });
+                        }
+                        participants_alive[r_idx] = false;
+                        endpoints_alive[r_idx] = false;
                         had_delete = true;
                     },
                     .kill_worker => {
-                        if (!active_roles[r_idx]) {
+                        if (!participants_alive[r_idx]) {
                             return failScenario(diag, scenario_input.source_name, decoded, error.EntityNotActive, &.{ "states", sk, "entry" });
                         }
-                        active_roles[r_idx] = false;
+                        participants_alive[r_idx] = false;
+                        endpoints_alive[r_idx] = false;
                         killed_roles[r_idx] = true;
                         had_delete = true;
                     },
@@ -1007,6 +1090,7 @@ fn planDecoded(
             out_op.* = .{
                 .operation = op.operation,
                 .role_indices = op_indices,
+                .partitions = op_parts,
             };
         }
 
@@ -1085,7 +1169,7 @@ fn planDecoded(
                 if (st.duration != null) {
                     return failScenario(diag, scenario_input.source_name, decoded, error.UnexpectedDuration, &.{ "states", sk, "duration" });
                 }
-                if (!had_delete) {
+                if (!had_delete and !had_partition_update) {
                     return failScenario(diag, scenario_input.source_name, decoded, error.InvalidStateCompletion, &.{ "states", sk, "completion" });
                 }
             },
@@ -1245,18 +1329,20 @@ fn planDecoded(
         var active_writers: u64 = 0;
         var active_readers: u64 = 0;
         for (roles, 0..) |r, ri| {
-            if (!active_roles[ri]) continue;
+            if (!participants_alive[ri]) continue;
             const app = catalog.findApplication(r.application_ref).?;
             const c = countAppEntities(app);
             active_parts = std.math.add(u64, active_parts, std.math.mul(u64, r.count, c.participants) catch {
                 return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
             }) catch return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
-            active_writers = std.math.add(u64, active_writers, std.math.mul(u64, r.count, c.writers) catch {
-                return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
-            }) catch return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
-            active_readers = std.math.add(u64, active_readers, std.math.mul(u64, r.count, c.readers) catch {
-                return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
-            }) catch return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+            if (endpoints_alive[ri]) {
+                active_writers = std.math.add(u64, active_writers, std.math.mul(u64, r.count, c.writers) catch {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                }) catch return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                active_readers = std.math.add(u64, active_readers, std.math.mul(u64, r.count, c.readers) catch {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                }) catch return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+            }
         }
 
         var edges: std.ArrayList(RolePairEdge) = .empty;
@@ -1271,50 +1357,77 @@ fn planDecoded(
             const w_app = catalog.findApplication(wr.application_ref).?;
             for (roles, 0..) |rr, ri| {
                 const r_app = catalog.findApplication(rr.application_ref).?;
-                const now_both = active_roles[wi] and active_roles[ri];
-                const prev_both = prev_active[wi] and prev_active[ri];
+                const now_both = endpoints_alive[wi] and endpoints_alive[ri];
+                const prev_both = prev_endpoints_alive[wi] and prev_endpoints_alive[ri];
                 if (!now_both and !prev_both) continue;
 
-                const match_summary = computeAppPairMatches(w_app, r_app);
-                if (match_summary.total_per_instance_pair == 0) continue;
+                const transition = computeAppPairTransition(
+                    w_app,
+                    prev_partitions[wi],
+                    active_partitions[wi],
+                    r_app,
+                    prev_partitions[ri],
+                    active_partitions[ri],
+                    prev_both,
+                    now_both,
+                );
+                if (transition.total_per_instance_pair == 0 and transition.removed_per_instance_pair == 0) continue;
 
                 const inst_pairs = std.math.mul(u64, wr.count, rr.count) catch {
                     return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
                 };
-                const pair_total = std.math.mul(u64, inst_pairs, match_summary.total_per_instance_pair) catch {
+                const now_pair_total = std.math.mul(u64, inst_pairs, transition.total_per_instance_pair) catch {
                     return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
                 };
-                const rel_total = std.math.mul(u64, inst_pairs, match_summary.reliable_per_instance_pair) catch {
+                const rel_total = std.math.mul(u64, inst_pairs, transition.reliable_per_instance_pair) catch {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                };
+                const kept_total = std.math.mul(u64, inst_pairs, transition.persistent_per_instance_pair) catch {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                };
+                const added_total = std.math.mul(u64, inst_pairs, transition.added_per_instance_pair) catch {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                };
+                const removed_total = std.math.mul(u64, inst_pairs, transition.removed_per_instance_pair) catch {
                     return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
                 };
 
-                if (now_both) {
-                    expected_pairs = std.math.add(u64, expected_pairs, pair_total) catch {
+                if (kept_total > 0) {
+                    persistent_pairs = std.math.add(u64, persistent_pairs, kept_total) catch {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                    };
+                }
+                if (added_total > 0) {
+                    new_pairs = std.math.add(u64, new_pairs, added_total) catch {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                    };
+                }
+                if (removed_total > 0) {
+                    removed_pairs = std.math.add(u64, removed_pairs, removed_total) catch {
+                        return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
+                    };
+                }
+
+                if (now_pair_total > 0) {
+                    expected_pairs = std.math.add(u64, expected_pairs, now_pair_total) catch {
                         return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
                     };
                     expected_reliable_pairs = std.math.add(u64, expected_reliable_pairs, rel_total) catch {
                         return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
                     };
-                    if (prev_both) {
-                        persistent_pairs = std.math.add(u64, persistent_pairs, pair_total) catch {
-                            return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
-                        };
-                    } else {
-                        new_pairs = std.math.add(u64, new_pairs, pair_total) catch {
-                            return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
-                        };
-                    }
                     // Aggregate compact edges per (writer_role, reader_role, domain_ref, topic_name, reliable).
                     // Only scan edges emitted for the current (wi, ri) pair so complexity stays
                     // O(topics_per_app) per role pair rather than scanning all prior role pairs.
                     const role_pair_edge_start = edges.items.len;
                     for (w_app.participants) |wdp| {
                         for (wdp.publishers) |wpub| {
+                            const w_parts = active_partitions[wi] orelse wpub.partitions;
                             for (wpub.writers) |dw| {
                                 for (r_app.participants) |rdp| {
                                     if (!std.mem.eql(u8, wdp.domain_ref, rdp.domain_ref)) continue;
                                     for (rdp.subscribers) |rsub| {
-                                        if (!partitionsMatch(wpub.partitions, rsub.partitions)) continue;
+                                        const r_parts = active_partitions[ri] orelse rsub.partitions;
+                                        if (!partitionsMatch(w_parts, r_parts)) continue;
                                         for (rsub.readers) |dr| {
                                             if (endpointsMatch(dw, dr)) {
                                                 const rel = isReliablePair(dw.qos, dr.qos);
@@ -1365,12 +1478,12 @@ fn planDecoded(
                             }
                         }
                     }
-                } else if (prev_both) {
-                    removed_pairs = std.math.add(u64, removed_pairs, pair_total) catch {
-                        return failScenario(diag, scenario_input.source_name, decoded, error.ArithmeticOverflow, &.{ "states", sk });
-                    };
                 }
             }
+        }
+
+        if (st.completion == .expected_graph_remaining and !had_delete and removed_pairs == 0) {
+            return failScenario(diag, scenario_input.source_name, decoded, error.InvalidStateCompletion, &.{ "states", sk, "completion" });
         }
 
         if (expected_pairs > peak_expected_pairs) peak_expected_pairs = expected_pairs;
@@ -1661,25 +1774,50 @@ fn isReliablePair(w_qos: QP.EndpointQos, r_qos: QP.EndpointQos) bool {
     return w_qos.reliability == .RELIABLE_RELIABILITY_QOS and r_qos.reliability == .RELIABLE_RELIABILITY_QOS;
 }
 
-const AppPairSummary = struct {
-    total_per_instance_pair: u64,
-    reliable_per_instance_pair: u64,
+const AppPairTransition = struct {
+    total_per_instance_pair: u64 = 0,
+    reliable_per_instance_pair: u64 = 0,
+    persistent_per_instance_pair: u64 = 0,
+    added_per_instance_pair: u64 = 0,
+    removed_per_instance_pair: u64 = 0,
 };
 
-fn computeAppPairMatches(w_app: *const resources.Application, r_app: *const resources.Application) AppPairSummary {
-    var total: u64 = 0;
-    var reliable: u64 = 0;
+fn computeAppPairTransition(
+    w_app: *const resources.Application,
+    w_prev_override: ?[]const []const u8,
+    w_now_override: ?[]const []const u8,
+    r_app: *const resources.Application,
+    r_prev_override: ?[]const []const u8,
+    r_now_override: ?[]const []const u8,
+    prev_both: bool,
+    now_both: bool,
+) AppPairTransition {
+    var out: AppPairTransition = .{};
     for (w_app.participants) |wdp| {
         for (wdp.publishers) |wpub| {
+            const w_prev = w_prev_override orelse wpub.partitions;
+            const w_now = w_now_override orelse wpub.partitions;
             for (wpub.writers) |dw| {
                 for (r_app.participants) |rdp| {
                     if (!std.mem.eql(u8, wdp.domain_ref, rdp.domain_ref)) continue;
                     for (rdp.subscribers) |rsub| {
-                        if (!partitionsMatch(wpub.partitions, rsub.partitions)) continue;
+                        const r_prev = r_prev_override orelse rsub.partitions;
+                        const r_now = r_now_override orelse rsub.partitions;
+                        const was_part_match = prev_both and partitionsMatch(w_prev, r_prev);
+                        const is_part_match = now_both and partitionsMatch(w_now, r_now);
+                        if (!was_part_match and !is_part_match) continue;
                         for (rsub.readers) |dr| {
-                            if (endpointsMatch(dw, dr)) {
-                                total += 1;
-                                if (isReliablePair(dw.qos, dr.qos)) reliable += 1;
+                            if (!endpointsMatch(dw, dr)) continue;
+                            if (is_part_match) {
+                                out.total_per_instance_pair += 1;
+                                if (isReliablePair(dw.qos, dr.qos)) out.reliable_per_instance_pair += 1;
+                            }
+                            if (was_part_match and is_part_match) {
+                                out.persistent_per_instance_pair += 1;
+                            } else if (!was_part_match and is_part_match) {
+                                out.added_per_instance_pair += 1;
+                            } else if (was_part_match and !is_part_match) {
+                                out.removed_per_instance_pair += 1;
                             }
                         }
                     }
@@ -1687,7 +1825,7 @@ fn computeAppPairMatches(w_app: *const resources.Application, r_app: *const reso
             }
         }
     }
-    return .{ .total_per_instance_pair = total, .reliable_per_instance_pair = reliable };
+    return out;
 }
 
 const AppEntityCounts = struct {
@@ -1827,6 +1965,8 @@ fn computePlanHash(
             hashInt(&h, @as(u32, @backingInt(op.operation)));
             hashInt(&h, @as(u64, op.role_indices.len));
             for (op.role_indices) |ri| hashInt(&h, ri);
+            hashInt(&h, @as(u64, op.partitions.len));
+            for (op.partitions) |part| hashStr(&h, part);
         }
         hashInt(&h, @as(u64, st.service_ops.len));
         for (st.service_ops) |sop| {

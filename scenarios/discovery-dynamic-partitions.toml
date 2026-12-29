@@ -1,0 +1,56 @@
+# Live Publisher/Subscriber partition QoS mutation scenario:
+# 1. initial_mismatch: writer in ["alpha"], reader in ["beta"] -> 0 matches.
+# 2. match_wildcard: mutate reader partition to ["a*"] -> matches writer.
+# 3. unmatch_gamma: mutate reader partition to ["gamma"] -> cleanly unmatches.
+schema_version = 1
+name = "discovery-dynamic-partitions"
+resource_files = ["m11-resources.toml"]
+state_order = ["initial_mismatch", "match_wildcard", "unmatch_gamma"]
+
+[run]
+timeout = "60s"
+repetitions = 1
+seed = 1
+
+[domain_bindings."M11::Bench"]
+allocation = "reserved_per_run"
+
+[roles.writers]
+application_ref = "M11::PartAlphaWriter"
+count = 1
+node = "writers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[roles.readers]
+application_ref = "M11::PartBetaReader"
+count = 1
+node = "readers_node"
+processes = "one_per_instance"
+initial_entities = "absent"
+
+[measurement]
+clock = "local_monotonic"
+distributions = ["match_observation", "reliable_ready", "unmatch_observation"]
+retain_event_timestamps = true
+event_buffer_bytes_per_worker = 65536
+
+[states.initial_mismatch]
+members = ["writers", "readers"]
+entry = [{ operation = "create_and_enable", roles = ["writers", "readers"] }]
+completion = "duration"
+duration = "500ms"
+timeout = "10s"
+
+[states.match_wildcard]
+members = ["writers", "readers"]
+entry = [{ operation = "update_partitions", roles = ["readers"], partitions = ["a*"] }]
+completion = "expected_graph_ready"
+timeout = "15s"
+measure_entry = true
+
+[states.unmatch_gamma]
+members = ["writers", "readers"]
+entry = [{ operation = "update_partitions", roles = ["readers"], partitions = ["gamma"] }]
+completion = "expected_graph_remaining"
+timeout = "15s"
