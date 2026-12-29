@@ -1,6 +1,6 @@
 .{
     .name = .zzest_worker,
-    .version = "0.3.0-zig.0.17.1",
+    .version = "0.3.0-zig.0.17.1-dev",
     .fingerprint = 0x84328d5c09311f5f,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

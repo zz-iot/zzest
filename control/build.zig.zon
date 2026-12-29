@@ -1,6 +1,6 @@
 .{
     .name = .zzest_control,
-    .version = "0.3.0-zig.0.17.1",
+    .version = "0.3.0-zig.0.17.1-dev",
     .fingerprint = 0x2ca1b1d2d9546e4b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
