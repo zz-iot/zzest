@@ -309,7 +309,7 @@ test "M9: planner rejects invalid partition QoS and invalid keyed workload confi
         \\payload_bytes = 64
     ;
     const unkeyed_files = [_]resources.RawInput{.{ .source_name = "res.toml", .bytes = unkeyed_res }};
-    try testing.expectError(error.UnsupportedFeature, planner.planFromMemory(alloc, .{ .source_name = "scen.toml", .bytes = mixed_keyed_rtt }, &unkeyed_files, .{}, &diag));
+    try testing.expectError(error.InvalidWorkload, planner.planFromMemory(alloc, .{ .source_name = "scen.toml", .bytes = mixed_keyed_rtt }, &unkeyed_files, .{}, &diag));
 
     // 3. instance_count > 4096 must be rejected as InvalidScenario.
     const bad_inst_scen =

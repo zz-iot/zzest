@@ -1549,6 +1549,84 @@ test "createCandidateEntities cleans up safely on participant creation failure" 
     try testing.expect(active_def == null);
 }
 
+test "M9: populatePartitionQos, shmem_enabled, and keyed workload/probe execution" {
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    // 1. populatePartitionQos empty, single, and multi-partition wire decoding.
+    var zbuf: [272]u8 = undefined;
+    var ptrs: [16][*:0]const u8 = undefined;
+    const empty_p = populatePartitionQos("", &zbuf, &ptrs);
+    try testing.expectEqual(@as(u32, 0), empty_p.name._length);
+    const multi_p = populatePartitionQos("alpha\nbeta", &zbuf, &ptrs);
+    try testing.expectEqual(@as(u32, 2), multi_p.name._length);
+    try testing.expectEqualStrings("alpha", std.mem.span(ptrs[0]));
+    try testing.expectEqualStrings("beta", std.mem.span(ptrs[1]));
+
+    // 2. Real keyed writer + reader with shmem_enabled and partitions.
+    var w_log = event_log.EventLog{};
+    defer w_log.deinit();
+    var r_log = event_log.EventLog{};
+    defer r_log.deinit();
+
+    const base_cmd = ipc.Command{
+        .participant_count = 1,
+        .entity_count = 1,
+        .transient_local = true,
+        .history_depth = 16,
+        .has_shmem_enabled = true,
+        .shmem_enabled = true,
+        .use_keyed_workload_type = true,
+        .max_instances = 4,
+        .partitions = try codec.makeBoundedStr(256, "alpha\nbeta"),
+        .topic_name = try codec.makeBoundedStr(128, "M9KeyedUnit"),
+    };
+    var w_ent: ?ActiveEntities = try createCandidateEntities(io, alloc, 74, .writer, 1, 1, base_cmd, &w_log);
+    defer teardownEntities(&w_ent, &w_log, io, false);
+    var r_ent: ?ActiveEntities = try createCandidateEntities(io, alloc, 74, .reader, 2, 1, base_cmd, &r_log);
+    defer teardownEntities(&r_ent, &r_log, io, false);
+
+    common.clock.sleepNs(io, 200 * std.time.ns_per_ms);
+    const deadline = common.clock.monotonicNs(io) + 5 * std.time.ns_per_s;
+
+    // Keyed throughput via executeWorkloadState.
+    var tp_cmd = base_cmd;
+    tp_cmd.expected_peers = 1;
+    tp_cmd.workload_kind = workload.WORKLOAD_THROUGHPUT;
+    tp_cmd.workload_payload_bytes = 64;
+    tp_cmd.workload_sample_count = 8;
+    tp_cmd.workload_instance_count = 4;
+    const w_out = try executeWorkloadState(io, alloc, &(w_ent.?), 10, common.clock.monotonicNs(io), tp_cmd, deadline);
+    try testing.expect(w_out.ok);
+    try testing.expectEqual(@as(u64, 8), w_out.result.samples_sent);
+    const r_out = try executeWorkloadState(io, alloc, &(r_ent.?), 11, common.clock.monotonicNs(io), tp_cmd, deadline);
+    try testing.expect(r_out.ok);
+    try testing.expectEqual(@as(u64, 8), r_out.result.samples_received);
+
+    // Keyed TRANSIENT_LOCAL prepopulate + catch-up via executeWorkloadState.
+    var pre_cmd = base_cmd;
+    pre_cmd.expected_peers = 1;
+    pre_cmd.workload_kind = workload.WORKLOAD_TL_PREPOPULATE;
+    pre_cmd.workload_payload_bytes = 64;
+    pre_cmd.workload_sample_count = 4;
+    pre_cmd.workload_instance_count = 4;
+    const pre_out = try executeWorkloadState(io, alloc, &(w_ent.?), 12, common.clock.monotonicNs(io), pre_cmd, deadline);
+    try testing.expect(pre_out.ok);
+    var cu_cmd = pre_cmd;
+    cu_cmd.workload_kind = workload.WORKLOAD_TL_CATCHUP;
+    const cu_out = try executeWorkloadState(io, alloc, &(r_ent.?), 13, common.clock.monotonicNs(io), cu_cmd, deadline);
+    try testing.expect(cu_out.ok);
+
+    // Keyed Probe exchange via executeProbeExchange.
+    const pw_res = executeProbeExchange(io, &w_ent, 2_000, deadline);
+    try testing.expect(pw_res.ok);
+    try testing.expectEqual(@as(u32, 1), pw_res.sent);
+    const pr_res = executeProbeExchange(io, &r_ent, 2_000, deadline);
+    try testing.expect(pr_res.ok);
+    try testing.expect(pr_res.received >= 1);
+}
+
 test {
     _ = codec;
     _ = event_log;
