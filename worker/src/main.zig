@@ -656,6 +656,11 @@ fn createCandidateEntities(
         cmd.has_initial_burst_extra_count or
         cmd.initial_burst_period_ms > 0 or
         cmd.has_shmem_enabled or
+        cmd.fragment_size > 0 or
+        cmd.udp_recv_buffer_size > 0 or
+        cmd.udp_send_buffer_size > 0 or
+        cmd.has_tcp_enabled or
+        cmd.tcp_bind_address.len > 0 or
         domain_tag.len > 0;
 
     const RealParticipantBackend = struct {
@@ -679,9 +684,11 @@ fn createCandidateEntities(
                 _ = self.zdpf.get_default_participant_config(&cfg);
                 const orig_addrs = cfg.discovery.broker.addresses;
                 const orig_tag = cfg.domain.tag;
+                const orig_tcp_bind = cfg.transport.tcp.bind_address;
                 defer {
                     cfg.discovery.broker.addresses = orig_addrs;
                     cfg.domain.tag = orig_tag;
+                    cfg.transport.tcp.bind_address = orig_tcp_bind;
                     cfg.deinit(std.heap.c_allocator);
                 }
 
@@ -725,7 +732,7 @@ fn createCandidateEntities(
                     if (self.domain_tag.len >= tag_zbuf.len) return error.DomainTagTooLong;
                     @memcpy(tag_zbuf[0..self.domain_tag.len], self.domain_tag);
                     tag_zbuf[self.domain_tag.len] = 0;
-                    cfg.domain.tag = @ptrCast(&tag_zbuf);
+                    cfg.domain.tag = tag_zbuf[0..self.domain_tag.len :0];
                 }
 
                 if (self.cmd.lease_duration_ms > 0) cfg.participant.lease_duration_ms = self.cmd.lease_duration_ms;
@@ -733,6 +740,18 @@ fn createCandidateEntities(
                 if (self.cmd.has_initial_burst_extra_count) cfg.participant.initial_burst_extra_count = self.cmd.initial_burst_extra_count;
                 if (self.cmd.initial_burst_period_ms > 0) cfg.participant.initial_burst_period_ms = self.cmd.initial_burst_period_ms;
                 if (self.cmd.has_shmem_enabled) cfg.transport.shmem.enabled = self.cmd.shmem_enabled;
+                if (self.cmd.fragment_size > 0) cfg.rtps.fragment_size = self.cmd.fragment_size;
+                if (self.cmd.udp_recv_buffer_size > 0) cfg.transport.udp.recv_buffer_size = self.cmd.udp_recv_buffer_size;
+                if (self.cmd.udp_send_buffer_size > 0) cfg.transport.udp.send_buffer_size = self.cmd.udp_send_buffer_size;
+                if (self.cmd.has_tcp_enabled) cfg.transport.tcp.enabled = self.cmd.tcp_enabled;
+                var tcp_bind_zbuf: [129]u8 = undefined;
+                const tcp_bind = self.cmd.tcp_bind_address.slice();
+                if (tcp_bind.len > 0) {
+                    if (tcp_bind.len >= tcp_bind_zbuf.len) return error.TcpBindAddressTooLong;
+                    @memcpy(tcp_bind_zbuf[0..tcp_bind.len], tcp_bind);
+                    tcp_bind_zbuf[tcp_bind.len] = 0;
+                    cfg.transport.tcp.bind_address = tcp_bind_zbuf[0..tcp_bind.len :0];
+                }
 
                 break :blk self.zdpf.create_participant_ex(self.domain_id, .{}, null, 0, cfg);
             } else self.dpf.create_participant(self.domain_id, .{}, null, 0);
@@ -1625,6 +1644,39 @@ test "M9: populatePartitionQos, shmem_enabled, and keyed workload/probe executio
     const pr_res = executeProbeExchange(io, &r_ent, 2_000, deadline);
     try testing.expect(pr_res.ok);
     try testing.expect(pr_res.received >= 1);
+}
+
+test "M10: RTPS fragment_size, UDP buffer sizes, and TCP transport config wiring" {
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var log = event_log.EventLog{};
+    defer log.deinit();
+
+    const cmd_udp = ipc.Command{
+        .participant_count = 1,
+        .entity_count = 1,
+        .fragment_size = 1280,
+        .udp_recv_buffer_size = 1048576,
+        .udp_send_buffer_size = 524288,
+        .topic_name = try codec.makeBoundedStr(128, "M10UdpCfg"),
+    };
+    var udp_ent: ?ActiveEntities = try createCandidateEntities(io, alloc, 75, .writer, 1, 1, cmd_udp, &log);
+    teardownEntities(&udp_ent, &log, io, false);
+    try testing.expect(udp_ent == null);
+
+    const cmd_tcp = ipc.Command{
+        .participant_count = 1,
+        .entity_count = 1,
+        .has_tcp_enabled = true,
+        .tcp_enabled = true,
+        .tcp_bind_address = try codec.makeBoundedStr(128, "127.0.0.1"),
+        .topic_name = try codec.makeBoundedStr(128, "M10TcpCfg"),
+    };
+    var tcp_ent: ?ActiveEntities = try createCandidateEntities(io, alloc, 76, .reader, 2, 1, cmd_tcp, &log);
+    teardownEntities(&tcp_ent, &log, io, false);
+    try testing.expect(tcp_ent == null);
 }
 
 test {

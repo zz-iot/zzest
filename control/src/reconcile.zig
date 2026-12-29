@@ -23,6 +23,7 @@ pub const FailureClass = enum {
     probe_failed,
     instrumentation_overflow,
     clock_anomaly,
+    workload_threshold_exceeded,
 };
 
 pub const StateSummary = struct {
@@ -53,6 +54,7 @@ pub const ReconcileResult = struct {
     total_probe_received: u64,
     probe_failed_workers: u64,
     incumbent_guid_violations: u64,
+    workload_threshold_failures: u64 = 0,
     states: []const StateSummary,
 
     pub fn deinit(self: *ReconcileResult) void {
@@ -508,9 +510,180 @@ pub fn reconcileRun(
             if (has_reader_edge and wa.probe_received == 0) probe_ok = false;
         }
     }
+    // Evaluate optional M10 workload acceptance thresholds per state.
+    var workload_threshold_failures: u64 = 0;
+    for (plan.states) |st| {
+        const wl = st.workload;
+        if (wl.kind == .none) continue;
+        if (wl.max_loss_ratio == null and wl.min_throughput_mbps == null and
+            wl.max_p99_rtt_ms == null and wl.max_catchup_ms == null) continue;
+
+        // Classify role indices from planned edges/processes so writer/pinger
+        // vs reader/responder accounting never conflates roles.
+        const is_writer_role = try a.alloc(bool, plan.roles.len);
+        const is_reader_role = try a.alloc(bool, plan.roles.len);
+        @memset(is_writer_role, false);
+        @memset(is_reader_role, false);
+        for (plan.processes) |pp| {
+            if (pp.role_index >= plan.roles.len) continue;
+            for (pp.entities) |ep| {
+                switch (ep.role) {
+                    .writer => is_writer_role[pp.role_index] = true,
+                    .reader => is_reader_role[pp.role_index] = true,
+                }
+            }
+        }
+
+        var total_sent: u64 = 0;
+        var total_recv: u64 = 0;
+        var total_dup: u64 = 0;
+        var total_lost: u64 = 0;
+        var total_bytes_recv: u64 = 0;
+        var max_dur_ns: u64 = 0;
+        var catchup_readers: u64 = 0;
+        var catchup_complete_readers: u64 = 0;
+        var max_catchup_ns: u64 = 0;
+        var rtt_hist = try common.stats.Histogram.init(a);
+        defer rtt_hist.deinit();
+
+        const sent_by_role = try a.alloc(u64, plan.roles.len);
+        @memset(sent_by_role, 0);
+
+        for (artifacts) |na| {
+            for (na.workers) |wa| {
+                const is_writer = wa.role_index < is_writer_role.len and is_writer_role[wa.role_index];
+                const is_reader = wa.role_index < is_reader_role.len and is_reader_role[wa.role_index];
+                for (wa.workloads) |wrec| {
+                    if (wrec.state_id != st.state_id) continue;
+                    if (wa.role_index < sent_by_role.len) sent_by_role[wa.role_index] +|= wrec.samples_sent;
+                    if (wrec.duration_ns > max_dur_ns) max_dur_ns = wrec.duration_ns;
+
+                    if (wl.kind == .rtt_echo) {
+                        // Only count pinger (writer) workers for echo loss/throughput so
+                        // responder receipts never understate round-trip loss.
+                        if (is_writer) {
+                            total_sent +|= wrec.samples_sent;
+                            total_recv +|= wrec.samples_received;
+                            total_dup +|= wrec.samples_duplicate;
+                            total_lost +|= wrec.samples_lost;
+                            total_bytes_recv +|= wrec.bytes_received;
+                        }
+                    } else {
+                        total_sent +|= wrec.samples_sent;
+                        total_recv +|= wrec.samples_received;
+                        total_dup +|= wrec.samples_duplicate;
+                        total_lost +|= wrec.samples_lost;
+                        total_bytes_recv +|= wrec.bytes_received;
+                    }
+
+                    if (wl.kind == .transient_local_catchup and is_reader) {
+                        catchup_readers += 1;
+                        if (wrec.catchup_complete_ns) |cu_ns| {
+                            catchup_complete_readers += 1;
+                            if (cu_ns > max_catchup_ns) max_catchup_ns = cu_ns;
+                        }
+                    }
+                    if (wrec.rtt_valid_count > 0 or wrec.rtt_invalid_count > 0) {
+                        rtt_hist.mergeSparse(
+                            wrec.rtt_valid_count,
+                            wrec.rtt_invalid_count,
+                            wrec.rtt_overflow_count,
+                            .{
+                                .count = wrec.rtt_valid_count,
+                                .min_ns = wrec.rtt_min_ns,
+                                .max_ns = wrec.rtt_max_ns,
+                                .mean = wrec.rtt_mean_ns,
+                                .m2 = wrec.rtt_m2,
+                            },
+                            wrec.rtt_bins,
+                        );
+                    }
+                }
+            }
+        }
+
+        if (wl.max_loss_ratio) |max_loss| {
+            var effective_lost: u64 = total_lost;
+            var expected_total: u64 = 0;
+
+            if (wl.kind == .throughput or wl.kind == .transient_local_catchup) {
+                // Account for trailing losses per matched reader using st.edges
+                // (matching run_report.zig's trailing-loss accounting).
+                const expected_per_reader_role = try a.alloc(u64, plan.roles.len);
+                @memset(expected_per_reader_role, 0);
+                for (st.edges) |edge| {
+                    if (edge.reader_role_index >= expected_per_reader_role.len or edge.writer_role_index >= sent_by_role.len) continue;
+                    const exp_from_edge: u64 = if (wl.kind == .throughput)
+                        sent_by_role[edge.writer_role_index]
+                    else
+                        std.math.mul(u64, wl.sample_count, plan.roles[edge.writer_role_index].count) catch std.math.maxInt(u64);
+                    expected_per_reader_role[edge.reader_role_index] +|= exp_from_edge;
+                }
+
+                var reader_lost_sum: u64 = 0;
+                for (artifacts) |na| {
+                    for (na.workers) |wa| {
+                        if (wa.role_index >= expected_per_reader_role.len) continue;
+                        const expected_for_reader = expected_per_reader_role[wa.role_index];
+                        if (expected_for_reader == 0) continue;
+                        expected_total +|= expected_for_reader;
+                        var w_recv: u64 = 0;
+                        var w_dup: u64 = 0;
+                        var w_lost: u64 = 0;
+                        for (wa.workloads) |wrec| {
+                            if (wrec.state_id != st.state_id) continue;
+                            w_recv +|= wrec.samples_received;
+                            w_dup +|= wrec.samples_duplicate;
+                            w_lost +|= wrec.samples_lost;
+                        }
+                        const unique_for_reader = w_recv -| w_dup;
+                        const tail_lost = expected_for_reader -| unique_for_reader;
+                        reader_lost_sum +|= @max(w_lost, tail_lost);
+                    }
+                }
+                if (reader_lost_sum > effective_lost) effective_lost = reader_lost_sum;
+            } else if (wl.kind == .rtt_echo) {
+                expected_total = total_sent;
+                const unique_recv = total_recv -| total_dup;
+                const tail_lost = total_sent -| unique_recv;
+                if (tail_lost > effective_lost) effective_lost = tail_lost;
+            }
+
+            const unique_recv_all = total_recv -| total_dup;
+            const denom = @max(expected_total, unique_recv_all +| effective_lost);
+            const ratio: f64 = if (denom > 0)
+                @as(f64, @floatFromInt(effective_lost)) / @as(f64, @floatFromInt(denom))
+            else
+                1.0;
+            if (ratio > max_loss) workload_threshold_failures += 1;
+        }
+        if (wl.min_throughput_mbps) |min_mbps| {
+            const mbps: f64 = if (max_dur_ns > 0)
+                (@as(f64, @floatFromInt(total_bytes_recv)) * 8.0 / 1_000_000.0) /
+                    (@as(f64, @floatFromInt(max_dur_ns)) / @as(f64, std.time.ns_per_s))
+            else
+                0.0;
+            if (mbps < min_mbps) workload_threshold_failures += 1;
+        }
+        if (wl.max_p99_rtt_ms) |max_rtt_ms| {
+            const limit_ns: u64 = @as(u64, max_rtt_ms) * std.time.ns_per_ms;
+            if (rtt_hist.quantile(0.99)) |q99| {
+                if (q99.midpoint_ns > limit_ns) workload_threshold_failures += 1;
+            } else {
+                workload_threshold_failures += 1;
+            }
+        }
+        if (wl.max_catchup_ms) |max_cu_ms| {
+            const limit_ns: u64 = @as(u64, max_cu_ms) * std.time.ns_per_ms;
+            if (catchup_readers == 0 or catchup_complete_readers < catchup_readers or max_catchup_ns > limit_ns) {
+                workload_threshold_failures += 1;
+            }
+        }
+    }
+
     const topology_ok = all_states_ok and (incumbent_guid_violations == 0) and probe_ok;
     const measurement_valid = (total_dropped == 0 and total_underflow == 0 and !clock_anomaly);
-    const overall_pass = execution_ok and topology_ok and measurement_valid;
+    const overall_pass = execution_ok and topology_ok and measurement_valid and (workload_threshold_failures == 0);
 
     const failure_class: FailureClass = if (overall_pass)
         .none
@@ -528,8 +701,10 @@ pub fn reconcileRun(
         .unexpected_peer
     else if (any_deficit)
         .topology_deficit
+    else if (!probe_ok)
+        .probe_failed
     else
-        .probe_failed;
+        .workload_threshold_exceeded;
 
     return .{
         .arena = arena,
@@ -546,6 +721,7 @@ pub fn reconcileRun(
         .total_probe_received = total_probe_received,
         .probe_failed_workers = probe_failed_workers,
         .incumbent_guid_violations = incumbent_guid_violations,
+        .workload_threshold_failures = workload_threshold_failures,
         .states = summaries,
     };
 }

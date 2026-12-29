@@ -47,6 +47,16 @@ pub const LoadedBundle = struct {
     }
 };
 
+fn findStateIndex(states: []const planner.StatePlan, state_id: u32) ?usize {
+    if (state_id > 0 and state_id <= states.len and states[state_id - 1].state_id == state_id) {
+        return state_id - 1;
+    }
+    for (states, 0..) |st, si| {
+        if (st.state_id == state_id) return si;
+    }
+    return null;
+}
+
 fn makeStr(comptime N: usize, s: []const u8) zidl_cdr.BoundedArray(u8, N) {
     const len = @min(s.len, N);
     return zidl_cdr.BoundedArray(u8, N).fromSlice(s[0..len]) catch unreachable;
@@ -66,6 +76,18 @@ pub fn buildRunReport(
 ) !*types.RunReport {
     const rep = try alloc.create(types.RunReport);
     errdefer alloc.destroy(rep);
+
+    var threshold_configured = false;
+    for (plan.states) |st| {
+        if (st.workload.max_loss_ratio != null or
+            st.workload.min_throughput_mbps != null or
+            st.workload.max_p99_rtt_ms != null or
+            st.workload.max_catchup_ms != null)
+        {
+            threshold_configured = true;
+            break;
+        }
+    }
 
     rep.* = .{
         .schema_version = SCHEMA_VERSION,
@@ -87,8 +109,8 @@ pub fn buildRunReport(
         .execution_ok = recon.execution_ok,
         .topology_ok = recon.topology_ok,
         .measurement_valid = recon.measurement_valid,
-        .threshold_configured = false,
-        .threshold_ok = false,
+        .threshold_configured = threshold_configured,
+        .threshold_ok = threshold_configured and (recon.workload_threshold_failures == 0),
         .overall_pass = recon.overall_pass,
         .failure_class = makeStr(64, @tagName(recon.failure_class)),
         .workers_expected = @intCast(recon.total_workers_expected),
@@ -119,6 +141,7 @@ pub fn buildRunReport(
     }
 
     // 2. Same-process local monotonic discovery timing distributions (spec §9).
+    // Track both run-wide rollups ("run") and per-state distributions (scope = state_name).
     var h_match = try common.stats.Histogram.init(alloc);
     defer h_match.deinit();
     var h_all_match = try common.stats.Histogram.init(alloc);
@@ -127,6 +150,35 @@ pub fn buildRunReport(
     defer h_ready.deinit();
     var h_unmatch = try common.stats.Histogram.init(alloc);
     defer h_unmatch.deinit();
+
+    const StateHists = struct {
+        h_match: common.stats.Histogram,
+        h_all_match: common.stats.Histogram,
+        h_ready: common.stats.Histogram,
+        h_unmatch: common.stats.Histogram,
+    };
+    const state_hists = try alloc.alloc(StateHists, plan.states.len);
+    var state_hists_init: usize = 0;
+    defer {
+        for (state_hists[0..state_hists_init]) |*sh| {
+            sh.h_match.deinit();
+            sh.h_all_match.deinit();
+            sh.h_ready.deinit();
+            sh.h_unmatch.deinit();
+        }
+        alloc.free(state_hists);
+    }
+    for (0..plan.states.len) |si| {
+        var sm = try common.stats.Histogram.init(alloc);
+        errdefer sm.deinit();
+        var sa = try common.stats.Histogram.init(alloc);
+        errdefer sa.deinit();
+        var sr = try common.stats.Histogram.init(alloc);
+        errdefer sr.deinit();
+        const su = try common.stats.Histogram.init(alloc);
+        state_hists[si] = .{ .h_match = sm, .h_all_match = sa, .h_ready = sr, .h_unmatch = su };
+        state_hists_init += 1;
+    }
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -140,10 +192,12 @@ pub fn buildRunReport(
             var created_ts = std.AutoHashMapUnmanaged(u64, u64){};
             var created_epoch = std.AutoHashMapUnmanaged(u64, u64){};
             var max_match_delta = std.AutoHashMapUnmanaged(u64, u64){};
+            var max_match_state = std.AutoHashMapUnmanaged(u64, usize){};
             var not_ready_ts = std.AutoHashMapUnmanaged(u64, u64){};
 
             for (wa.events) |ev| {
                 const eg_key = entityGenKey(ev.entity_id, ev.generation);
+                const ev_state_idx = findStateIndex(plan.states, ev.state_id);
                 switch (ev.kind) {
                     .EVT_ENTITY_CREATED => {
                         try created_ts.put(a, eg_key, ev.local_monotonic_ns);
@@ -158,8 +212,12 @@ pub fn buildRunReport(
                                 if (ev.occurrence_epoch == ce and ev.local_monotonic_ns >= cts) {
                                     const dt = ev.local_monotonic_ns - cts;
                                     h_match.recordUnsigned(dt);
+                                    if (ev_state_idx) |si| state_hists[si].h_match.recordUnsigned(dt);
                                     const prev = max_match_delta.get(eg_key) orelse 0;
-                                    if (dt >= prev) try max_match_delta.put(a, eg_key, dt);
+                                    if (dt >= prev) {
+                                        try max_match_delta.put(a, eg_key, dt);
+                                        if (ev_state_idx) |si| try max_match_state.put(a, eg_key, si);
+                                    }
                                 }
                             }
                         }
@@ -168,7 +226,9 @@ pub fn buildRunReport(
                         if (created_ts.get(eg_key)) |cts| {
                             if (created_epoch.get(eg_key)) |ce| {
                                 if (ev.occurrence_epoch == ce and ev.local_monotonic_ns >= cts) {
-                                    h_ready.recordUnsigned(ev.local_monotonic_ns - cts);
+                                    const dt = ev.local_monotonic_ns - cts;
+                                    h_ready.recordUnsigned(dt);
+                                    if (ev_state_idx) |si| state_hists[si].h_ready.recordUnsigned(dt);
                                 }
                             }
                         }
@@ -184,7 +244,9 @@ pub fn buildRunReport(
                             const key = pairHashKey(ev.entity_id, ev.peer_guid);
                             if (not_ready_ts.get(key)) |nrts| {
                                 if (ev.local_monotonic_ns >= nrts) {
-                                    h_unmatch.recordUnsigned(ev.local_monotonic_ns - nrts);
+                                    const dt = ev.local_monotonic_ns - nrts;
+                                    h_unmatch.recordUnsigned(dt);
+                                    if (ev_state_idx) |si| state_hists[si].h_unmatch.recordUnsigned(dt);
                                 }
                             }
                         }
@@ -193,9 +255,12 @@ pub fn buildRunReport(
                 }
             }
 
-            var it = max_match_delta.valueIterator();
-            while (it.next()) |dt| {
-                h_all_match.recordUnsigned(dt.*);
+            var it = max_match_delta.iterator();
+            while (it.next()) |kv| {
+                h_all_match.recordUnsigned(kv.value_ptr.*);
+                if (max_match_state.get(kv.key_ptr.*)) |si| {
+                    state_hists[si].h_all_match.recordUnsigned(kv.value_ptr.*);
+                }
             }
         }
     }
@@ -206,6 +271,10 @@ pub fn buildRunReport(
     for (recon.states) |st| {
         total_missing_matches +|= st.missing_pairs;
         total_missing_ready +|= st.missing_ready_pairs;
+        if (findStateIndex(plan.states, st.state_id)) |si| {
+            state_hists[si].h_match.recordMissing(st.missing_pairs);
+            state_hists[si].h_ready.recordMissing(st.missing_ready_pairs);
+        }
     }
     h_match.recordMissing(total_missing_matches);
     h_ready.recordMissing(total_missing_ready);
@@ -440,17 +509,35 @@ pub fn buildRunReport(
             rep.overall_pass = false;
         }
         if (rtt_hist.valid_count > 0 or rtt_truncated) {
-            try rep.metrics.append(summaryToMetricReport("rtt_ns", st.name, rtt_hist.summarize()));
+            rep.metrics.append(summaryToMetricReport("rtt_ns", st.name, rtt_hist.summarize())) catch {};
         }
         if (catchup_first_hist.valid_count > 0) {
-            try rep.metrics.append(summaryToMetricReport("catchup_first_ns", st.name, catchup_first_hist.summarize()));
+            rep.metrics.append(summaryToMetricReport("catchup_first_ns", st.name, catchup_first_hist.summarize())) catch {};
         }
         if (catchup_complete_hist.valid_count > 0) {
-            try rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize()));
+            rep.metrics.append(summaryToMetricReport("catchup_complete_ns", st.name, catchup_complete_hist.summarize())) catch {};
         }
         if (total_corrupt > 0 or seq_overflow) {
             rep.measurement_valid = false;
             rep.overall_pass = false;
+        }
+    }
+
+    // 5. Per-state discovery distributions appended after run-level and workload
+    // metrics so MetricReportSeq capacity (64) never starves or fails workload metrics.
+    outer_per_state: for (plan.states, 0..) |st, si| {
+        const sh = &state_hists[si];
+        const st_specs = [_]struct { name: []const u8, hist: *const common.stats.Histogram }{
+            .{ .name = "match_observation", .hist = &sh.h_match },
+            .{ .name = "all_expected_matches", .hist = &sh.h_all_match },
+            .{ .name = "reliable_ready", .hist = &sh.h_ready },
+            .{ .name = "unmatch_observation", .hist = &sh.h_unmatch },
+        };
+        for (st_specs) |ms| {
+            const s = ms.hist.summarize();
+            if (s.valid_count > 0 or s.missing_count > 0) {
+                rep.metrics.append(summaryToMetricReport(ms.name, st.name, s)) catch break :outer_per_state;
+            }
         }
     }
 

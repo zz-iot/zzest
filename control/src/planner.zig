@@ -142,6 +142,10 @@ pub const WorkloadPlan = struct {
     reply_topic: []const u8 = "",
     sequence_tracking: schema.SequenceTrackingMode = .exact,
     instance_count: u32 = 0,
+    max_loss_ratio: ?f64 = null,
+    min_throughput_mbps: ?f64 = null,
+    max_p99_rtt_ms: ?u32 = null,
+    max_catchup_ms: ?u32 = null,
 };
 
 pub const StatePlan = struct {
@@ -1191,6 +1195,35 @@ fn planDecoded(
                     }
                 }
             }
+            if (wl.max_loss_ratio) |mlr| {
+                if (wl.kind == .none or std.math.isNan(mlr) or mlr < 0.0 or mlr > 1.0) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "max_loss_ratio" });
+                }
+            }
+            if (wl.min_throughput_mbps) |mt| {
+                if (wl.kind != .throughput) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "min_throughput_mbps" });
+                }
+                if (std.math.isNan(mt) or std.math.isInf(mt) or mt <= 0.0) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "min_throughput_mbps" });
+                }
+            }
+            if (wl.max_p99_rtt_ms) |mr| {
+                if (wl.kind != .rtt_echo) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "max_p99_rtt_ms" });
+                }
+                if (mr == 0) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "max_p99_rtt_ms" });
+                }
+            }
+            if (wl.max_catchup_ms) |mc| {
+                if (wl.kind != .transient_local_catchup) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.UnsupportedFeature, &.{ "states", sk, "workload", "max_catchup_ms" });
+                }
+                if (mc == 0) {
+                    return failScenario(diag, scenario_input.source_name, decoded, error.InvalidWorkload, &.{ "states", sk, "workload", "max_catchup_ms" });
+                }
+            }
             workload_plan = .{
                 .kind = wl.kind,
                 .payload_bytes = payload_bytes,
@@ -1199,6 +1232,10 @@ fn planDecoded(
                 .reply_topic = try a.dupe(u8, reply_topic),
                 .sequence_tracking = seq_tracking,
                 .instance_count = instance_count,
+                .max_loss_ratio = wl.max_loss_ratio,
+                .min_throughput_mbps = wl.min_throughput_mbps,
+                .max_p99_rtt_ms = wl.max_p99_rtt_ms,
+                .max_catchup_ms = wl.max_catchup_ms,
             };
         }
 
@@ -1739,6 +1776,12 @@ fn computePlanHash(
         hashStr(&h, p.discovery.domain_tag);
         hashInt(&h, @as(u8, @intFromBool(p.discovery.shmem_enabled != null)));
         hashInt(&h, @as(u8, @intFromBool(p.discovery.shmem_enabled orelse false)));
+        hashInt(&h, p.discovery.fragment_size);
+        hashInt(&h, p.discovery.udp_recv_buffer_size);
+        hashInt(&h, p.discovery.udp_send_buffer_size);
+        hashInt(&h, @as(u8, @intFromBool(p.discovery.tcp_enabled != null)));
+        hashInt(&h, @as(u8, @intFromBool(p.discovery.tcp_enabled orelse false)));
+        hashStr(&h, p.discovery.tcp_bind_address);
         for (p.entities) |e| {
             hashInt(&h, e.entity_id);
             hashInt(&h, @as(u8, @backingInt(e.role)));
@@ -1802,6 +1845,14 @@ fn computePlanHash(
         hashStr(&h, st.workload.reply_topic);
         hashInt(&h, @as(u32, @backingInt(st.workload.sequence_tracking)));
         hashInt(&h, st.workload.instance_count);
+        hashInt(&h, @as(u8, @intFromBool(st.workload.max_loss_ratio != null)));
+        hashInt(&h, @as(u64, @bitCast(st.workload.max_loss_ratio orelse 0.0)));
+        hashInt(&h, @as(u8, @intFromBool(st.workload.min_throughput_mbps != null)));
+        hashInt(&h, @as(u64, @bitCast(st.workload.min_throughput_mbps orelse 0.0)));
+        hashInt(&h, @as(u8, @intFromBool(st.workload.max_p99_rtt_ms != null)));
+        hashInt(&h, st.workload.max_p99_rtt_ms orelse 0);
+        hashInt(&h, @as(u8, @intFromBool(st.workload.max_catchup_ms != null)));
+        hashInt(&h, st.workload.max_catchup_ms orelse 0);
         hashInt(&h, st.expected_pairs);
         hashInt(&h, st.expected_reliable_pairs);
     }
