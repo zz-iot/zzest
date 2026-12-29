@@ -322,6 +322,104 @@ test "M11: planner rejects invalid dynamic entity and partition mutation lifecyc
         \\timeout = "5s"
     ;
     try testing.expectError(error.EntityNotActive, planner.planFromMemory(alloc, .{ .source_name = "s.toml", .bytes = update_before_ep }, &res_files, .{}, &diag));
+
+    // 6. duplicate create_participants -> EntityAlreadyExists
+    const dup_create_part =
+        \\schema_version = 1
+        \\name = "bad-dup-part"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1", "s2"]
+        \\[run]
+        \\timeout = "10s"
+        \\repetitions = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.w]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "n1"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w"]
+        \\entry = [{ operation = "create_participants", roles = ["w"] }]
+        \\completion = "duration"
+        \\duration = "100ms"
+        \\timeout = "5s"
+        \\[states.s2]
+        \\members = ["w"]
+        \\entry = [{ operation = "create_participants", roles = ["w"] }]
+        \\completion = "duration"
+        \\duration = "100ms"
+        \\timeout = "5s"
+    ;
+    try testing.expectError(error.EntityAlreadyExists, planner.planFromMemory(alloc, .{ .source_name = "s.toml", .bytes = dup_create_part }, &res_files, .{}, &diag));
+
+    // 7. add_endpoints when endpoints already exist -> EntityAlreadyExists
+    const dup_add_ep =
+        \\schema_version = 1
+        \\name = "bad-dup-add"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1", "s2"]
+        \\[run]
+        \\timeout = "10s"
+        \\repetitions = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.w]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "n1"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+        \\[states.s2]
+        \\members = ["w"]
+        \\entry = [{ operation = "add_endpoints", roles = ["w"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+    ;
+    try testing.expectError(error.EntityAlreadyExists, planner.planFromMemory(alloc, .{ .source_name = "s.toml", .bytes = dup_add_ep }, &res_files, .{}, &diag));
+
+    // 8. invalid partition name (newline) in update_partitions -> InvalidQos
+    const bad_part_nl =
+        \\schema_version = 1
+        \\name = "bad-part-nl"
+        \\resource_files = ["res.toml"]
+        \\state_order = ["s1", "s2"]
+        \\[run]
+        \\timeout = "10s"
+        \\repetitions = 1
+        \\[domain_bindings."D::B"]
+        \\allocation = "reserved_per_run"
+        \\[roles.w]
+        \\application_ref = "D::W"
+        \\count = 1
+        \\node = "n1"
+        \\[measurement]
+        \\clock = "local_monotonic"
+        \\distributions = ["match_observation"]
+        \\event_buffer_bytes_per_worker = 65536
+        \\[states.s1]
+        \\members = ["w"]
+        \\entry = [{ operation = "create_and_enable", roles = ["w"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+        \\[states.s2]
+        \\members = ["w"]
+        \\entry = [{ operation = "update_partitions", roles = ["w"], partitions = ["bad\npart"] }]
+        \\completion = "expected_graph_ready"
+        \\timeout = "5s"
+    ;
+    try testing.expectError(error.InvalidQos, planner.planFromMemory(alloc, .{ .source_name = "s.toml", .bytes = bad_part_nl }, &res_files, .{}, &diag));
 }
 
 fn findWorkerBin(io: std.Io) ?[]const u8 {
