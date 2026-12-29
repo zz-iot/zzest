@@ -39,6 +39,20 @@ pub const WorkloadDelta = struct {
     cand_corrupt: u64,
 };
 
+pub const NodeNetDelta = struct {
+    node_label: []const u8,
+    base_udp_out: ?u64 = null,
+    cand_udp_out: ?u64 = null,
+    base_udp_in: ?u64 = null,
+    cand_udp_in: ?u64 = null,
+    base_udp_rcvbuf_errors: ?u64 = null,
+    cand_udp_rcvbuf_errors: ?u64 = null,
+    base_tx_bytes: ?u64 = null,
+    cand_tx_bytes: ?u64 = null,
+    base_rx_bytes: ?u64 = null,
+    cand_rx_bytes: ?u64 = null,
+};
+
 pub const CompareResult = struct {
     arena: std.heap.ArenaAllocator,
     compatible: bool,
@@ -46,6 +60,7 @@ pub const CompareResult = struct {
     warnings: []const []const u8,
     deltas: []const MetricDelta,
     workload_deltas: []const WorkloadDelta = &.{},
+    net_deltas: []const NodeNetDelta = &.{},
     base_overall_pass: bool,
     cand_overall_pass: bool,
     base_scenario: []const u8,
@@ -149,6 +164,19 @@ pub const CompareResult = struct {
             }
         }
 
+        if (self.net_deltas.len > 0) {
+            try w.writeAll("\nWire Traffic Deltas (host OS counters):\n");
+            for (self.net_deltas) |nd| {
+                try w.print("  {s}:", .{nd.node_label});
+                try writeOptNetDelta(w, "udp_out", nd.base_udp_out, nd.cand_udp_out);
+                try writeOptNetDelta(w, "udp_in", nd.base_udp_in, nd.cand_udp_in);
+                try writeOptNetDelta(w, "udp_rcvbuf_err", nd.base_udp_rcvbuf_errors, nd.cand_udp_rcvbuf_errors);
+                try writeOptNetDelta(w, "tx_bytes", nd.base_tx_bytes, nd.cand_tx_bytes);
+                try writeOptNetDelta(w, "rx_bytes", nd.base_rx_bytes, nd.cand_rx_bytes);
+                try w.writeAll("\n");
+            }
+        }
+
         return out.toOwnedSlice();
     }
 
@@ -239,11 +267,53 @@ pub const CompareResult = struct {
             try w.print("      \"candidate_corrupt\": \"{d}\"\n", .{wd.cand_corrupt});
             try w.writeAll("    }");
         }
+        try w.writeAll("\n  ],\n");
+
+        try w.writeAll("  \"wire_traffic\": [\n");
+        for (self.net_deltas, 0..) |nd, i| {
+            if (i > 0) try w.writeAll(",\n");
+            try w.writeAll("    {\n");
+            try w.writeAll("      \"node_label\": ");
+            try report_mod.writeJsonStr(w, nd.node_label);
+            try w.writeAll(",\n");
+            try writeOptU64Json(w, "baseline_udp_out_datagrams", nd.base_udp_out, true);
+            try writeOptU64Json(w, "candidate_udp_out_datagrams", nd.cand_udp_out, true);
+            try writeOptU64Json(w, "baseline_udp_in_datagrams", nd.base_udp_in, true);
+            try writeOptU64Json(w, "candidate_udp_in_datagrams", nd.cand_udp_in, true);
+            try writeOptU64Json(w, "baseline_udp_rcvbuf_errors", nd.base_udp_rcvbuf_errors, true);
+            try writeOptU64Json(w, "candidate_udp_rcvbuf_errors", nd.cand_udp_rcvbuf_errors, true);
+            try writeOptU64Json(w, "baseline_tx_bytes", nd.base_tx_bytes, true);
+            try writeOptU64Json(w, "candidate_tx_bytes", nd.cand_tx_bytes, true);
+            try writeOptU64Json(w, "baseline_rx_bytes", nd.base_rx_bytes, true);
+            try writeOptU64Json(w, "candidate_rx_bytes", nd.cand_rx_bytes, false);
+            try w.writeAll("    }");
+        }
         try w.writeAll("\n  ]\n}\n");
 
         return out.toOwnedSlice();
     }
 };
+
+fn writeOptNetDelta(w: anytype, label: []const u8, base_opt: ?u64, cand_opt: ?u64) !void {
+    if (base_opt) |b| {
+        if (cand_opt) |c| {
+            const diff: i128 = @as(i128, c) - @as(i128, b);
+            try w.print(" {s}={d}->{d} ({d})", .{ label, b, c, diff });
+        } else {
+            try w.print(" {s}={d}->unavailable", .{ label, b });
+        }
+    } else if (cand_opt) |c| {
+        try w.print(" {s}=unavailable->{d}", .{ label, c });
+    }
+}
+
+fn writeOptU64Json(w: anytype, key: []const u8, val: ?u64, comma: bool) !void {
+    if (val) |v| {
+        try w.print("      \"{s}\": \"{d}\"{s}\n", .{ key, v, if (comma) "," else "" });
+    } else {
+        try w.print("      \"{s}\": null{s}\n", .{ key, if (comma) "," else "" });
+    }
+}
 
 pub fn compareReports(
     backing_alloc: std.mem.Allocator,
@@ -422,6 +492,37 @@ pub fn compareReports(
         });
     }
 
+    // Compute per-node wire traffic deltas (M12).
+    var net_deltas: std.ArrayList(NodeNetDelta) = .empty;
+    for (base.nodes.slice()) |bn| {
+        const b_logical = if (bn.plan_node_label.len > 0) bn.plan_node_label.slice() else bn.node_label.slice();
+        var matched_cn: ?types.NodeReport = null;
+        for (cand.nodes.slice()) |cn| {
+            const c_logical = if (cn.plan_node_label.len > 0) cn.plan_node_label.slice() else cn.node_label.slice();
+            if (std.mem.eql(u8, b_logical, c_logical)) {
+                matched_cn = cn;
+                break;
+            }
+        }
+        const cn = matched_cn orelse types.NodeReport{};
+        const has_any = bn.has_net_udp_out_datagrams or bn.has_net_udp_in_datagrams or bn.has_net_udp_rcvbuf_errors or bn.has_net_tx_bytes or bn.has_net_rx_bytes or
+            (matched_cn != null and (cn.has_net_udp_out_datagrams or cn.has_net_udp_in_datagrams or cn.has_net_udp_rcvbuf_errors or cn.has_net_tx_bytes or cn.has_net_rx_bytes));
+        if (!has_any) continue;
+        try net_deltas.append(a, .{
+            .node_label = try a.dupe(u8, b_logical),
+            .base_udp_out = if (bn.has_net_udp_out_datagrams) bn.net_udp_out_datagrams else null,
+            .cand_udp_out = if (matched_cn != null and cn.has_net_udp_out_datagrams) cn.net_udp_out_datagrams else null,
+            .base_udp_in = if (bn.has_net_udp_in_datagrams) bn.net_udp_in_datagrams else null,
+            .cand_udp_in = if (matched_cn != null and cn.has_net_udp_in_datagrams) cn.net_udp_in_datagrams else null,
+            .base_udp_rcvbuf_errors = if (bn.has_net_udp_rcvbuf_errors) bn.net_udp_rcvbuf_errors else null,
+            .cand_udp_rcvbuf_errors = if (matched_cn != null and cn.has_net_udp_rcvbuf_errors) cn.net_udp_rcvbuf_errors else null,
+            .base_tx_bytes = if (bn.has_net_tx_bytes) bn.net_tx_bytes else null,
+            .cand_tx_bytes = if (matched_cn != null and cn.has_net_tx_bytes) cn.net_tx_bytes else null,
+            .base_rx_bytes = if (bn.has_net_rx_bytes) bn.net_rx_bytes else null,
+            .cand_rx_bytes = if (matched_cn != null and cn.has_net_rx_bytes) cn.net_rx_bytes else null,
+        });
+    }
+
     return .{
         .arena = arena,
         .compatible = incomp.items.len == 0,
@@ -429,6 +530,7 @@ pub fn compareReports(
         .warnings = try warns.toOwnedSlice(a),
         .deltas = try deltas.toOwnedSlice(a),
         .workload_deltas = try wl_deltas.toOwnedSlice(a),
+        .net_deltas = try net_deltas.toOwnedSlice(a),
         .base_overall_pass = base.overall_pass,
         .cand_overall_pass = cand.overall_pass,
         .base_scenario = try a.dupe(u8, base.scenario_name.slice()),

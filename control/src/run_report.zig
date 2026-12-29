@@ -18,7 +18,8 @@ const reconcile = @import("reconcile.zig");
 pub const types = @import("zzest_report_gen").zzest_report;
 pub const SCHEMA_VERSION_V1: u32 = 1;
 pub const SCHEMA_VERSION_V2: u32 = 2;
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION_V3: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const MAX_REPORT_STATES: usize = 1024;
 pub const MAX_REPORT_NODES: usize = 64;
 pub const MAX_REPORT_CDR_BYTES: usize = 1024 * 1024;
@@ -362,6 +363,16 @@ pub fn buildRunReport(
             .services_wall_ns = na.services_wall_ns orelse 0,
             .has_services_peak_rss = na.services_peak_rss_bytes != null,
             .services_peak_rss_bytes = na.services_peak_rss_bytes orelse 0,
+            .has_net_udp_in_datagrams = na.net_udp_in_datagrams != null,
+            .net_udp_in_datagrams = na.net_udp_in_datagrams orelse 0,
+            .has_net_udp_out_datagrams = na.net_udp_out_datagrams != null,
+            .net_udp_out_datagrams = na.net_udp_out_datagrams orelse 0,
+            .has_net_udp_rcvbuf_errors = na.net_udp_rcvbuf_errors != null,
+            .net_udp_rcvbuf_errors = na.net_udp_rcvbuf_errors orelse 0,
+            .has_net_rx_bytes = na.net_rx_bytes != null,
+            .net_rx_bytes = na.net_rx_bytes orelse 0,
+            .has_net_tx_bytes = na.net_tx_bytes != null,
+            .net_tx_bytes = na.net_tx_bytes orelse 0,
         });
     }
 
@@ -609,8 +620,18 @@ pub fn encodeCdr1V2(alloc: std.mem.Allocator, report: *const types.RunReportV2) 
     return alloc.dupe(u8, w.bytes());
 }
 
+/// Encodes a legacy v3 `RunReportV3` as CDR1-LE bytes (used by backward-compatibility tests).
+pub fn encodeCdr1V3(alloc: std.mem.Allocator, report: *const types.RunReportV3) ![]u8 {
+    const buf = try alloc.alloc(u8, MAX_REPORT_CDR_BYTES);
+    defer alloc.free(buf);
+    var w = Cdr1Writer.initFixed(buf, .xcdr1, .little);
+    try w.writeEncapHeader();
+    try types.RunReportV3.serialize(&w, report.*);
+    return alloc.dupe(u8, w.bytes());
+}
+
 /// Decodes and validates a canonical `RunReport` from CDR1-LE bytes.
-/// Supports v3 (`SCHEMA_VERSION`), v2 (`SCHEMA_VERSION_V2`), and v1 (`SCHEMA_VERSION_V1`).
+/// Supports v4 (`SCHEMA_VERSION`), v3 (`SCHEMA_VERSION_V3`), v2 (`SCHEMA_VERSION_V2`), and v1 (`SCHEMA_VERSION_V1`).
 pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport {
     if (bytes.len < 8 or bytes.len > MAX_REPORT_CDR_BYTES) return error.InvalidReportSize;
     const out = try alloc.create(types.RunReport);
@@ -626,6 +647,16 @@ pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport
         try types.RunReport.deserializeValidated(out, &r, fba.allocator());
         if (r.pos != bytes.len) return error.TrailingBytes;
         if (out.schema_version != SCHEMA_VERSION) return error.UnsupportedReportSchema;
+        return out;
+    }
+    if (raw_ver == SCHEMA_VERSION_V3) {
+        const v3 = try alloc.create(types.RunReportV3);
+        defer alloc.destroy(v3);
+        v3.* = .{};
+        try types.RunReportV3.deserializeValidated(v3, &r, fba.allocator());
+        if (r.pos != bytes.len) return error.TrailingBytes;
+        if (v3.schema_version != SCHEMA_VERSION_V3) return error.UnsupportedReportSchema;
+        upgradeV3ToCurrent(out, v3);
         return out;
     }
     if (raw_ver == SCHEMA_VERSION_V2) {
@@ -649,6 +680,82 @@ pub fn decodeCdr1(alloc: std.mem.Allocator, bytes: []const u8) !*types.RunReport
         return out;
     }
     return error.UnsupportedReportSchema;
+}
+
+fn upgradeNodeV2(n: types.NodeReportV2) types.NodeReport {
+    return .{
+        .plan_node_label = n.plan_node_label,
+        .node_label = n.node_label,
+        .os_arch = n.os_arch,
+        .worker_version = n.worker_version,
+        .worker_build_mode = n.worker_build_mode,
+        .worker_binary_sha256 = n.worker_binary_sha256,
+        .worker_count = n.worker_count,
+        .has_agent_cpu = n.has_agent_cpu,
+        .agent_cpu_ns = n.agent_cpu_ns,
+        .has_agent_wall = n.has_agent_wall,
+        .agent_wall_ns = n.agent_wall_ns,
+        .has_agent_rss = n.has_agent_rss,
+        .agent_rss_bytes = n.agent_rss_bytes,
+        .has_agent_peak_rss = n.has_agent_peak_rss,
+        .agent_peak_rss_bytes = n.agent_peak_rss_bytes,
+        .peak_rss_semantics = n.peak_rss_semantics,
+        .has_workers_cpu = n.has_workers_cpu,
+        .workers_cpu_ns = n.workers_cpu_ns,
+        .has_workers_wall = n.has_workers_wall,
+        .workers_wall_ns = n.workers_wall_ns,
+        .has_workers_peak_rss = n.has_workers_peak_rss,
+        .workers_peak_rss_bytes = n.workers_peak_rss_bytes,
+        .service_count = n.service_count,
+        .has_services_cpu = n.has_services_cpu,
+        .services_cpu_ns = n.services_cpu_ns,
+        .has_services_wall = n.has_services_wall,
+        .services_wall_ns = n.services_wall_ns,
+        .has_services_peak_rss = n.has_services_peak_rss,
+        .services_peak_rss_bytes = n.services_peak_rss_bytes,
+    };
+}
+
+fn upgradeV3ToCurrent(out: *types.RunReport, v3: *const types.RunReportV3) void {
+    out.* = .{
+        .schema_version = SCHEMA_VERSION,
+        .histogram_scheme = v3.histogram_scheme,
+        .histogram_scheme_version = v3.histogram_scheme_version,
+        .histogram_subdivisions = v3.histogram_subdivisions,
+        .run_id = v3.run_id,
+        .plan_hash = v3.plan_hash,
+        .scenario_name = v3.scenario_name,
+        .control_zzdds_pin = v3.control_zzdds_pin,
+        .control_zidl_pin = v3.control_zidl_pin,
+        .build_mode = v3.build_mode,
+        .discovery_mode = v3.discovery_mode,
+        .event_buffer_bytes_per_worker = v3.event_buffer_bytes_per_worker,
+        .probe_enabled = v3.probe_enabled,
+        .dry_run = v3.dry_run,
+        .repetitions = v3.repetitions,
+        .candidate_domain_id = v3.candidate_domain_id,
+        .execution_ok = v3.execution_ok,
+        .topology_ok = v3.topology_ok,
+        .measurement_valid = v3.measurement_valid,
+        .threshold_configured = v3.threshold_configured,
+        .threshold_ok = v3.threshold_ok,
+        .overall_pass = v3.overall_pass,
+        .failure_class = v3.failure_class,
+        .workers_expected = v3.workers_expected,
+        .workers_reported = v3.workers_reported,
+        .dropped_events = v3.dropped_events,
+        .underflow_anomalies = v3.underflow_anomalies,
+        .probe_sent = v3.probe_sent,
+        .probe_received = v3.probe_received,
+        .probe_failed_workers = v3.probe_failed_workers,
+        .incumbent_guid_violations = v3.incumbent_guid_violations,
+        .states = v3.states,
+        .metrics = v3.metrics,
+        .workloads = v3.workloads,
+    };
+    for (v3.nodes.slice()) |n| {
+        out.nodes.append(upgradeNodeV2(n)) catch {};
+    }
 }
 
 fn upgradeV2ToCurrent(out: *types.RunReport, v2: *const types.RunReportV2) void {
@@ -686,8 +793,10 @@ fn upgradeV2ToCurrent(out: *types.RunReport, v2: *const types.RunReportV2) void 
         .incumbent_guid_violations = v2.incumbent_guid_violations,
         .states = v2.states,
         .metrics = v2.metrics,
-        .nodes = v2.nodes,
     };
+    for (v2.nodes.slice()) |n| {
+        out.nodes.append(upgradeNodeV2(n)) catch {};
+    }
 }
 
 fn upgradeV1ToCurrent(out: *types.RunReport, v1: *const types.RunReportV1) void {
@@ -961,7 +1070,12 @@ pub fn formatJson(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
         try writeOptU64StrField(w, "      ", "workers_peak_rss_bytes", n.has_workers_peak_rss, n.workers_peak_rss_bytes, true);
         try writeOptU64StrField(w, "      ", "services_cpu_ns", n.has_services_cpu, n.services_cpu_ns, true);
         try writeOptU64StrField(w, "      ", "services_wall_ns", n.has_services_wall, n.services_wall_ns, true);
-        try writeOptU64StrField(w, "      ", "services_peak_rss_bytes", n.has_services_peak_rss, n.services_peak_rss_bytes, false);
+        try writeOptU64StrField(w, "      ", "services_peak_rss_bytes", n.has_services_peak_rss, n.services_peak_rss_bytes, true);
+        try writeOptU64StrField(w, "      ", "net_udp_in_datagrams", n.has_net_udp_in_datagrams, n.net_udp_in_datagrams, true);
+        try writeOptU64StrField(w, "      ", "net_udp_out_datagrams", n.has_net_udp_out_datagrams, n.net_udp_out_datagrams, true);
+        try writeOptU64StrField(w, "      ", "net_udp_rcvbuf_errors", n.has_net_udp_rcvbuf_errors, n.net_udp_rcvbuf_errors, true);
+        try writeOptU64StrField(w, "      ", "net_rx_bytes", n.has_net_rx_bytes, n.net_rx_bytes, true);
+        try writeOptU64StrField(w, "      ", "net_tx_bytes", n.has_net_tx_bytes, n.net_tx_bytes, false);
         try w.writeAll("    }");
     }
     try w.writeAll("\n  ],\n");
@@ -1166,6 +1280,15 @@ pub fn formatText(alloc: std.mem.Allocator, report: *const types.RunReport, is_c
             } else {
                 try w.writeAll(" peak_rss=unavailable\n");
             }
+        }
+        if (n.has_net_udp_in_datagrams or n.has_net_udp_out_datagrams or n.has_net_udp_rcvbuf_errors or n.has_net_rx_bytes or n.has_net_tx_bytes) {
+            try w.writeAll("    wire_net:   ");
+            if (n.has_net_udp_out_datagrams) try w.print("udp_out={d} ", .{n.net_udp_out_datagrams});
+            if (n.has_net_udp_in_datagrams) try w.print("udp_in={d} ", .{n.net_udp_in_datagrams});
+            if (n.has_net_udp_rcvbuf_errors) try w.print("udp_rcvbuf_err={d} ", .{n.net_udp_rcvbuf_errors});
+            if (n.has_net_tx_bytes) try w.print("tx_bytes={d} ", .{n.net_tx_bytes});
+            if (n.has_net_rx_bytes) try w.print("rx_bytes={d}", .{n.net_rx_bytes});
+            try w.writeAll("\n");
         }
     }
 

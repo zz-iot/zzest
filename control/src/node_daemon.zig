@@ -391,6 +391,8 @@ const ActiveRun = struct {
     next_ipc_cmd_id: u64 = 1,
     agent_resource_start: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
     agent_resource_end: platform.resource.ProcessSample = .{ .timestamp_ns = 0 },
+    net_start: platform.net_stats.NetSnapshot = .{},
+    net_end: platform.net_stats.NetSnapshot = .{},
     agent_peak_rss_bytes: ?u64 = null,
     total_dropped_events: u64 = 0,
     capture_logs: bool = false,
@@ -1015,10 +1017,13 @@ fn recvWorkerInterruptible(
 fn sampleResourcesInto(io: std.Io, alloc: std.mem.Allocator, run: *ActiveRun, is_start: bool) void {
     const sample_ts = common.clock.monotonicNs(io);
     const agent_s = platform.resource.sampleSelf(io, sample_ts);
+    const net_s = platform.net_stats.sample(io);
     if (is_start) {
         run.agent_resource_start = agent_s;
+        run.net_start = net_s;
     }
     run.agent_resource_end = agent_s;
+    run.net_end = net_s;
     if (agent_s.peak_rss_bytes orelse agent_s.rss_bytes) |rss| {
         run.agent_peak_rss_bytes = if (run.agent_peak_rss_bytes) |prev| @max(prev, rss) else rss;
     }
@@ -1948,6 +1953,7 @@ fn stageLiveNodeArtifact(
         }
     }
 
+    const net_delta = platform.net_stats.delta(run.net_start, run.net_end);
     const na = node_plan.NodeArtifact{
         .arena = std.heap.ArenaAllocator.init(alloc),
         .node_label = cfg.node_label,
@@ -1968,6 +1974,11 @@ fn stageLiveNodeArtifact(
         .services_cpu_ns = if (svc_cpu_any) svc_cpu_sum else null,
         .services_wall_ns = if (svc_wall_any) svc_wall_max else null,
         .services_peak_rss_bytes = if (svc_peak_any) svc_peak_sum else null,
+        .net_udp_in_datagrams = net_delta.udp_in_datagrams,
+        .net_udp_out_datagrams = net_delta.udp_out_datagrams,
+        .net_udp_rcvbuf_errors = net_delta.udp_rcvbuf_errors,
+        .net_rx_bytes = net_delta.net_rx_bytes,
+        .net_tx_bytes = net_delta.net_tx_bytes,
         .workers = w_arts,
         .logs = proc_logs.items,
     };

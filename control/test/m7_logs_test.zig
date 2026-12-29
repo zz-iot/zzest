@@ -84,9 +84,10 @@ test "M7: NodeArtifact v5 ProcessLog roundtrip and v4 backward compatibility" {
         .states_executed = 1,
         .workers = &.{},
     };
-    const v5_empty = try na_empty.encode(alloc);
-    defer alloc.free(v5_empty);
-    const v4_bytes = try alloc.dupe(u8, v5_empty[0 .. v5_empty.len - 4]);
+    const v6_empty = try na_empty.encode(alloc);
+    defer alloc.free(v6_empty);
+    // Strip trailing v6 net_* null tags (5 bytes) and v5 logs.len (4 bytes) to construct a v4 artifact.
+    const v4_bytes = try alloc.dupe(u8, v6_empty[0 .. v6_empty.len - 9]);
     defer alloc.free(v4_bytes);
     std.mem.writeInt(u16, v4_bytes[4..6], 4, .little);
 
