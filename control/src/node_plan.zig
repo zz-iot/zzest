@@ -22,7 +22,7 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
 const PLAN_FORMAT_VERSION: u16 = 7;
-const ARTIFACT_FORMAT_VERSION: u16 = 5;
+const ARTIFACT_FORMAT_VERSION: u16 = 6;
 
 pub const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
 /// Up to 2 streams (stdout + stderr) for every supported worker (4096) and managed service (64).
@@ -862,6 +862,11 @@ pub const NodeArtifact = struct {
     services_cpu_ns: ?u64 = null,
     services_wall_ns: ?u64 = null,
     services_peak_rss_bytes: ?u64 = null,
+    net_udp_in_datagrams: ?u64 = null,
+    net_udp_out_datagrams: ?u64 = null,
+    net_udp_rcvbuf_errors: ?u64 = null,
+    net_rx_bytes: ?u64 = null,
+    net_tx_bytes: ?u64 = null,
     workers: []const WorkerArtifact,
     logs: []const ProcessLog = &.{},
 
@@ -978,6 +983,12 @@ pub const NodeArtifact = struct {
             try writeInt(&buf, alloc, u32, @intCast(lg.data.len));
             try buf.appendSlice(alloc, lg.data);
         }
+
+        try writeOptU64(&buf, alloc, self.net_udp_in_datagrams);
+        try writeOptU64(&buf, alloc, self.net_udp_out_datagrams);
+        try writeOptU64(&buf, alloc, self.net_udp_rcvbuf_errors);
+        try writeOptU64(&buf, alloc, self.net_rx_bytes);
+        try writeOptU64(&buf, alloc, self.net_tx_bytes);
 
         return buf.toOwnedSlice(alloc);
     }
@@ -1140,6 +1151,12 @@ pub const NodeArtifact = struct {
             break :blk out_logs;
         } else &.{};
 
+        const net_udp_in_datagrams: ?u64 = if (ver >= 6) try r.readOptU64() else null;
+        const net_udp_out_datagrams: ?u64 = if (ver >= 6) try r.readOptU64() else null;
+        const net_udp_rcvbuf_errors: ?u64 = if (ver >= 6) try r.readOptU64() else null;
+        const net_rx_bytes: ?u64 = if (ver >= 6) try r.readOptU64() else null;
+        const net_tx_bytes: ?u64 = if (ver >= 6) try r.readOptU64() else null;
+
         if (r.pos != bytes.len) return error.TrailingBytes;
 
         return .{
@@ -1162,6 +1179,11 @@ pub const NodeArtifact = struct {
             .services_cpu_ns = services_cpu_ns,
             .services_wall_ns = services_wall_ns,
             .services_peak_rss_bytes = services_peak_rss_bytes,
+            .net_udp_in_datagrams = net_udp_in_datagrams,
+            .net_udp_out_datagrams = net_udp_out_datagrams,
+            .net_udp_rcvbuf_errors = net_udp_rcvbuf_errors,
+            .net_rx_bytes = net_rx_bytes,
+            .net_tx_bytes = net_tx_bytes,
             .workers = workers,
             .logs = logs,
         };

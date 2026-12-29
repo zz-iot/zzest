@@ -64,7 +64,7 @@ module zzest_report {
     };
 
     @final
-    struct NodeReport {
+    struct NodeReportV2 {
         string<64>         plan_node_label;
         string<64>         node_label;
         string<64>         os_arch;
@@ -97,6 +97,49 @@ module zzest_report {
     };
 
     @final
+    struct NodeReport {
+        string<64>         plan_node_label;
+        string<64>         node_label;
+        string<64>         os_arch;
+        string<128>        worker_version;
+        string<32>         worker_build_mode;
+        Hash32             worker_binary_sha256;
+        unsigned long      worker_count;
+        boolean            has_agent_cpu;
+        unsigned long long agent_cpu_ns;
+        boolean            has_agent_wall;
+        unsigned long long agent_wall_ns;
+        boolean            has_agent_rss;
+        unsigned long long agent_rss_bytes;
+        boolean            has_agent_peak_rss;
+        unsigned long long agent_peak_rss_bytes;
+        string<64>         peak_rss_semantics;
+        boolean            has_workers_cpu;
+        unsigned long long workers_cpu_ns;
+        boolean            has_workers_wall;
+        unsigned long long workers_wall_ns;
+        boolean            has_workers_peak_rss;
+        unsigned long long workers_peak_rss_bytes;
+        unsigned long      service_count;
+        boolean            has_services_cpu;
+        unsigned long long services_cpu_ns;
+        boolean            has_services_wall;
+        unsigned long long services_wall_ns;
+        boolean            has_services_peak_rss;
+        unsigned long long services_peak_rss_bytes;
+        boolean            has_net_udp_in_datagrams;
+        unsigned long long net_udp_in_datagrams;
+        boolean            has_net_udp_out_datagrams;
+        unsigned long long net_udp_out_datagrams;
+        boolean            has_net_udp_rcvbuf_errors;
+        unsigned long long net_udp_rcvbuf_errors;
+        boolean            has_net_rx_bytes;
+        unsigned long long net_rx_bytes;
+        boolean            has_net_tx_bytes;
+        unsigned long long net_tx_bytes;
+    };
+
+    @final
     struct WorkloadReport {
         unsigned long      state_id;
         string<128>        state_name;
@@ -117,6 +160,7 @@ module zzest_report {
 
     typedef sequence<StateReport, 1024>   StateReportSeq;
     typedef sequence<MetricReport, 512>   MetricReportSeq;
+    typedef sequence<NodeReportV2, 64>    NodeReportV2Seq;
     typedef sequence<NodeReport, 64>      NodeReportSeq;
     typedef sequence<WorkloadReport, 32>  WorkloadReportSeq;
 
@@ -220,7 +264,46 @@ module zzest_report {
         unsigned long long incumbent_guid_violations;
         StateReportSeq     states;
         MetricReportSeq    metrics;
-        NodeReportSeq      nodes;
+        NodeReportV2Seq    nodes;
+    };
+
+    @final
+    struct RunReportV3 {
+        unsigned long      schema_version;
+        string<32>         histogram_scheme;
+        unsigned short     histogram_scheme_version;
+        unsigned long      histogram_subdivisions;
+        Id16               run_id;
+        Hash32             plan_hash;
+        string<128>        scenario_name;
+        string<64>         control_zzdds_pin;
+        string<64>         control_zidl_pin;
+        string<32>         build_mode;
+        string<32>         discovery_mode;
+        unsigned long long event_buffer_bytes_per_worker;
+        boolean            probe_enabled;
+        boolean            dry_run;
+        unsigned long      repetitions;
+        unsigned long      candidate_domain_id;
+        boolean            execution_ok;
+        boolean            topology_ok;
+        boolean            measurement_valid;
+        boolean            threshold_configured;
+        boolean            threshold_ok;
+        boolean            overall_pass;
+        string<64>         failure_class;
+        unsigned long      workers_expected;
+        unsigned long      workers_reported;
+        unsigned long long dropped_events;
+        unsigned long long underflow_anomalies;
+        unsigned long long probe_sent;
+        unsigned long long probe_received;
+        unsigned long long probe_failed_workers;
+        unsigned long long incumbent_guid_violations;
+        StateReportSeq     states;
+        MetricReportSeq    metrics;
+        NodeReportV2Seq    nodes;
+        WorkloadReportSeq  workloads;
     };
 
     @final
