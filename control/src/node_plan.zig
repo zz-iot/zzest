@@ -205,7 +205,6 @@ pub const NodePlan = struct {
             if (pp.entities.len == 0) return error.EmptyProcessEntities;
             if (any_workload_state and pp.entities.len != 1) return error.UnsupportedProcessLayout;
             const first = pp.entities[0];
-            var proc_keyed_state = false;
             var proc_max_inst: u32 = 1;
             for (plan.states) |st| {
                 var is_member = false;
@@ -217,12 +216,10 @@ pub const NodePlan = struct {
                 }
                 if (!is_member) continue;
                 if (st.workload.instance_count > 0) {
-                    proc_keyed_state = true;
                     proc_max_inst = @max(proc_max_inst, st.workload.instance_count);
                 }
             }
-            const use_keyed = proc_keyed_state or
-                std.mem.eql(u8, first.type_ref, "zzest_types::KeyedWorkloadSample") or
+            const use_keyed = std.mem.eql(u8, first.type_ref, "zzest_types::KeyedWorkloadSample") or
                 std.mem.eql(u8, first.type_ref, "zzest::KeyedWorkloadSample");
             const use_wl = !use_keyed and (any_workload_state or
                 std.mem.eql(u8, first.type_ref, "zzest_types::WorkloadSample") or
