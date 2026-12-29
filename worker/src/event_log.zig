@@ -73,6 +73,14 @@ pub const EventLog = struct {
         self.saw_unmatched.store(false, .release);
     }
 
+    pub fn resetLiveCounts(self: *EventLog) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.matched_count.store(0, .release);
+        self.ready_count.store(0, .release);
+        self.saw_any_ready.store(false, .release);
+    }
+
     /// Constrains retained event slots to fit within `budget_bytes` (spec §4.4, A12).
     /// Any events beyond `max_slots` increment `dropped_events` explicitly.
     pub fn setBudgetBytes(self: *EventLog, budget_bytes: u64) void {
