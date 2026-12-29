@@ -218,9 +218,11 @@ test "M4 canonical RunReport CDR1-LE round-trip, JSON 64-bit decimal strings, an
     // Verify extracted discovery timing distributions:
     // match_observation: 500_000 (writer), 400_000 (observer), 700_000 (joiner) -> n=3
     // (incumbent writer's epoch-3 match on joiner is NOT counted against epoch-1 create_ts)
-    try std.testing.expectEqual(@as(usize, 4), rep.metrics.len);
+    // First 4 entries are "run" rollups; additional entries are non-empty per-state scopes.
+    try std.testing.expect(rep.metrics.len >= 4);
     const m_match = rep.metrics.slice()[0];
     try std.testing.expectEqualStrings("match_observation", m_match.metric_name.slice());
+    try std.testing.expectEqualStrings("run", m_match.scope_label.slice());
     try std.testing.expectEqual(@as(u64, 3), m_match.valid_count);
     try std.testing.expect(m_match.has_stats);
     try std.testing.expectEqual(@as(u64, 400_000), m_match.min_ns);

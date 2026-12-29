@@ -21,7 +21,7 @@ pub const ARTIFACT_KIND_NODE_PLAN: u32 = 2;
 
 const PLAN_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'P' };
 const ARTIFACT_MAGIC: [4]u8 = .{ 'Z', 'Z', 'N', 'A' };
-const PLAN_FORMAT_VERSION: u16 = 5;
+const PLAN_FORMAT_VERSION: u16 = 6;
 const ARTIFACT_FORMAT_VERSION: u16 = 5;
 
 pub const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
@@ -285,6 +285,11 @@ pub const NodePlan = struct {
                     .initial_burst_period_ms = pp.discovery.initial_burst_period_ms,
                     .domain_tag = try a.dupe(u8, pp.discovery.domain_tag),
                     .shmem_enabled = pp.discovery.shmem_enabled,
+                    .fragment_size = pp.discovery.fragment_size,
+                    .udp_recv_buffer_size = pp.discovery.udp_recv_buffer_size,
+                    .udp_send_buffer_size = pp.discovery.udp_send_buffer_size,
+                    .tcp_enabled = pp.discovery.tcp_enabled,
+                    .tcp_bind_address = try a.dupe(u8, pp.discovery.tcp_bind_address),
                 },
             });
         }
@@ -471,6 +476,11 @@ pub const NodePlan = struct {
             try writeInt(&buf, alloc, u32, p.discovery.initial_burst_period_ms);
             try writeStr(&buf, alloc, p.discovery.domain_tag);
             try writeOptBool(&buf, alloc, p.discovery.shmem_enabled);
+            try writeInt(&buf, alloc, u16, p.discovery.fragment_size);
+            try writeInt(&buf, alloc, u32, p.discovery.udp_recv_buffer_size);
+            try writeInt(&buf, alloc, u32, p.discovery.udp_send_buffer_size);
+            try writeOptBool(&buf, alloc, p.discovery.tcp_enabled);
+            try writeStr(&buf, alloc, p.discovery.tcp_bind_address);
         }
 
         try writeInt(&buf, alloc, u32, @intCast(self.services.len));
@@ -598,6 +608,11 @@ pub const NodePlan = struct {
                 const burst_ms = try r.readInt(u32);
                 const tag = try a.dupe(u8, try r.readStr(128));
                 const shmem_en = if (ver >= 5) try r.readOptBool() else null;
+                const frag_sz: u16 = if (ver >= 6) try r.readInt(u16) else 0;
+                const udp_rb: u32 = if (ver >= 6) try r.readInt(u32) else 0;
+                const udp_sb: u32 = if (ver >= 6) try r.readInt(u32) else 0;
+                const tcp_en: ?bool = if (ver >= 6) try r.readOptBool() else null;
+                const tcp_addr: []const u8 = if (ver >= 6) try a.dupe(u8, try r.readStr(128)) else "";
                 p.discovery = .{
                     .kind = dk,
                     .peer_discovery_enabled = peer_disc,
@@ -612,6 +627,11 @@ pub const NodePlan = struct {
                     .initial_burst_period_ms = burst_ms,
                     .domain_tag = tag,
                     .shmem_enabled = shmem_en,
+                    .fragment_size = frag_sz,
+                    .udp_recv_buffer_size = udp_rb,
+                    .udp_send_buffer_size = udp_sb,
+                    .tcp_enabled = tcp_en,
+                    .tcp_bind_address = tcp_addr,
                 };
             } else {
                 p.discovery = .{};

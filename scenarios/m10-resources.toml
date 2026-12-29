@@ -1,0 +1,84 @@
+schema_version = 1
+
+# Reusable QoS, domain, and application resources for M10 transport & RTPS
+# configuration coverage: TCP user-data transport (`tcp_enabled`,
+# `tcp_bind_address`) and UDP large DATA_FRAG tuning (`fragment_size`,
+# `udp_recv_buffer_size`, `udp_send_buffer_size`).
+
+[qos_library.M10.qos_profile.ReliableStream.datawriter_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.M10.qos_profile.ReliableStream.datawriter_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.M10.qos_profile.ReliableStream.datawriter_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.M10.qos_profile.ReliableStream.datawriter_qos.resource_limits]
+max_samples = 512
+max_samples_per_instance = 128
+
+[qos_library.M10.qos_profile.ReliableStream.datareader_qos.reliability]
+kind = "RELIABLE_RELIABILITY_QOS"
+[qos_library.M10.qos_profile.ReliableStream.datareader_qos.durability]
+kind = "VOLATILE_DURABILITY_QOS"
+[qos_library.M10.qos_profile.ReliableStream.datareader_qos.history]
+kind = "KEEP_LAST_HISTORY_QOS"
+depth = 64
+[qos_library.M10.qos_profile.ReliableStream.datareader_qos.resource_limits]
+max_samples = 512
+max_samples_per_instance = 128
+
+[domain_library.M10.domain.Bench]
+domain_id = 0
+
+[domain_library.M10.domain.Bench.register_type.WorkloadSample]
+type_ref = "zzest_types::WorkloadSample"
+
+[domain_library.M10.domain.Bench.topic.TcpFragStream]
+register_type_ref = "WorkloadSample"
+
+[domain_library.M10.domain.Bench.topic.Udp256kStream]
+register_type_ref = "WorkloadSample"
+
+# ── TCP user-data transport applications ──
+[application_library.M10.application.TcpWriter.domain_participant.main]
+domain_ref = "M10::Bench"
+[application_library.M10.application.TcpWriter.domain_participant.main.participant]
+tcp_enabled = true
+tcp_bind_address = "127.0.0.1"
+[application_library.M10.application.TcpWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "TcpFragStream"
+[application_library.M10.application.TcpWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "M10::ReliableStream"
+
+[application_library.M10.application.TcpReader.domain_participant.main]
+domain_ref = "M10::Bench"
+[application_library.M10.application.TcpReader.domain_participant.main.participant]
+tcp_enabled = true
+tcp_bind_address = "127.0.0.1"
+[application_library.M10.application.TcpReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "TcpFragStream"
+[application_library.M10.application.TcpReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M10::ReliableStream"
+
+# ── UDP large DATA_FRAG applications (under-MTU 1280B frags + 1 MiB SO_RCVBUF) ──
+[application_library.M10.application.UdpFragWriter.domain_participant.main]
+domain_ref = "M10::Bench"
+[application_library.M10.application.UdpFragWriter.domain_participant.main.participant]
+fragment_size = 1280
+udp_recv_buffer_size = 1048576
+udp_send_buffer_size = 1048576
+[application_library.M10.application.UdpFragWriter.domain_participant.main.publisher.pub.data_writer.dw]
+topic_ref = "Udp256kStream"
+[application_library.M10.application.UdpFragWriter.domain_participant.main.publisher.pub.data_writer.dw.datawriter_qos]
+base_name = "M10::ReliableStream"
+
+[application_library.M10.application.UdpFragReader.domain_participant.main]
+domain_ref = "M10::Bench"
+[application_library.M10.application.UdpFragReader.domain_participant.main.participant]
+fragment_size = 1280
+udp_recv_buffer_size = 1048576
+udp_send_buffer_size = 1048576
+[application_library.M10.application.UdpFragReader.domain_participant.main.subscriber.sub.data_reader.dr]
+topic_ref = "Udp256kStream"
+[application_library.M10.application.UdpFragReader.domain_participant.main.subscriber.sub.data_reader.dr.datareader_qos]
+base_name = "M10::ReliableStream"

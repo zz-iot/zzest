@@ -61,6 +61,11 @@ struct ParticipantTuningConfig {
     @optional unsigned long initial_burst_period_ms;
     @optional string domain_tag;
     @optional boolean shmem_enabled;
+    @optional unsigned short fragment_size;
+    @optional unsigned long udp_recv_buffer_size;
+    @optional unsigned long udp_send_buffer_size;
+    @optional boolean tcp_enabled;
+    @optional string tcp_bind_address;
 };
 
 struct PartitionQos {

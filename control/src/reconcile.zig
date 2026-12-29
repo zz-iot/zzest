@@ -23,6 +23,7 @@ pub const FailureClass = enum {
     probe_failed,
     instrumentation_overflow,
     clock_anomaly,
+    workload_threshold_exceeded,
 };
 
 pub const StateSummary = struct {
@@ -53,6 +54,7 @@ pub const ReconcileResult = struct {
     total_probe_received: u64,
     probe_failed_workers: u64,
     incumbent_guid_violations: u64,
+    workload_threshold_failures: u64 = 0,
     states: []const StateSummary,
 
     pub fn deinit(self: *ReconcileResult) void {
@@ -508,9 +510,93 @@ pub fn reconcileRun(
             if (has_reader_edge and wa.probe_received == 0) probe_ok = false;
         }
     }
+    // Evaluate optional M10 workload acceptance thresholds per state.
+    var workload_threshold_failures: u64 = 0;
+    for (plan.states) |st| {
+        const wl = st.workload;
+        if (wl.kind == .none) continue;
+        if (wl.max_loss_ratio == null and wl.min_throughput_mbps == null and
+            wl.max_p99_rtt_ms == null and wl.max_catchup_ms == null) continue;
+
+        var total_recv: u64 = 0;
+        var total_lost: u64 = 0;
+        var total_bytes_recv: u64 = 0;
+        var max_dur_ns: u64 = 0;
+        var catchup_readers: u64 = 0;
+        var catchup_complete_readers: u64 = 0;
+        var max_catchup_ns: u64 = 0;
+        var rtt_hist = try common.stats.Histogram.init(a);
+        defer rtt_hist.deinit();
+
+        for (artifacts) |na| {
+            for (na.workers) |wa| {
+                for (wa.workloads) |wrec| {
+                    if (wrec.state_id != st.state_id) continue;
+                    total_recv +|= wrec.samples_received;
+                    total_lost +|= wrec.samples_lost;
+                    total_bytes_recv +|= wrec.bytes_received;
+                    if (wrec.duration_ns > max_dur_ns) max_dur_ns = wrec.duration_ns;
+                    if (wrec.workload_kind == .transient_local_catchup and wrec.samples_sent == 0) {
+                        catchup_readers += 1;
+                        if (wrec.catchup_complete_ns) |cu_ns| {
+                            catchup_complete_readers += 1;
+                            if (cu_ns > max_catchup_ns) max_catchup_ns = cu_ns;
+                        }
+                    }
+                    if (wrec.rtt_valid_count > 0 or wrec.rtt_invalid_count > 0) {
+                        rtt_hist.mergeSparse(
+                            wrec.rtt_valid_count,
+                            wrec.rtt_invalid_count,
+                            wrec.rtt_overflow_count,
+                            .{
+                                .count = wrec.rtt_valid_count,
+                                .min_ns = wrec.rtt_min_ns,
+                                .max_ns = wrec.rtt_max_ns,
+                                .mean = wrec.rtt_mean_ns,
+                                .m2 = wrec.rtt_m2,
+                            },
+                            wrec.rtt_bins,
+                        );
+                    }
+                }
+            }
+        }
+
+        if (wl.max_loss_ratio) |max_loss| {
+            const denom = total_recv +| total_lost;
+            const ratio: f64 = if (denom > 0)
+                @as(f64, @floatFromInt(total_lost)) / @as(f64, @floatFromInt(denom))
+            else
+                1.0;
+            if (ratio > max_loss) workload_threshold_failures += 1;
+        }
+        if (wl.min_throughput_mbps) |min_mib_s| {
+            const mib_s: f64 = if (max_dur_ns > 0)
+                (@as(f64, @floatFromInt(total_bytes_recv)) / (1024.0 * 1024.0)) /
+                    (@as(f64, @floatFromInt(max_dur_ns)) / @as(f64, std.time.ns_per_s))
+            else
+                0.0;
+            if (mib_s < min_mib_s) workload_threshold_failures += 1;
+        }
+        if (wl.max_p99_rtt_ms) |max_rtt_ms| {
+            const limit_ns: u64 = @as(u64, max_rtt_ms) * std.time.ns_per_ms;
+            if (rtt_hist.quantile(0.99)) |q99| {
+                if (q99.midpoint_ns > limit_ns) workload_threshold_failures += 1;
+            } else {
+                workload_threshold_failures += 1;
+            }
+        }
+        if (wl.max_catchup_ms) |max_cu_ms| {
+            const limit_ns: u64 = @as(u64, max_cu_ms) * std.time.ns_per_ms;
+            if (catchup_readers == 0 or catchup_complete_readers < catchup_readers or max_catchup_ns > limit_ns) {
+                workload_threshold_failures += 1;
+            }
+        }
+    }
+
     const topology_ok = all_states_ok and (incumbent_guid_violations == 0) and probe_ok;
     const measurement_valid = (total_dropped == 0 and total_underflow == 0 and !clock_anomaly);
-    const overall_pass = execution_ok and topology_ok and measurement_valid;
+    const overall_pass = execution_ok and topology_ok and measurement_valid and (workload_threshold_failures == 0);
 
     const failure_class: FailureClass = if (overall_pass)
         .none
@@ -528,8 +614,10 @@ pub fn reconcileRun(
         .unexpected_peer
     else if (any_deficit)
         .topology_deficit
+    else if (!probe_ok)
+        .probe_failed
     else
-        .probe_failed;
+        .workload_threshold_exceeded;
 
     return .{
         .arena = arena,
@@ -546,6 +634,7 @@ pub fn reconcileRun(
         .total_probe_received = total_probe_received,
         .probe_failed_workers = probe_failed_workers,
         .incumbent_guid_violations = incumbent_guid_violations,
+        .workload_threshold_failures = workload_threshold_failures,
         .states = summaries,
     };
 }
