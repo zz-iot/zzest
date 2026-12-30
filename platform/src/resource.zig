@@ -80,6 +80,11 @@ const darwin = if (is_macos) struct {
         std.debug.assert(@sizeOf(ProcTaskInfo) == 96);
     }
 
+    const MachTimebaseInfo = extern struct {
+        numer: u32 = 0,
+        denom: u32 = 0,
+    };
+
     extern "c" fn proc_pidinfo(
         pid: c_int,
         flavor: c_int,
@@ -87,6 +92,8 @@ const darwin = if (is_macos) struct {
         buffer: ?*anyopaque,
         buffersize: c_int,
     ) c_int;
+
+    extern "c" fn mach_timebase_info(info: *MachTimebaseInfo) c_int;
 } else struct {};
 
 pub const ProcessSample = struct {
@@ -188,6 +195,15 @@ fn sampleWindowsHandle(h: if (is_windows) win.HANDLE else void, now_ns: u64) Pro
     return out;
 }
 
+/// Converts Mach absolute time ticks to nanoseconds using `mach_timebase_info`
+/// (`numer / denom`: 1/1 on Intel Macs, 125/3 on Apple Silicon).
+pub fn machTicksToNs(ticks: u64, numer: u32, denom: u32) ?u64 {
+    if (denom == 0) return null;
+    const scaled = (@as(u128, ticks) * @as(u128, numer)) / @as(u128, denom);
+    if (scaled > std.math.maxInt(u64)) return null;
+    return @intCast(scaled);
+}
+
 fn sampleMacosPid(pid: c_int, now_ns: u64) ProcessSample {
     if (comptime !is_macos) unreachable;
     var out = ProcessSample{
@@ -203,9 +219,14 @@ fn sampleMacosPid(pid: c_int, now_ns: u64) ProcessSample {
     );
     if (rc != @sizeOf(darwin.ProcTaskInfo)) return out;
 
-    // `proc_taskinfo.pti_total_user` and `pti_total_system` are already in nanoseconds
-    // (XNU converts Mach absolute time via `absolutetime_to_nanoseconds` in `fill_taskinfo`).
-    out.cpu_time_ns = std.math.add(u64, info.pti_total_user, info.pti_total_system) catch null;
+    // `proc_taskinfo.pti_total_user` and `pti_total_system` are in Mach absolute time
+    // units (1 ns/tick on x86_64, 125/3 ns/tick on Apple Silicon); scale via mach_timebase_info.
+    var tb = darwin.MachTimebaseInfo{};
+    if (darwin.mach_timebase_info(&tb) == 0) {
+        if (std.math.add(u64, info.pti_total_user, info.pti_total_system)) |ticks| {
+            out.cpu_time_ns = machTicksToNs(ticks, tb.numer, tb.denom);
+        } else |_| {}
+    }
     out.rss_bytes = info.pti_resident_size;
     // `proc_taskinfo` reports current resident bytes, not an OS-tracked lifetime peak.
     // Label both self and child samples consistently as `macos_sampled_resident_bytes`
@@ -338,6 +359,14 @@ test "windowsFiletimePairToNs handles conversions and overflow" {
     try std.testing.expectEqual(@as(?u64, 1_000_000_000), windowsFiletimePairToNs(2_500_000, 7_500_000));
     try std.testing.expectEqual(@as(?u64, null), windowsFiletimePairToNs(std.math.maxInt(u64), 1));
     try std.testing.expectEqual(@as(?u64, null), windowsFiletimePairToNs(std.math.maxInt(u64) / 10, 0));
+}
+
+test "machTicksToNs converts Intel (1/1) and Apple Silicon (125/3) timebases" {
+    try std.testing.expectEqual(@as(?u64, 100_000_000), machTicksToNs(100_000_000, 1, 1));
+    // 2_400_000 ticks @ 24 MHz (125/3 ns/tick) = 100 ms.
+    try std.testing.expectEqual(@as(?u64, 100_000_000), machTicksToNs(2_400_000, 125, 3));
+    try std.testing.expectEqual(@as(?u64, null), machTicksToNs(100, 125, 0));
+    try std.testing.expectEqual(@as(?u64, null), machTicksToNs(std.math.maxInt(u64), 125, 3));
 }
 
 test "sampleSelf returns valid metrics on Linux, Windows, and macOS" {
