@@ -370,15 +370,17 @@ test "sampleSelf returns valid metrics on Linux, Windows, and macOS" {
             try std.testing.expect(s.peak_rss_bytes != null and s.peak_rss_bytes.? > 0);
             try std.testing.expectEqualStrings("macos_sampled_resident_bytes", s.peak_rss_semantics);
 
-            // Cross-check proc_pidinfo CPU nanoseconds against getrusage(SELF) to guard against unit-scaling bugs.
+            // Cross-check proc_pidinfo CPU nanoseconds against getrusage(SELF) to guard against
+            // unit-scaling bugs. XNU's PROC_PIDTASKINFO can lag getrusage by a scheduling quantum
+            // on short-lived single-threaded processes, so allow 250 ms of slack.
             var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
             try std.testing.expectEqual(@as(c_int, 0), std.c.getrusage(std.c.rusage.SELF, &ru));
             const rusage_ns: u64 = @as(u64, @intCast(ru.utime.sec)) * std.time.ns_per_s +
                 @as(u64, @intCast(ru.utime.usec)) * std.time.ns_per_us +
                 @as(u64, @intCast(ru.stime.sec)) * std.time.ns_per_s +
                 @as(u64, @intCast(ru.stime.usec)) * std.time.ns_per_us;
-            try std.testing.expect(s.cpu_time_ns.? <= rusage_ns * 4 + 50 * std.time.ns_per_ms);
-            try std.testing.expect(s.cpu_time_ns.? * 4 + 50 * std.time.ns_per_ms >= rusage_ns);
+            try std.testing.expect(s.cpu_time_ns.? <= rusage_ns * 4 + 250 * std.time.ns_per_ms);
+            try std.testing.expect(s.cpu_time_ns.? * 4 + 250 * std.time.ns_per_ms >= rusage_ns);
         },
         else => {
             try std.testing.expectEqual(@as(?u64, null), s.cpu_time_ns);
