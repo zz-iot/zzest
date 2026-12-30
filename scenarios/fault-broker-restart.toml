@@ -1,3 +1,5 @@
+# The broker listens on loopback. Run both nodes on one host or change
+# listen to a broker address reachable from client_node.
 # Fault injection scenario: restarts the managed `zzdds-broker` mid-run via
 # `service_ops = [{ operation = "restart_service", services = ["broker-main"] }]`
 # and verifies that incumbent writers re-register with the restarted broker so
