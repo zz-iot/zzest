@@ -726,14 +726,18 @@ test "M10: controller_run.discoverNodes finds live zzest-node on mgmt domain" {
         .worker_bin = worker_bin,
         .mgmt_domain = 79,
         .once = false,
-        .max_lifetime_ms = 9_000,
+        .max_lifetime_ms = 10_000,
     };
     const thr = try std.Thread.spawn(.{}, runNodeThread, .{&ctx});
-    defer thr.join();
+    var thr_joined = false;
+    defer if (!thr_joined) thr.join();
 
     const nodes = try controller_run.discoverNodes(io, alloc, 79, 8_000);
     defer controller_run.freeDiscoveredNodes(alloc, nodes);
 
+    thr.join();
+    thr_joined = true;
+    try testing.expectEqual(@as(?anyerror, null), ctx.err);
     try testing.expect(nodes.len >= 1);
     var found = false;
     for (nodes) |n| {
