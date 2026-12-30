@@ -1,3 +1,5 @@
+# The broker listens on loopback. Run both nodes on one host or change
+# listen to a broker address reachable from client_node.
 # Partition-scoped broker discovery scenario: verifies that
 # `BROKER_VIEW_TOPIC_PARTITION_CANDIDATES` matches `alpha_writers` (["alpha"])
 # with `alpha_readers` (["a*"]) while isolating `beta_readers` (["beta"]).
