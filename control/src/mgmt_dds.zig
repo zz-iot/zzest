@@ -34,27 +34,32 @@ pub const Stats = struct {
     write_retries: u64 = 0,
 };
 
-fn writerQos(durability: DDS.DurabilityQosPolicyKind, depth: i32, max_samples: i32) DDS.DataWriterQos {
+fn writerQos(durability: DDS.DurabilityQosPolicyKind, depth: i32) DDS.DataWriterQos {
     var qos = zzdds.qos_profiles.defaultDataWriterQos(); // 100 ms finite max_blocking_time
     qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
     qos.durability.kind = durability;
     qos.history = .{ .kind = .KEEP_LAST_HISTORY_QOS, .depth = depth };
+    // Management topics (`ControlCommand`, `ControlEvent`, `ArtifactChunk`) are
+    // keyed by per-run `run_id`. A long-running `zzest-node` daemon serves many
+    // sequential runs, so `max_instances` and `max_samples` must be unlimited
+    // (bounded per-instance by `KEEP_LAST(depth)`) to avoid hitting
+    // `REJECTED_BY_INSTANCE_LIMIT` after ~16 multi-node runs.
     qos.resource_limits = .{
-        .max_samples = max_samples,
-        .max_instances = 64,
+        .max_samples = DDS.LENGTH_UNLIMITED,
+        .max_instances = DDS.LENGTH_UNLIMITED,
         .max_samples_per_instance = depth,
     };
     return qos;
 }
 
-fn readerQos(durability: DDS.DurabilityQosPolicyKind, depth: i32, max_samples: i32) DDS.DataReaderQos {
+fn readerQos(durability: DDS.DurabilityQosPolicyKind, depth: i32) DDS.DataReaderQos {
     var qos: DDS.DataReaderQos = .{};
     qos.reliability.kind = .RELIABLE_RELIABILITY_QOS;
     qos.durability.kind = durability;
     qos.history = .{ .kind = .KEEP_LAST_HISTORY_QOS, .depth = depth };
     qos.resource_limits = .{
-        .max_samples = max_samples,
-        .max_instances = 64,
+        .max_samples = DDS.LENGTH_UNLIMITED,
+        .max_instances = DDS.LENGTH_UNLIMITED,
         .max_samples_per_instance = depth,
     };
     return qos;
@@ -131,11 +136,11 @@ pub const ControllerEndpoint = struct {
             return error.LookupTopicDescriptionFailed;
         }
 
-        const dw_cmd = pub_ent.create_datawriter(t_cmd, writerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
-        const dw_chunk = pub_ent.create_datawriter(t_chunk, writerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
-        const dr_status = sub_ent.create_datareader(td_status, readerQos(.TRANSIENT_LOCAL_DURABILITY_QOS, 1, 64), null, 0);
-        const dr_evt = sub_ent.create_datareader(td_evt, readerQos(.VOLATILE_DURABILITY_QOS, 32, 2048), null, 0);
-        const dr_chunk = sub_ent.create_datareader(td_chunk, readerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
+        const dw_cmd = pub_ent.create_datawriter(t_cmd, writerQos(.VOLATILE_DURABILITY_QOS, 8), null, 0);
+        const dw_chunk = pub_ent.create_datawriter(t_chunk, writerQos(.VOLATILE_DURABILITY_QOS, 8), null, 0);
+        const dr_status = sub_ent.create_datareader(td_status, readerQos(.TRANSIENT_LOCAL_DURABILITY_QOS, 1), null, 0);
+        const dr_evt = sub_ent.create_datareader(td_evt, readerQos(.VOLATILE_DURABILITY_QOS, 32), null, 0);
+        const dr_chunk = sub_ent.create_datareader(td_chunk, readerQos(.VOLATILE_DURABILITY_QOS, 8), null, 0);
         if (dw_cmd.ptr == zzdds.dcps.NIL_PTR or dw_chunk.ptr == zzdds.dcps.NIL_PTR or
             dr_status.ptr == zzdds.dcps.NIL_PTR or
             dr_evt.ptr == zzdds.dcps.NIL_PTR or dr_chunk.ptr == zzdds.dcps.NIL_PTR)
@@ -296,11 +301,11 @@ pub const NodeEndpoint = struct {
         const td_chunk = dp.lookup_topicdescription(codec.TOPIC_ARTIFACT_CHUNK);
         if (td_cmd.ptr == zzdds.dcps.NIL_PTR or td_chunk.ptr == zzdds.dcps.NIL_PTR) return error.LookupTopicDescriptionFailed;
 
-        const dw_status = pub_ent.create_datawriter(t_status, writerQos(.TRANSIENT_LOCAL_DURABILITY_QOS, 1, 64), null, 0);
-        const dw_evt = pub_ent.create_datawriter(t_evt, writerQos(.VOLATILE_DURABILITY_QOS, 32, 2048), null, 0);
-        const dw_chunk = pub_ent.create_datawriter(t_chunk, writerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
-        const dr_cmd = sub_ent.create_datareader(td_cmd, readerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
-        const dr_chunk = sub_ent.create_datareader(td_chunk, readerQos(.VOLATILE_DURABILITY_QOS, 8, 512), null, 0);
+        const dw_status = pub_ent.create_datawriter(t_status, writerQos(.TRANSIENT_LOCAL_DURABILITY_QOS, 1), null, 0);
+        const dw_evt = pub_ent.create_datawriter(t_evt, writerQos(.VOLATILE_DURABILITY_QOS, 32), null, 0);
+        const dw_chunk = pub_ent.create_datawriter(t_chunk, writerQos(.VOLATILE_DURABILITY_QOS, 8), null, 0);
+        const dr_cmd = sub_ent.create_datareader(td_cmd, readerQos(.VOLATILE_DURABILITY_QOS, 8), null, 0);
+        const dr_chunk = sub_ent.create_datareader(td_chunk, readerQos(.VOLATILE_DURABILITY_QOS, 8), null, 0);
         if (dw_status.ptr == zzdds.dcps.NIL_PTR or dw_evt.ptr == zzdds.dcps.NIL_PTR or
             dw_chunk.ptr == zzdds.dcps.NIL_PTR or dr_cmd.ptr == zzdds.dcps.NIL_PTR or
             dr_chunk.ptr == zzdds.dcps.NIL_PTR)
