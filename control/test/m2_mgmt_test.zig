@@ -256,3 +256,69 @@ test "Live zzest.control.v1 DDS management plane: 2 nodes, full state lifecycle,
     try std.testing.expect(res.stats.chunks_received >= 2);
     try std.testing.expectEqual(bundle.BundleStatus.complete, try bundle.inspectStatus(io, alloc, bundle_dir));
 }
+
+test "M2: long-lived NodeEndpoint accepts > 64 distinct keyed ArtifactChunk run_ids" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var ctrl_ep = try control.mgmt_dds.ControllerEndpoint.init(alloc, 182);
+    defer ctrl_ep.deinit();
+    var node_ep = try control.mgmt_dds.NodeEndpoint.init(alloc, 182);
+    defer node_ep.deinit();
+
+    // Wait for management endpoints to match.
+    const match_deadline = common.clock.monotonicNs(io) + 10 * std.time.ns_per_s;
+    while (!ctrl_ep.managementReady(1)) {
+        try std.testing.expect(common.clock.monotonicNs(io) < match_deadline);
+        const pause = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+        pause.sleep(io) catch {};
+    }
+
+    // Write 80 distinct keyed ArtifactChunk instances (> the previous 64-instance cap).
+    const total_instances: usize = 80;
+    const write_deadline = common.clock.monotonicNs(io) + 10 * std.time.ns_per_s;
+    var received: usize = 0;
+    var out_chk: ctrl.ArtifactChunk = .{};
+    for (0..total_instances) |i| {
+        var run_id: [16]u8 = @splat(0);
+        std.mem.writeInt(u64, run_id[0..8], @intCast(i + 1), .little);
+        const chk = ctrl.ArtifactChunk{
+            .run_id = .{ .value = run_id },
+            .transfer_id = @intCast(i + 1),
+            .header = .{
+                .protocol_major = common.frame.PROTOCOL_MAJOR,
+                .protocol_minor = common.frame.PROTOCOL_MINOR,
+                .controller_incarnation = .{ .value = @splat(1) },
+                .run_id = .{ .value = run_id },
+                .node_incarnation = .{ .value = @splat(2) },
+                .process_id = 0,
+                .state_id = 0,
+                .occurrence_epoch = 0,
+                .command_id = @intCast(i + 1),
+            },
+            .artifact_id = try codec.makeBoundedStr(64, "node_plan.zznp"),
+            .artifact_kind = 2,
+            .schema_version = 1,
+            .total_bytes = 4,
+            .artifact_sha256 = .{ .value = @splat(0) },
+            .chunk_index = 0,
+            .chunk_offset = 0,
+            .data = try codec.makeBoundedStr(codec.MAX_CHUNK_BYTES, "test"),
+        };
+        try ctrl_ep.writeChunk(io, chk, write_deadline);
+        while (try node_ep.takeChunk(&out_chk)) {
+            received += 1;
+        }
+    }
+
+    const drain_deadline = common.clock.monotonicNs(io) + 5 * std.time.ns_per_s;
+    while (received < total_instances and common.clock.monotonicNs(io) < drain_deadline) {
+        if (try node_ep.takeChunk(&out_chk)) {
+            received += 1;
+        } else {
+            const pause = std.Io.Clock.Duration{ .raw = .{ .nanoseconds = 10 * std.time.ns_per_ms }, .clock = .awake };
+            pause.sleep(io) catch {};
+        }
+    }
+    try std.testing.expectEqual(total_instances, received);
+}
