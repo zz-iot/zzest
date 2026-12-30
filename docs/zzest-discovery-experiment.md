@@ -1,7 +1,9 @@
 # zzest worked example: discovery of a joining reader
 
-Status: proposed schema and execution semantics, 2026-10-02. The TOML below is
-syntactically valid TOML, not an implemented configuration format. This example
+Historical design example, 2026-10-02. For runnable TOML use
+[discovery-join](../scenarios/discovery-join.toml) with its
+[resource library](../scenarios/discovery-resources.toml).
+The draft below illustrates the original proposal. This example
 does not decide the complete v1 mutation scope or promise standard import support.
 See the [v1 implementation specification](zzest-v1-spec.md) for the consolidated
 release scope and protocol contracts; it takes precedence over preliminary wording here.

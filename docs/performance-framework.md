@@ -1,7 +1,7 @@
 # zzest performance testing framework — discussion draft
 
 The consolidated [v1 implementation specification](zzest-v1-spec.md) is now the
-primary review document. This file preserves the exploratory design and Bench survey;
+primary review document. See the [implementation status](implementation-status.md) for runnable scenarios. This file preserves the exploratory design and Bench survey;
 where proposals differ, the v1 specification takes precedence.
 
 Status: initial proposal, 2026-09-30. Nothing here is an accepted implementation
@@ -580,7 +580,7 @@ check end-to-end lifecycle behavior, not fragile absolute speed thresholds.
 - [Pinned write action](https://github.com/OpenDDS/OpenDDS/blob/86b4e68bb651a972397b22b3b1ccc5dae483e504/performance-tests/bench/worker/WriteAction.cpp)
 - [Pinned reader measurements](https://github.com/OpenDDS/OpenDDS/blob/86b4e68bb651a972397b22b3b1ccc5dae483e504/performance-tests/bench/worker/WorkerDataReaderListener.cpp)
 - [Pinned statistics implementation](https://github.com/OpenDDS/OpenDDS/blob/86b4e68bb651a972397b22b3b1ccc5dae483e504/performance-tests/bench/common/PropertyStatBlock.cpp)
-- Existing zzdds context: [testing strategy](testing-strategy.md),
-  [thread model](thread-model.md), [raw loan API](raw-loan-api.md),
-  [TOML parser](../../src/config/toml.zig), and
-  [reliable readiness extensions](../../idl/zzdds.idl).
+- Existing zzdds context: [testing strategy](https://github.com/zz-iot/zzdds/blob/99dac6a1746da17611a0cd2c54a134cd1135852c/docs/design/testing-strategy.md),
+  [thread model](https://github.com/zz-iot/zzdds/blob/99dac6a1746da17611a0cd2c54a134cd1135852c/docs/design/thread-model.md), [raw loan API](https://github.com/zz-iot/zzdds/blob/99dac6a1746da17611a0cd2c54a134cd1135852c/docs/design/raw-loan-api.md),
+  [TOML parser](https://github.com/zz-iot/zzdds/blob/99dac6a1746da17611a0cd2c54a134cd1135852c/src/config/toml.zig), and
+  [reliable readiness extensions](https://github.com/zz-iot/zzdds/blob/99dac6a1746da17611a0cd2c54a134cd1135852c/idl/zzdds.idl).

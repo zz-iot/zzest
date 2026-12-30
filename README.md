@@ -2,7 +2,8 @@
 
 DDS performance and discovery testing framework for `zzdds`, implemented in Zig.
 
-See [docs/zzest-v1-spec.md](docs/zzest-v1-spec.md) for the v1 specification and
+See the [implementation status](docs/implementation-status.md) for supported scenarios,
+the [v1 design](docs/zzest-v1-spec.md) for the proposed contracts and
 [docs/debugging-and-profiling.md](docs/debugging-and-profiling.md) for running candidate
 workers and brokers under Valgrind, ThreadSanitizer (`-Dsanitize-thread=true`),
 Callgrind, or `mutrace`/`LD_PRELOAD` with `--capture-logs`.
@@ -20,6 +21,11 @@ Callgrind, or `mutrace`/`LD_PRELOAD` with `--capture-logs`.
 
 ## Quick Start
 
+Use Zig 0.17.1. Run these commands from the repository root. Both build
+roots default to a released zzdds. Override only the worker dependency
+when testing a candidate. The M0 verification script is a separate baseline
+check and requires Python 3 and Bash.
+
 ```bash
 # Build and test control plane (stable zzdds)
 (cd control && zig build test && zig build)
@@ -27,7 +33,7 @@ Callgrind, or `mutrace`/`LD_PRELOAD` with `--capture-logs`.
 # Build and test candidate worker (independent build root)
 (cd worker && zig build test && zig build)
 
-# Run full verification (fmt, unit tests, A11 stats, A01 build isolation, A02 live discovery)
+# Run baseline verification (fmt, unit tests, A11 stats, A01 build isolation, A02 live discovery)
 ./scripts/verify_m0.sh
 ```
 
@@ -36,12 +42,24 @@ Callgrind, or `mutrace`/`LD_PRELOAD` with `--capture-logs`.
 ```bash
 # Validate a scenario and preview its resolved execution plan
 ./control/zig-out/bin/zzest validate scenarios/discovery-join.toml
-./control/zig-out/bin/zzest plan scenarios/discovery-join.toml --set role.writers.count=16
+./control/zig-out/bin/zzest plan scenarios/discovery-join.toml --set role.writers.count=2 --set run.repetitions=1
 
-# Render a saved run report (--text or --json) or compare baseline vs candidate bundles
+# Start these in two separate terminals on the same host
+./control/zig-out/bin/zzest-node serve --label population --worker "$PWD/worker/zig-out/bin/zzest-worker"
+./control/zig-out/bin/zzest-node serve --label arrival --worker "$PWD/worker/zig-out/bin/zzest-worker"
+
+# In a third terminal, confirm both labels are available and run the same plan
+./control/zig-out/bin/zzest nodes --wait-ms 2500
+./control/zig-out/bin/zzest run scenarios/discovery-join.toml \
+  --node population=population --node arrival=arrival \
+  --set role.writers.count=2 --set run.repetitions=1 --artifact-dir ./run-out
 ./control/zig-out/bin/zzest report ./run-out --text
-./control/zig-out/bin/zzest compare ./base ./cand --strict-compat
 ```
+
+Stop both daemons with Ctrl-C when finished. Use a fresh artifact directory
+for each run. For multiple repetitions, pass a single bundle such as
+`./run-out/rep_1` to `report`. To compare two saved bundles, use
+`./control/zig-out/bin/zzest compare ./base/rep_1 ./cand/rep_1 --strict-compat`.
 
 ## Portable & Cross-Host Builds
 
@@ -59,7 +77,10 @@ When deploying binaries across heterogeneous hosts (for example, older x86_64 ma
 
 ### Running Across Multiple Hosts
 
-Start `zzest-node serve` on each participating host, then launch the scenario from the controller:
+Stage the matching binaries on each host and the `scenarios/` directory on
+the controller. Each host needs DDS connectivity on the management domain.
+The values after `=` in `--node` are advertised labels, not DNS names.
+This example uses the five repetitions from the scenario.
 
 ```bash
 # On host-a:
@@ -71,5 +92,6 @@ Start `zzest-node serve` on each participating host, then launch the scenario fr
 # On the controller host:
 ./zzest run scenarios/discovery-join.toml \
   --node population=host-a --node arrival=host-b \
-  --artifact-dir ./run-out
+  --artifact-dir ./lan-out
+./zzest report ./lan-out/rep_1 --text
 ```

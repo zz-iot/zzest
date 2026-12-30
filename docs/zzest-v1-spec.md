@@ -1,6 +1,7 @@
 # zzest v1 implementation specification
 
-Revision 0.1, 2026-10-02 — review draft; implementation has not started.
+Revision 0.1, 2026-10-02 — original review draft. See the
+[implementation status](implementation-status.md) for current coverage.
 
 This consolidates the [discussion draft](performance-framework.md),
 [configuration standards review](zzest-dds-configuration-standards.md), and
@@ -115,14 +116,12 @@ an upstream dependency hook/backport or select a suitable stable release; do not
 work around it by importing duplicate runtimes. M0/M1 must prove this combination
 before the full configuration schema is committed to a release.
 
-Current repository evidence: zzdds requires Zig 0.16.0 and its examples deliberately
-use its re-exported zidl executable/runtime. The actual stable zzdds pin remains to
-be selected during milestone M0; the current checkout is a development version and
-is not automatically a stable release. If a control bug requires an unreleased fix,
-record that explicit control baseline override and later promote it deliberately.
+The [control build](../control/build.zig.zon) pins zzdds v0.4.3 for Zig 0.17.1.
+The [worker](../worker/build.zig.zon) defaults to the same release and can be
+overridden independently. Record any baseline override in the run artifacts.
 
-zzdds CI pins a zzest revision and builds only the worker against its candidate
-checkout. zzest CI pins a reproducible candidate baseline and separately may test
+zzdds acceptance CI uses a released zzest control plane and builds the
+worker and broker against its candidate checkout. zzest CI pins a reproducible candidate baseline and separately may test
 latest zzdds. Cross-project PRs can explicitly override pins, recorded in artifacts.
 Neither repository recursively invokes the other's complete CI.
 
@@ -343,8 +342,11 @@ must still validate addressing before acting.
 | Event | Run + source; reliable, volatile, keep-last 32 | Acknowledgements, completion, failure |
 | ArtifactChunk | Run + transfer ID; reliable, volatile, keep-last 8 | Explicit bounded transfer window |
 
-Set finite writer blocking time (proposed 100 ms), explicit max_instances/max_samples
-from admitted run capacity, and bounded queues. Retry write timeouts only until the
+The [management implementation](../control/src/mgmt_dds.zig) uses finite
+writer blocking and the per-instance KEEP_LAST depths above. Readers and
+writers set max_instances and max_samples to LENGTH_UNLIMITED. Run IDs
+create distinct keys across sequential runs on a persistent daemon, so a
+limit based only on concurrently admitted runs could reject later runs. Retry write timeouts only until the
 original operation deadline. Late subscribers recover by application-level status
 queries/retransmission; historical command execution is not enabled by durability.
 Receivers persist terminal outcomes locally and retain them until release. Event
@@ -550,7 +552,7 @@ between machines. Performance baselines are informational until controlled hardw
 and a variance policy exist. No throughput/latency performance claims are part of
 specification validation.
 
-## 12. Implementation sequence and review checkpoints
+## 12. Original implementation sequence and review checkpoints
 
 **M0 — version and event proof.** Establish separate build roots, choose a stable
 pin, generate a minimal compatible control message, launch two candidate workers
@@ -577,8 +579,7 @@ offline reports/comparisons, independent Python fixtures, fault coverage and CI
 integration from zzdds. All A01–A14 must pass or the release scope must be explicitly
 revised; do not quietly turn missing capabilities into passing skips.
 
-Review points remaining: acceptance of the recommended scope in §1; stable release
-pin/toolchain in M0; supported OS baselines and supervision mechanisms; exact IDL
+Review points remaining: acceptance of the recommended scope in §1; supported OS baselines and supervision mechanisms; exact IDL
 declarations generated from §4/§7/§10 and version compatibility fixtures. Proposed
 QoS depths, byte budgets, timeouts, and histogram precision are concrete starting
 values, to be adjusted with documented evidence before protocol/schema freeze.
