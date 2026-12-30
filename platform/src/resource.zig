@@ -342,13 +342,32 @@ test "windowsFiletimePairToNs handles conversions and overflow" {
 
 test "sampleSelf returns valid metrics on Linux, Windows, and macOS" {
     const io = std.testing.io;
-    // Burn a small amount of CPU on macOS so getrusage and proc_pidinfo both have non-zero time.
+    // Burn CPU in a joined helper thread on macOS until getrusage(SELF) reaches >= 100 ms:
+    // XNU's PROC_PIDTASKINFO folds terminated thread CPU into pti_total_user immediately on
+    // thread exit (avoiding main-thread quantum lag), and >= 100 ms guarantees a unit-scaling
+    // bug (e.g. us or raw Mach ticks) fails the 50 ms cross-check below.
     if (comptime is_macos) {
-        var acc: u64 = 0;
-        for (0..2_000_000) |i| {
-            acc = acc +% @as(u64, i) *% 2654435761;
-        }
-        std.mem.doNotOptimizeAway(&acc);
+        const Burner = struct {
+            fn run() void {
+                var acc: u64 = 0;
+                while (true) {
+                    for (0..250_000) |i| {
+                        acc = acc +% @as(u64, i) *% 2654435761;
+                    }
+                    std.mem.doNotOptimizeAway(&acc);
+                    var ru_now: std.c.rusage = std.mem.zeroes(std.c.rusage);
+                    if (std.c.getrusage(std.c.rusage.SELF, &ru_now) == 0) {
+                        const cpu_ns: u64 = @as(u64, @intCast(ru_now.utime.sec)) * std.time.ns_per_s +
+                            @as(u64, @intCast(ru_now.utime.usec)) * std.time.ns_per_us +
+                            @as(u64, @intCast(ru_now.stime.sec)) * std.time.ns_per_s +
+                            @as(u64, @intCast(ru_now.stime.usec)) * std.time.ns_per_us;
+                        if (cpu_ns >= 100 * std.time.ns_per_ms) break;
+                    } else break;
+                }
+            }
+        };
+        const burner = try std.Thread.spawn(.{}, Burner.run, .{});
+        burner.join();
     }
     const s = sampleSelf(io, 1_000_000);
     switch (builtin.os.tag) {
@@ -370,17 +389,15 @@ test "sampleSelf returns valid metrics on Linux, Windows, and macOS" {
             try std.testing.expect(s.peak_rss_bytes != null and s.peak_rss_bytes.? > 0);
             try std.testing.expectEqualStrings("macos_sampled_resident_bytes", s.peak_rss_semantics);
 
-            // Cross-check proc_pidinfo CPU nanoseconds against getrusage(SELF) to guard against
-            // unit-scaling bugs. XNU's PROC_PIDTASKINFO can lag getrusage by a scheduling quantum
-            // on short-lived single-threaded processes, so allow 250 ms of slack.
+            // Cross-check proc_pidinfo CPU nanoseconds against getrusage(SELF) to guard against unit-scaling bugs.
             var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
             try std.testing.expectEqual(@as(c_int, 0), std.c.getrusage(std.c.rusage.SELF, &ru));
             const rusage_ns: u64 = @as(u64, @intCast(ru.utime.sec)) * std.time.ns_per_s +
                 @as(u64, @intCast(ru.utime.usec)) * std.time.ns_per_us +
                 @as(u64, @intCast(ru.stime.sec)) * std.time.ns_per_s +
                 @as(u64, @intCast(ru.stime.usec)) * std.time.ns_per_us;
-            try std.testing.expect(s.cpu_time_ns.? <= rusage_ns * 4 + 250 * std.time.ns_per_ms);
-            try std.testing.expect(s.cpu_time_ns.? * 4 + 250 * std.time.ns_per_ms >= rusage_ns);
+            try std.testing.expect(s.cpu_time_ns.? <= rusage_ns * 4 + 50 * std.time.ns_per_ms);
+            try std.testing.expect(s.cpu_time_ns.? * 4 + 50 * std.time.ns_per_ms >= rusage_ns);
         },
         else => {
             try std.testing.expectEqual(@as(?u64, null), s.cpu_time_ns);
